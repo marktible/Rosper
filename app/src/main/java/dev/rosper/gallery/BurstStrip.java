@@ -1,20 +1,26 @@
 package dev.rosper.gallery;
 
+import android.graphics.Bitmap;
+import android.graphics.drawable.BitmapDrawable;
 import android.view.*;
 import android.widget.ImageView;
 import androidx.recyclerview.widget.*;
 import java.util.List;
 import java.util.concurrent.Future;
-import java.util.function.IntConsumer;
 
 final class BurstStrip extends RecyclerView.Adapter<BurstStrip.Frame> {
+  interface Choose {
+    void frame(int index, Bitmap preview);
+  }
+
+  private static final Object SELECTION = new Object();
   final RecyclerView view;
   final MainActivity activity;
-  final IntConsumer choose;
+  final Choose choose;
   List<Library.Item> frames = List.of();
   int selected;
 
-  BurstStrip(MainActivity a, IntConsumer choose) {
+  BurstStrip(MainActivity a, Choose choose) {
     this.activity = a;
     this.choose = choose;
     view = new RecyclerView(a);
@@ -33,8 +39,8 @@ final class BurstStrip extends RecyclerView.Adapter<BurstStrip.Frame> {
       int old = selected;
       selected = index;
       if (old != index) {
-        notifyItemChanged(old);
-        notifyItemChanged(index);
+        notifyItemChanged(old, SELECTION);
+        notifyItemChanged(index, SELECTION);
       }
     }
     view.setVisibility(items.size() > 1 ? View.VISIBLE : View.GONE);
@@ -63,20 +69,32 @@ final class BurstStrip extends RecyclerView.Adapter<BurstStrip.Frame> {
     return frames.size();
   }
 
+  @Override
+  public void onBindViewHolder(Frame h, int index, List<Object> payloads) {
+    if (payloads.contains(SELECTION)) markSelected(h, index);
+    else onBindViewHolder(h, index);
+  }
+
+  private void markSelected(Frame h, int index) {
+    h.image.setBackgroundColor(
+        index == selected ? activity.color(R.color.primary) : activity.color(R.color.tile));
+    h.image.setSelected(index == selected);
+  }
+
   public void onBindViewHolder(Frame h, int index) {
     activity.images.cancel(h.job);
     var item = frames.get(index);
     h.item = item;
     h.image.setImageDrawable(null);
     Ui.pad(h.image, 3, 3, 3, 3);
-    h.image.setBackgroundColor(
-        index == selected ? activity.color(R.color.primary) : activity.color(R.color.tile));
-    h.image.setSelected(index == selected);
+    markSelected(h, index);
     h.image.setContentDescription("Burst frame " + (index + 1) + " of " + frames.size());
     h.image.setOnClickListener(
         v -> {
           int p = h.getBindingAdapterPosition();
-          if (p != RecyclerView.NO_POSITION) choose.accept(p);
+          if (p != RecyclerView.NO_POSITION)
+            choose.frame(
+                p, h.image.getDrawable() instanceof BitmapDrawable tile ? tile.getBitmap() : null);
         });
     h.job =
         activity.images.thumbnail(

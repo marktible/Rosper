@@ -1,5 +1,8 @@
 package dev.rosper.gallery;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.content.pm.ActivityInfo;
 import android.graphics.*;
 import android.graphics.drawable.*;
@@ -63,8 +66,9 @@ final class Viewer {
   private final TextView name, caption;
   private final ZoomImage image;
   private TileTransition transition;
+  private ValueAnimator exit;
   private Runnable interruptedClose;
-  private boolean closingToTile;
+  private boolean closing;
   private final Handler main = new Handler(Looper.getMainLooper());
   private final ExecutorService worker = Executors.newSingleThreadExecutor();
   private int member;
@@ -87,7 +91,8 @@ final class Viewer {
         new FrameLayout(a) {
           @Override
           public boolean dispatchTouchEvent(MotionEvent event) {
-            return transition != null ? transition.touch(event) : super.dispatchTouchEvent(event);
+            if (transition != null) return transition.touch(event);
+            return closing || super.dispatchTouchEvent(event);
           }
         };
     backdrop = new ColorDrawable(a.color(R.color.surface));
@@ -122,9 +127,8 @@ final class Viewer {
                     : image.getParent() != null && image.isZoomed(),
             this::canStep,
             this::step,
-            a::closeViewer);
+            a::returnToLibrary);
     stage = swipe.content;
-    stage.setBackgroundColor(a.color(R.color.surface));
     swipe.dismissProgress = this::dismissProgress;
     swipe.neighborPreview = d -> previewFor(d < 0 ? leftItem : rightItem);
     image.onViewportChanged =
@@ -140,10 +144,10 @@ final class Viewer {
     burst =
         new BurstStrip(
             a,
-            index -> {
-              if (index != this.member) {
+            (index, preview) -> {
+              if (!closing && index != this.member) {
                 this.member = index;
-                show();
+                show(preview);
               }
             });
     bottom = Ui.column(a);
@@ -170,7 +174,7 @@ final class Viewer {
   }
 
   private void toggleChrome() {
-    if (opening || closingToTile || closed) return;
+    if (opening || closing || closed) return;
     showChrome = !showChrome;
     a.viewerChrome(showChrome);
     if (showChrome && playback != null && player != null) playback.show();
@@ -209,7 +213,7 @@ final class Viewer {
   }
 
   private void transitionChrome(float alpha) {
-    if (!showChrome) return;
+    if (!showChrome && !closing) return;
     bar.setAlpha(alpha);
     bottom.setAlpha(alpha);
     bar.setTranslationY(-(1f - alpha) * a.dp(8));
@@ -220,9 +224,13 @@ final class Viewer {
     if (dismissing != (progress > 0)) {
       dismissing = progress > 0;
       a.showLibraryBehindViewer(dismissing);
+      if (dismissing && showChrome) {
+        bar.animate().cancel();
+        bottom.animate().cancel();
+      }
     }
     backdrop.setAlpha(Math.round(255 * (1f - progress)));
-    transitionChrome(1f - Math.min(1f, progress * 2.4f));
+    transitionChrome((1f - progress) * (1f - progress));
   }
 
   void finishOpening() {
@@ -351,6 +359,7 @@ final class Viewer {
                   main.post(
                       () -> {
                         if (!closed
+                            && !closing
                             && candidate.equals(item())
                             && drawable == null
                             && !motionPlaying
@@ -391,37 +400,87 @@ final class Viewer {
     transition.start();
   }
 
-  boolean closeTo(ImageView tile, Runnable finished) {
-    if (closingToTile) return true;
+  void closeTo(ImageView tile, float velocity, Runnable finished) {
+    if (closing) return;
+    closing = true;
     if (transition != null) {
-      closingToTile = true;
       interruptedClose = finished;
       transition.returnToTile();
-      return true;
+      return;
     }
-    if (tile == null
-        || swipe.moving()
-        || image.isZoomed()
-        || image.getParent() != stage
-        || !(image.getDrawable() instanceof BitmapDrawable still)
-        || a.settings.duration(280) == 0) return false;
-    closingToTile = true;
-    transition =
-        new TileTransition(
-            view,
-            swipe,
-            tile,
-            still.getBitmap(),
-            false,
-            a.settings.duration(280),
-            backdrop,
-            this::transitionChrome,
-            arrived -> {
-              transition = null;
-              finished.run();
-            });
-    transition.start();
-    return true;
+    int duration = a.settings.duration(image.isZoomed() ? 330 : 285);
+    if (duration == 0) {
+      finished.run();
+      return;
+    }
+    swipe.stopMotion();
+    image.stopMotion();
+    if (videoZoom != null) videoZoom.stopMotion();
+    detailRequest++;
+    main.removeCallbacks(loadDetail);
+    bar.animate().cancel();
+    bottom.animate().cancel();
+    float background = backdrop.getAlpha() / 255f;
+    float chrome = bar.getVisibility() == View.VISIBLE ? bar.getAlpha() : 0f;
+    if (tile != null
+        && tile.isAttachedToWindow()
+        && tile.getLocalVisibleRect(new Rect())
+        && stage.getTranslationX() == 0f
+        && image.getParent() == stage
+        && image.getDrawable() != null) {
+      transition =
+          new TileTransition(
+              view,
+              swipe,
+              tile,
+              null,
+              false,
+              duration,
+              backdrop,
+              this::transitionChrome,
+              arrived -> {
+                transition = null;
+                finished.run();
+              });
+      transition.startFrom(image, background, chrome, velocity);
+    } else {
+      fadeOut(background, chrome, velocity, finished);
+    }
+  }
+
+  private void fadeOut(float background, float chrome, float velocity, Runnable finished) {
+    int duration = a.settings.duration(230);
+    boolean videoSurface = video != null && video.getVideoSurfaceView() instanceof SurfaceView;
+    float travel =
+        swipe.dismissFraction() > 0 ? a.dp(54) + Math.min(a.dp(46), velocity * .024f) : a.dp(18);
+    float dragX = stage.getTranslationX(), dragY = stage.getTranslationY();
+    exit = ValueAnimator.ofFloat(0f, 1f);
+    exit.setDuration(duration);
+    exit.setInterpolator(new android.view.animation.PathInterpolator(.18f, .35f, .25f, 1f));
+    exit.addUpdateListener(
+        animation -> {
+          float t = (float) animation.getAnimatedValue(), remaining = 1f - t;
+          // A separate video surface cannot fade with the hierarchy on every Android version.
+          // Shrink it into the backdrop while keeping its alpha and playback surface intact.
+          float scale = videoSurface ? Math.max(.001f, remaining) : 1f - .13f * t;
+          swipe.setScaleX(scale);
+          swipe.setScaleY(scale);
+          // Preserve the drag offset in screen coordinates as the outer viewport shrinks.
+          swipe.setTranslationX(dragX * (1f - scale));
+          swipe.setTranslationY(dragY * (1f - scale) + travel * t);
+          if (!videoSurface) swipe.setAlpha(remaining);
+          backdrop.setAlpha(Math.round(255 * background * remaining));
+          transitionChrome(chrome * remaining);
+        });
+    exit.addListener(
+        new AnimatorListenerAdapter() {
+          @Override
+          public void onAnimationEnd(Animator animation) {
+            exit = null;
+            finished.run();
+          }
+        });
+    exit.start();
   }
 
   private void loadDetail() {
@@ -437,6 +496,11 @@ final class Viewer {
             || !info.isNull("gainmap"))) return;
     int sw = sourceWidth, sh = sourceHeight;
     if (sw <= 0 || sh <= 0) return;
+    float scale = Math.min(1f, image.sourceScale());
+    if (scale <= (float) drawable.getIntrinsicWidth() / sw * 1.04f
+        || image.detailCovers(normalized, scale)) return;
+    // Keep a margin around the visible crop so nearby pans can reuse the sharp pixels.
+    normalized.inset(-normalized.width() * .12f, -normalized.height() * .12f);
     Rect area =
         new Rect(
             Math.max(0, (int) Math.floor(normalized.left * sw)),
@@ -444,13 +508,6 @@ final class Viewer {
             Math.min(sw, (int) Math.ceil(normalized.right * sw)),
             Math.min(sh, (int) Math.ceil(normalized.bottom * sh)));
     if (area.isEmpty()) return;
-    float scale =
-        Math.min(
-            1f,
-            Math.min(
-                (float) image.getWidth() / area.width(),
-                (float) image.getHeight() / area.height()));
-    if (scale <= (float) drawable.getIntrinsicWidth() / sw * 1.04f) return;
     int w = Math.max(1, Math.round(area.width() * scale)),
         h = Math.max(1, Math.round(area.height() * scale));
     int task = detailRequest, token = generation;
@@ -489,6 +546,10 @@ final class Viewer {
   }
 
   void show() {
+    show(null);
+  }
+
+  private void show(Bitmap stripPreview) {
     reset();
     int token = generation;
     var item = item();
@@ -507,7 +568,8 @@ final class Viewer {
       return;
     }
     stage.addView(image, -1, -1);
-    Bitmap cached = previewFor(item);
+    Bitmap preferred = previewFor(item);
+    Bitmap cached = preferred == null ? stripPreview : preferred;
     if (cached != null) image.display(new BitmapDrawable(a.getResources(), cached), true);
     ProgressBar spinner = new ProgressBar(a);
     if (cached == null)
@@ -529,7 +591,9 @@ final class Viewer {
               if (preview != null)
                 main.post(
                     () -> {
-                      if (token == generation && (!opening || image.getDrawable() == null)) {
+                      if (token == generation
+                          && !closing
+                          && (!opening || image.getDrawable() == null)) {
                         stage.removeView(spinner);
                         image.upgrade(new BitmapDrawable(a.getResources(), preview));
                       }
@@ -563,6 +627,10 @@ final class Viewer {
               decoder = new Images.Session(a, item, edge, display);
               d = new BitmapDrawable(a.getResources(), decoder.render(0));
             }
+            if (token != generation) {
+              if (decoder != null) decoder.close();
+              return;
+            }
             if (d instanceof BitmapDrawable still) still.getBitmap().prepareToDraw();
             Images.Session ready = decoder;
             Drawable result = d;
@@ -573,10 +641,12 @@ final class Viewer {
                     return;
                   }
                   session = ready;
+                  if (closing) return;
                   info = ready == null ? null : ready.info;
                   drawable = result;
                   sourceWidth = info != null ? info.optInt("width") : dimensions[0];
                   sourceHeight = info != null ? info.optInt("height") : dimensions[1];
+                  image.sourceSize(sourceWidth, sourceHeight);
                   if (result instanceof BitmapDrawable still
                       && still.getBitmap().getAllocationByteCount() <= nearby.maxSize() / 2)
                     nearby.put(item, still.getBitmap());
@@ -594,7 +664,8 @@ final class Viewer {
                   if (!opening || image.getDrawable() == null) image.upgrade(result);
                   if (!opening) startImageAnimation();
                 });
-            if (!item.jxl()
+            if (token == generation
+                && !item.jxl()
                 && (item.mime().equals("image/jpeg")
                     || item.name().toLowerCase(Locale.ROOT).matches(".*\\.jpe?g"))) {
               try (InputStream stream = a.getContentResolver().openInputStream(item.uri())) {
@@ -623,7 +694,7 @@ final class Viewer {
             if (decoder != null) decoder.close();
             main.post(
                 () -> {
-                  if (token == generation) error(e.getMessage());
+                  if (token == generation && !closing) error(e.getMessage());
                 });
           }
         });
@@ -631,6 +702,7 @@ final class Viewer {
 
   private void scheduleFrame() {
     if (paused
+        || closing
         || session == null
         || session.channel >= 0
         || animationFinished
@@ -655,7 +727,7 @@ final class Viewer {
             long delay = active.delay;
             main.postAtTime(
                 () -> {
-                  if (token != generation || epoch != animationEpoch || paused) return;
+                  if (token != generation || epoch != animationEpoch || paused || closing) return;
                   if (index == 0) loops++;
                   frame = index;
                   frameDelay = delay;
@@ -679,6 +751,7 @@ final class Viewer {
   }
 
   private void step(int delta) {
+    if (closing) return;
     int next = member + delta;
     if (next < 0 || next >= stack.members().size()) {
       var adjacent = a.neighbor(stack, delta);
@@ -776,7 +849,7 @@ final class Viewer {
 
           @Override
           public void onPlaybackStateChanged(int state) {
-            if (state == Player.STATE_ENDED && motionPlaying) show();
+            if (state == Player.STATE_ENDED && motionPlaying && !closing) show();
           }
         });
     MediaItem source = MediaItem.fromUri(media.uri());
@@ -833,6 +906,7 @@ final class Viewer {
   }
 
   private void error(String message) {
+    if (closing) return;
     releasePlayer();
     stage.removeAllViews();
     TextView t =
@@ -854,6 +928,7 @@ final class Viewer {
     image.clearDetail();
     sourceWidth = 0;
     sourceHeight = 0;
+    image.sourceSize(0, 0);
     for (var future : pendingPreloads) future.cancel(false);
     pendingPreloads.clear();
     generation++;
@@ -899,6 +974,11 @@ final class Viewer {
 
   void close() {
     closed = true;
+    if (exit != null) {
+      exit.removeAllListeners();
+      exit.cancel();
+      exit = null;
+    }
     if (transition != null) transition.cancel();
     reset();
     preloader.shutdownNow();

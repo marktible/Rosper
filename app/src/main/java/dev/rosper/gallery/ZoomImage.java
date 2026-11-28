@@ -6,7 +6,8 @@ import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.view.*;
 
-final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView {
+final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
+    implements MediaGestures.Viewport {
   private final Matrix transform = new Matrix();
   private final RectF drawBounds = new RectF();
   private Bitmap detail;
@@ -14,6 +15,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView {
   private final Paint detailPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
   Runnable onViewportChanged;
   private float zoom = 1;
+  private int sourceWidth, sourceHeight;
   private final MediaGestures gestures;
   private final GallerySettings settings;
   private final Paint previewPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
@@ -26,42 +28,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView {
     settings = c.settings;
     setScaleType(ScaleType.MATRIX);
     setContentDescription("Photo");
-    gestures =
-        new MediaGestures(
-            c,
-            this,
-            new MediaGestures.Viewport() {
-              @Override
-              public float zoom() {
-                return zoom;
-              }
-
-              @Override
-              public void scale(float zoom, float x, float y) {
-                if (getDrawable() != null) ZoomImage.this.scale(zoom, x, y);
-              }
-
-              @Override
-              public boolean pan(float dx, float dy) {
-                Drawable photo = getDrawable();
-                if (photo == null) return false;
-                drawBounds.set(0, 0, photo.getIntrinsicWidth(), photo.getIntrinsicHeight());
-                transform.mapRect(drawBounds);
-                float x =
-                    drawBounds.width() <= getWidth()
-                        ? 0
-                        : Math.max(getWidth() - drawBounds.right, Math.min(-drawBounds.left, dx));
-                float y =
-                    drawBounds.height() <= getHeight()
-                        ? 0
-                        : Math.max(getHeight() - drawBounds.bottom, Math.min(-drawBounds.top, dy));
-                if (Math.abs(x) < .05f && Math.abs(y) < .05f) return false;
-                transform.postTranslate(x, y);
-                setImageMatrix(transform);
-                if (onViewportChanged != null) onViewportChanged.run();
-                return true;
-              }
-            });
+    gestures = new MediaGestures(c, this, this);
   }
 
   @Override
@@ -77,6 +44,16 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView {
 
   boolean isZoomed() {
     return gestures.isZoomed();
+  }
+
+  void stopMotion() {
+    gestures.cancel();
+  }
+
+  void imageBounds(RectF bounds) {
+    Drawable photo = getDrawable();
+    bounds.set(0, 0, photo.getIntrinsicWidth(), photo.getIntrinsicHeight());
+    transform.mapRect(bounds);
   }
 
   void display(Drawable d, boolean reset) {
@@ -101,20 +78,22 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView {
     }
     float x = (float) old.getIntrinsicWidth() / d.getIntrinsicWidth();
     float y = (float) old.getIntrinsicHeight() / d.getIntrinsicHeight();
-    if (Math.abs(x - y) > Math.max(x, y) * .03f) {
-      if (!isZoomed() && old instanceof BitmapDrawable preview) fadePreview(preview, d);
+    if (!isZoomed()) {
+      if (Math.abs(x - y) > Math.max(x, y) * .03f && old instanceof BitmapDrawable preview)
+        fadePreview(preview, d);
       else display(d, true);
       return;
     }
-    if (!isZoomed()) {
-      display(d, true);
-      return;
-    }
-    Matrix previous = new Matrix(transform);
+    imageBounds(drawBounds);
+    float centerX = (getWidth() / 2f - drawBounds.left) / drawBounds.width();
+    float centerY = (getHeight() / 2f - drawBounds.top) / drawBounds.height();
     setImageDrawable(d);
     clearDetail();
-    previous.preScale(x, y);
-    transform.set(previous);
+    float scale = zoom * fitScale(d.getIntrinsicWidth(), d.getIntrinsicHeight());
+    transform.setScale(scale, scale);
+    transform.postTranslate(
+        getWidth() / 2f - centerX * d.getIntrinsicWidth() * scale,
+        getHeight() / 2f - centerY * d.getIntrinsicHeight() * scale);
     constrain();
   }
 
@@ -167,6 +146,13 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView {
     invalidate();
   }
 
+  boolean detailCovers(RectF area, float scale) {
+    return detail != null
+        && detailBounds.contains(area)
+        && detail.getWidth() >= detailBounds.width() * sourceWidth * scale * .92f
+        && detail.getHeight() >= detailBounds.height() * sourceHeight * scale * .92f;
+  }
+
   @Override
   protected void onDraw(Canvas canvas) {
     if (detail == null || getDrawable() == null || !isZoomed()) {
@@ -216,11 +202,62 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView {
     super.onDetachedFromWindow();
   }
 
-  private void scale(float target, float x, float y) {
-    float next = Math.min(8, Math.max(1, target));
+  void sourceSize(int width, int height) {
+    sourceWidth = width;
+    sourceHeight = height;
+  }
+
+  private float fitScale(int width, int height) {
+    return Math.min((float) getWidth() / width, (float) getHeight() / height);
+  }
+
+  @Override
+  public float zoom() {
+    return zoom;
+  }
+
+  @Override
+  public float maxZoom() {
+    if (sourceWidth <= 0 || sourceHeight <= 0 || getWidth() == 0 || getHeight() == 0) return 4f;
+    // Allow modest magnification of small files and inspect large files beyond pixel-for-pixel.
+    return Math.max(4f, 1.5f / fitScale(sourceWidth, sourceHeight));
+  }
+
+  float sourceScale() {
+    return zoom * fitScale(sourceWidth, sourceHeight);
+  }
+
+  @Override
+  public void scale(float target, float x, float y, float dx, float dy) {
+    if (getDrawable() == null) return;
+    float next = Math.min(maxZoom(), Math.max(1, target));
+    if (next == zoom && dx == 0 && dy == 0) return;
+    if (next == 1f && zoom != 1f) {
+      fit();
+      if (onViewportChanged != null) onViewportChanged.run();
+      return;
+    }
     transform.postScale(next / zoom, next / zoom, x, y);
+    transform.postTranslate(dx, dy);
     zoom = next;
     constrain();
+  }
+
+  @Override
+  public boolean pan(float dx, float dy) {
+    if (getDrawable() == null) return false;
+    imageBounds(drawBounds);
+    float x = panDelta(drawBounds.left, drawBounds.right, getWidth(), dx);
+    float y = panDelta(drawBounds.top, drawBounds.bottom, getHeight(), dy);
+    if (Math.abs(x) < .05f && Math.abs(y) < .05f) return false;
+    transform.postTranslate(x, y);
+    setImageMatrix(transform);
+    if (onViewportChanged != null) onViewportChanged.run();
+    return true;
+  }
+
+  private static float panDelta(float start, float end, int viewport, float delta) {
+    return end - start <= viewport ? 0 : Math.max(viewport - end, Math.min(-start, delta));
   }
 
   private void constrain() {

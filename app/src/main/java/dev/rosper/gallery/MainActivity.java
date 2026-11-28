@@ -1123,15 +1123,20 @@ public final class MainActivity extends AppCompatActivity {
   }
 
   void returnToLibrary() {
+    returnToLibrary(0f);
+  }
+
+  void returnToLibrary(float velocity) {
     if (viewer == null) return;
     library.setVisibility(View.VISIBLE);
     Viewer opened = viewer;
     Timeline timeline = activePage().timeline;
-    if (!opened.closeTo(
+    opened.closeTo(
         timeline == null ? null : timeline.visibleTile(opened.item()),
+        velocity,
         () -> {
           if (viewer == opened) closeViewer();
-        })) closeViewer();
+        });
   }
 
   void closeViewer() {

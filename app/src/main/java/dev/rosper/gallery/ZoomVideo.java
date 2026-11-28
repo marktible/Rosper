@@ -32,20 +32,29 @@ final class ZoomVideo extends View implements MediaGestures.Viewport {
     return gestures.isZoomed();
   }
 
+  void stopMotion() {
+    gestures.cancel();
+  }
+
   @Override
   public float zoom() {
     return zoom;
   }
 
   @Override
-  public void scale(float target, float x, float y) {
+  public float maxZoom() {
+    return 8f;
+  }
+
+  @Override
+  public void scale(float target, float x, float y, float dx, float dy) {
     if (surface.getWidth() == 0 || surface.getHeight() == 0) return;
-    float next = Math.max(1f, Math.min(8f, target));
+    float next = Math.max(1f, Math.min(maxZoom(), target));
     float ratio = next / zoom;
     float px = x - content.getLeft() - surface.getLeft();
     float py = y - content.getTop() - surface.getTop();
-    offsetX = px - (px - offsetX) * ratio;
-    offsetY = py - (py - offsetY) * ratio;
+    offsetX = px - (px - offsetX) * ratio + dx;
+    offsetY = py - (py - offsetY) * ratio + dy;
     zoom = next;
     apply();
   }

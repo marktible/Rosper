@@ -11,7 +11,9 @@ final class MediaGestures {
   interface Viewport {
     float zoom();
 
-    void scale(float zoom, float x, float y);
+    float maxZoom();
+
+    void scale(float zoom, float x, float y, float dx, float dy);
 
     boolean pan(float dx, float dy);
   }
@@ -22,6 +24,7 @@ final class MediaGestures {
   private final GestureDetector gestures;
   private ValueAnimator animation, fling;
   private boolean pinchGesture;
+  private float focusX, focusY;
 
   MediaGestures(MainActivity activity, View view, Viewport viewport) {
     settings = activity.settings;
@@ -31,8 +34,19 @@ final class MediaGestures {
             activity,
             new ScaleGestureDetector.SimpleOnScaleGestureListener() {
               @Override
+              public boolean onScaleBegin(ScaleGestureDetector d) {
+                focusX = d.getFocusX();
+                focusY = d.getFocusY();
+                return true;
+              }
+
+              @Override
               public boolean onScale(ScaleGestureDetector d) {
-                viewport.scale(viewport.zoom() * d.getScaleFactor(), d.getFocusX(), d.getFocusY());
+                float x = d.getFocusX(), y = d.getFocusY();
+                viewport.scale(
+                    viewport.zoom() * d.getScaleFactor(), focusX, focusY, x - focusX, y - focusY);
+                focusX = x;
+                focusY = y;
                 return true;
               }
             });
@@ -59,10 +73,7 @@ final class MediaGestures {
 
               @Override
               public boolean onScroll(MotionEvent a, MotionEvent b, float dx, float dy) {
-                if (isZoomed() && !pinch.isInProgress()) {
-                  float gain = panGain();
-                  viewport.pan(-dx * gain, -dy * gain);
-                }
+                if (isZoomed() && !pinch.isInProgress()) viewport.pan(-dx, -dy);
                 return true;
               }
 
@@ -101,14 +112,10 @@ final class MediaGestures {
     }
   }
 
-  private float panGain() {
-    return 1.3f + Math.min(.4f, (viewport.zoom() - 1f) * .18f);
-  }
-
   private void fling(float vx, float vy) {
-    int duration = settings.duration(300);
+    int duration = settings.duration(460);
     if (duration == 0) return;
-    float gain = panGain() * duration / 3000f;
+    float travel = duration / 3000f;
     float[] last = {0f};
     fling = ValueAnimator.ofFloat(0f, 1f);
     fling.setDuration(duration);
@@ -116,7 +123,7 @@ final class MediaGestures {
     fling.addUpdateListener(
         frame -> {
           float progress = (float) frame.getAnimatedValue();
-          float step = (progress - last[0]) * gain;
+          float step = (progress - last[0]) * travel;
           last[0] = progress;
           if (step > 0 && !viewport.pan(vx * step, vy * step)) frame.cancel();
         });
@@ -125,15 +132,16 @@ final class MediaGestures {
 
   private void animateZoom(float target, float x, float y) {
     cancel();
+    target = Math.min(target, viewport.maxZoom());
     int duration = settings.duration(260);
     if (duration == 0) {
-      viewport.scale(target, x, y);
+      viewport.scale(target, x, y, 0f, 0f);
       return;
     }
     animation = ValueAnimator.ofFloat(viewport.zoom(), target);
     animation.setDuration(duration);
     animation.setInterpolator(new FastOutSlowInInterpolator());
-    animation.addUpdateListener(a -> viewport.scale((float) a.getAnimatedValue(), x, y));
+    animation.addUpdateListener(a -> viewport.scale((float) a.getAnimatedValue(), x, y, 0f, 0f));
     animation.start();
   }
 }

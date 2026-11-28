@@ -26,7 +26,7 @@ final class SwipeStage extends FrameLayout {
   private final BooleanSupplier zoomed;
   private final IntPredicate available;
   private final IntConsumer page;
-  private final Runnable dismiss;
+  private final Consumer<Float> dismiss;
   private final int slop, flingVelocity;
   private final GallerySettings settings;
   private ValueAnimator animator;
@@ -41,7 +41,7 @@ final class SwipeStage extends FrameLayout {
       BooleanSupplier zoomed,
       IntPredicate available,
       IntConsumer page,
-      Runnable dismiss) {
+      Consumer<Float> dismiss) {
     super(c);
     settings = c.settings;
     this.zoomed = zoomed;
@@ -72,11 +72,19 @@ final class SwipeStage extends FrameLayout {
     return axis != 0 || animator != null;
   }
 
-  void reset() {
+  void stopMotion() {
     stopSettle();
     releaseVelocity();
     axis = 0;
+  }
+
+  void reset() {
+    stopMotion();
     move(0, 0);
+  }
+
+  float dismissFraction() {
+    return Math.min(1f, content.getTranslationY() / Math.max(1, getHeight() * .55f));
   }
 
   private void stopSettle() {
@@ -106,7 +114,11 @@ final class SwipeStage extends FrameLayout {
     content.setTranslationX(x);
     if (content.getTranslationY() != y) {
       content.setTranslationY(y);
-      if (dismissProgress != null) dismissProgress.accept(y / Math.max(1, getHeight()));
+      float progress = dismissFraction();
+      float scale = 1f - .24f * progress;
+      content.setScaleX(scale);
+      content.setScaleY(scale);
+      if (dismissProgress != null) dismissProgress.accept(progress);
     }
     int direction = direction(x);
     boolean show = x != 0 && canPage(direction) && neighborPreview != null;
@@ -149,14 +161,16 @@ final class SwipeStage extends FrameLayout {
     if (action == MotionEvent.ACTION_POINTER_DOWN) {
       blocked = true;
       if (axis != 0) {
-        settle(0, false, 0f);
+        settle(0, 0f);
         return true;
       }
     }
     float dx = e.getX() - startX, dy = e.getY() - startY;
     if (!blocked && axis == 0 && action == MotionEvent.ACTION_MOVE) {
       if (Math.abs(dx) > slop && Math.abs(dx) > Math.abs(dy) * 1.25f) axis = 1;
-      else if (dy > slop && dy > Math.abs(dx) * 1.25f) axis = 2;
+      else if (Math.abs(dy) > slop
+          && Math.abs(dy) > Math.abs(dx) * 1.25f
+          && (dy > 0 || offsetY > 0)) axis = 2;
       if (axis != 0) {
         MotionEvent cancel = MotionEvent.obtain(e);
         cancel.setAction(MotionEvent.ACTION_CANCEL);
@@ -167,7 +181,7 @@ final class SwipeStage extends FrameLayout {
     if (axis == 0) {
       super.dispatchTouchEvent(e);
       if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-        if (content.getTranslationX() != 0 || content.getTranslationY() != 0) settle(0, false, 0f);
+        if (content.getTranslationX() != 0 || content.getTranslationY() != 0) settle(0, 0f);
         else releaseVelocity();
       }
       return true;
@@ -177,7 +191,10 @@ final class SwipeStage extends FrameLayout {
         float x = offsetX + dx;
         float shown = canPage(direction(x)) ? x : x * .24f;
         move(Math.max(-getWidth(), Math.min(getWidth(), shown)), 0);
-      } else move(0, Math.min(getHeight(), Math.max(0, offsetY + dy)));
+      } else {
+        float travel = dy - Math.copySign(Math.min(Math.abs(dy), slop), dy);
+        move(0, Math.min(getHeight(), Math.max(0, offsetY + travel)));
+      }
     }
     if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
       int next = 0;
@@ -200,26 +217,33 @@ final class SwipeStage extends FrameLayout {
               && Math.abs(speedX) > flingVelocity
               && Math.abs(speedX) > Math.abs(speedY)
               && canPage(direction(speedX))) next = direction(speedX);
-        } else
-          close = content.getTranslationY() > Math.min(getHeight() * .22f, Ui.dp(getContext(), 88));
+        } else {
+          float travel = content.getTranslationY();
+          close =
+              travel > Math.min(getHeight() * .22f, Ui.dp(getContext(), 88))
+                  || (travel > slop && speedY > flingVelocity && speedY > Math.abs(speedX));
+        }
       }
-      settle(next, close, axis == 1 ? speedX : speedY);
+      if (close) {
+        stopMotion();
+        dismiss.accept(Math.max(0f, speedY));
+      } else settle(next, axis == 1 ? speedX : speedY);
     }
     return true;
   }
 
-  private void settle(int next, boolean close, float velocity) {
+  private void settle(int next, float velocity) {
     stopSettle();
     releaseVelocity();
     axis = 0;
     float fromX = content.getTranslationX(), fromY = content.getTranslationY();
-    float toX = -next * getWidth(), toY = close ? getHeight() : 0;
-    float distance = next != 0 || fromX != 0f ? toX - fromX : toY - fromY;
+    float toX = -next * getWidth();
+    float distance = next != 0 || fromX != 0f ? toX - fromX : -fromY;
     int dimension = next != 0 || fromX != 0f ? getWidth() : getHeight();
     float fraction = Math.min(1f, Math.abs(distance) / Math.max(1, dimension));
     int duration = settings.duration(125 + Math.round(150 * (float) Math.sqrt(fraction)));
-    if (duration == 0 || (fromX == toX && fromY == toY)) {
-      finish(next, close);
+    if (duration == 0 || (fromX == toX && fromY == 0)) {
+      finish(next);
       return;
     }
     targetPage = next;
@@ -232,7 +256,7 @@ final class SwipeStage extends FrameLayout {
     animator.addUpdateListener(
         animation -> {
           float t = (float) animation.getAnimatedValue();
-          move(fromX + (toX - fromX) * t, fromY + (toY - fromY) * t);
+          move(fromX + (toX - fromX) * t, fromY * (1f - t));
         });
     animator.addListener(
         new AnimatorListenerAdapter() {
@@ -240,16 +264,14 @@ final class SwipeStage extends FrameLayout {
           public void onAnimationEnd(Animator animation) {
             animator = null;
             targetPage = 0;
-            finish(next, close);
+            finish(next);
           }
         });
     animator.start();
   }
 
-  private void finish(int next, boolean close) {
-    if (next != 0 && access(next)) return;
-    if (close) dismiss.run();
-    else move(0, 0);
+  private void finish(int next) {
+    if (next == 0 || !access(next)) move(0, 0);
   }
 
   @Override

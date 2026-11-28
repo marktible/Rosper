@@ -695,6 +695,42 @@ public class GalleryTest {
     }
   }
 
+  @Test
+  public void tallPhotosCanZoomPastEightTimesAndFollowThePan() throws Exception {
+    var item = asset("original.jpg");
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      activity.onActivity(a -> a.open(new Library.Stack(List.of(item), null)));
+      await(
+          activity,
+          a -> photo(a) != null && photo(a).getWidth() > 0 && photo(a).getDrawable() != null);
+      activity.onActivity(
+          a -> {
+            ZoomImage image = photo(a);
+            assertEquals(4f, image.maxZoom(), .0001f);
+            image.display(
+                new android.graphics.drawable.BitmapDrawable(
+                    a.getResources(), Bitmap.createBitmap(127, 2490, Bitmap.Config.ARGB_8888)),
+                true);
+            image.sourceSize(1272, 24901);
+            float x = image.getWidth() / 2f, y = image.getHeight() / 2f;
+            assertTrue(image.maxZoom() > 8f);
+            image.scale(image.maxZoom() * 2, x, y, 0, 0);
+            assertEquals(image.maxZoom(), image.zoom(), .0001f);
+            assertEquals(1.5f, image.sourceScale(), .0001f);
+            var before = new android.graphics.RectF();
+            var after = new android.graphics.RectF();
+            image.imageBounds(before);
+            assertTrue(image.pan(0, 40));
+            image.imageBounds(after);
+            assertEquals(before.top + 40, after.top, .01f);
+            float anchor = (y - after.top) / after.height();
+            image.scale(image.zoom() * .9f, x, y, 0, 50);
+            image.imageBounds(after);
+            assertEquals(y + 50, after.top + anchor * after.height(), .01f);
+          });
+    }
+  }
+
   private static float scaleOf(ZoomImage image) {
     float[] values = new float[9];
     image.getImageMatrix().getValues(values);
@@ -1267,6 +1303,140 @@ public class GalleryTest {
   }
 
   @Test
+  public void fullscreenSwipeShrinksThePhotoAndReturnsToTheSameTile() throws Exception {
+    var item = asset("original.jpg");
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      openTimelinePhoto(activity, item);
+      var tile = new android.widget.ImageView[1];
+      var thumbnail = new android.graphics.drawable.Drawable[1];
+      activity.onActivity(
+          a -> {
+            tile[0] = galleryTimeline(a).visibleTile(item);
+            thumbnail[0] = tile[0].getDrawable();
+            SwipeStage stage = (SwipeStage) photo(a).getParent().getParent();
+            var bg =
+                (android.graphics.drawable.ColorDrawable)
+                    ((View) stage.getParent()).getBackground();
+            float x = stage.getWidth() / 2f, y = stage.getHeight() / 3f;
+            long now = android.os.SystemClock.uptimeMillis();
+            motion(stage, now, now, MotionEvent.ACTION_DOWN, x, y);
+            motion(stage, now, now + 100, MotionEvent.ACTION_MOVE, x, y + a.dp(36));
+            assertTrue(stage.content.getScaleX() < 1f);
+            assertTrue(bg.getAlpha() < 255);
+            motion(stage, now, now + 200, MotionEvent.ACTION_CANCEL, x, y + a.dp(36));
+          });
+      await(
+          activity, a -> ((SwipeStage) photo(a).getParent().getParent()).content.getScaleX() == 1f);
+      activity.onActivity(
+          a -> {
+            SwipeStage stage = (SwipeStage) photo(a).getParent().getParent();
+            dragStage(stage, 0f, .22f);
+            assertTrue(stage.isAttachedToWindow());
+            assertTrue(stage.content.getScaleX() < 1f);
+            assertEquals(View.INVISIBLE, tile[0].getVisibility());
+          });
+      await(activity, a -> photo(a) == null && galleryTimeline(a).visibleTile(item) != null);
+      activity.onActivity(a -> assertSame(thumbnail[0], tile[0].getDrawable()));
+    }
+  }
+
+  @Test
+  public void backMorphsTheCurrentZoomedCropIntoTheLibraryTile() throws Exception {
+    var item = asset("original.jpg");
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      openTimelinePhoto(activity, item);
+      var initialScale = new float[1];
+      activity.onActivity(
+          a -> {
+            initialScale[0] = scaleOf(photo(a));
+            doubleTap(photo(a));
+          });
+      await(activity, a -> scaleOf(photo(a)) >= initialScale[0] * 2.49f);
+      var stage = new SwipeStage[1];
+      var tile = new android.widget.ImageView[1];
+      activity.onActivity(
+          a -> {
+            ZoomImage image = photo(a);
+            stage[0] = (SwipeStage) image.getParent().getParent();
+            tile[0] = galleryTimeline(a).visibleTile(item);
+            var zoomed = new android.graphics.Matrix(image.getImageMatrix());
+            a.getOnBackPressedDispatcher().onBackPressed();
+            assertTrue(stage[0].isAttachedToWindow());
+            assertEquals(zoomed, image.getImageMatrix());
+            assertEquals(View.INVISIBLE, tile[0].getVisibility());
+          });
+      await(activity, a -> !stage[0].isAttachedToWindow());
+      activity.onActivity(a -> assertEquals(View.VISIBLE, tile[0].getVisibility()));
+    }
+  }
+
+  private static void openTimelinePhoto(ActivityScenario<MainActivity> activity, Library.Item item)
+      throws Exception {
+    await(
+        activity,
+        a ->
+            activePage(a) != null
+                && described(a.getWindow().getDecorView(), "Reading library…") == null);
+    activity.onActivity(
+        a -> galleryTimeline(a).show(List.of(new Library.Stack(List.of(item), null)), false));
+    await(activity, a -> galleryTimeline(a).visibleTile(item) != null);
+    activity.onActivity(
+        a -> ((View) galleryTimeline(a).visibleTile(item).getParent().getParent()).performClick());
+    await(activity, a -> photo(a) != null && photo(a).getDrawable() != null);
+  }
+
+  @Test
+  public void distantBurstSelectionDisplaysItsStripPreviewAtOnce() throws Exception {
+    var first = asset("original.jpg");
+    var distant = asset("bands.jxl");
+    var items = new java.util.ArrayList<>(java.util.Collections.nCopies(16, first));
+    items.set(15, distant);
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      activity.onActivity(a -> a.open(new Library.Stack(items, null)));
+      await(activity, a -> described(a.getWindow().getDecorView(), "Burst frame 1 of 16") != null);
+      activity.onActivity(
+          a ->
+              ((RecyclerView)
+                      described(a.getWindow().getDecorView(), "Burst frame 1 of 16").getParent())
+                  .scrollToPosition(15));
+      await(
+          activity,
+          a ->
+              described(a.getWindow().getDecorView(), "Burst frame 16 of 16")
+                      instanceof android.widget.ImageView tile
+                  && tile.getDrawable() != null);
+      var thumbnail = new android.graphics.drawable.BitmapDrawable[1];
+      activity.onActivity(
+          a -> {
+            var tile =
+                (android.widget.ImageView)
+                    described(a.getWindow().getDecorView(), "Burst frame 16 of 16");
+            thumbnail[0] = (android.graphics.drawable.BitmapDrawable) tile.getDrawable();
+            assertTrue(tile.performClick());
+            assertTrue(photo(a).getDrawable() instanceof android.graphics.drawable.BitmapDrawable);
+            assertSame(
+                thumbnail[0].getBitmap(),
+                ((android.graphics.drawable.BitmapDrawable) photo(a).getDrawable()).getBitmap());
+          });
+      await(
+          activity,
+          a -> described(a.getWindow().getDecorView(), "Burst frame 16 of 16").isSelected());
+      activity.onActivity(
+          a ->
+              assertSame(
+                  thumbnail[0],
+                  ((android.widget.ImageView)
+                          described(a.getWindow().getDecorView(), "Burst frame 16 of 16"))
+                      .getDrawable()));
+      await(
+          activity,
+          a ->
+              photo(a).getDrawable() instanceof android.graphics.drawable.BitmapDrawable full
+                  && full.getBitmap() != thumbnail[0].getBitmap());
+    }
+  }
+
+  @Test
   public void albumsAnimateInBothDirectionsWithoutRebindingTheCover() throws Exception {
     String file = "RosperAlbum-" + System.nanoTime() + ".jpg";
     Uri uri = addSearchFixture(file, "original.jpg", false);
@@ -1435,8 +1605,30 @@ public class GalleryTest {
               described(a.getWindow().getDecorView(), "Video player")
                       instanceof androidx.media3.ui.PlayerView v
                   && v.getWidth() > 0);
-      activity.onActivity(a -> drag(a, "Video player", 0, .54f));
+      activity.onActivity(
+          a -> {
+            SwipeStage stage = findSwipeStage(a.getWindow().getDecorView());
+            dragStage(stage, 0, .54f);
+            assertTrue(stage.isAttachedToWindow());
+            assertEquals(1f, stage.getAlpha(), .001f);
+          });
       await(activity, a -> described(a.getWindow().getDecorView(), "Back to library") == null);
+      activity.onActivity(a -> a.open(new Library.Stack(List.of(stack.members().get(1)), null)));
+      await(
+          activity,
+          a ->
+              described(a.getWindow().getDecorView(), "Video player")
+                      instanceof androidx.media3.ui.PlayerView v
+                  && v.getWidth() > 0);
+      var exitStage = new SwipeStage[1];
+      activity.onActivity(
+          a -> {
+            exitStage[0] = findSwipeStage(a.getWindow().getDecorView());
+            a.getOnBackPressedDispatcher().onBackPressed();
+          });
+      await(activity, a -> !exitStage[0].isAttachedToWindow() || exitStage[0].getScaleX() < 1f);
+      activity.onActivity(a -> assertEquals(1f, exitStage[0].getAlpha(), .001f));
+      await(activity, a -> !exitStage[0].isAttachedToWindow());
     }
   }
 }

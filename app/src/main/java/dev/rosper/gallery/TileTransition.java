@@ -12,7 +12,7 @@ import java.util.function.Consumer;
 /** Draws the moving photo and its backdrop between the media and viewer controls. */
 final class TileTransition extends View {
   private final FrameLayout viewer;
-  private final View media;
+  private final SwipeStage media;
   private final ImageView tile;
   private final ColorDrawable backdrop;
   private boolean towardViewer;
@@ -25,6 +25,10 @@ final class TileTransition extends View {
   private final Matrix transform = new Matrix();
   private final Rect tileClip = new Rect();
   private final RectF start = new RectF(), end = new RectF(), bounds = new RectF();
+  private final RectF photoBounds = new RectF(), endClip = new RectF();
+  private final Path outline = new Path();
+  private ZoomImage photo;
+  private float initialBackdrop = 1f, initialChrome = 1f, releaseVelocity, drift;
   private ValueAnimator animator;
   private float downX, downY, heldProgress;
   private boolean tracking, dragging;
@@ -36,7 +40,7 @@ final class TileTransition extends View {
 
   TileTransition(
       FrameLayout viewer,
-      View media,
+      SwipeStage media,
       ImageView tile,
       Bitmap bitmap,
       boolean opening,
@@ -54,16 +58,27 @@ final class TileTransition extends View {
     this.backdrop = backdrop;
     this.chrome = chrome;
     this.complete = complete;
-    shader = new BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+    shader =
+        bitmap == null
+            ? null
+            : new BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
     paint.setShader(shader);
     radius = Ui.dp(getContext(), 9);
     slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
   }
 
+  void startFrom(ZoomImage photo, float background, float chromeAlpha, float velocity) {
+    this.photo = photo;
+    initialBackdrop = background;
+    initialChrome = chromeAlpha;
+    releaseVelocity = velocity;
+    start();
+  }
+
   void start() {
     tile.getLocalVisibleRect(tileClip);
     viewer.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-    media.setVisibility(INVISIBLE);
+    if (towardViewer) media.setVisibility(INVISIBLE);
     tile.setVisibility(INVISIBLE);
     viewer.addView(this, 1, new FrameLayout.LayoutParams(-1, -1));
     update(towardViewer ? 0 : 1);
@@ -89,25 +104,42 @@ final class TileTransition extends View {
                   point[0] - origin[0] + tile.getWidth(),
                   point[1] - origin[1] + tile.getHeight());
               media.getLocationInWindow(point);
-              float scale =
-                  Math.min(
-                      (float) media.getWidth() / bitmap.getWidth(),
-                      (float) media.getHeight() / bitmap.getHeight());
-              float cx = point[0] - origin[0] + media.getWidth() / 2f;
-              float cy = point[1] - origin[1] + media.getHeight() / 2f;
-              float halfW = bitmap.getWidth() * scale / 2f;
-              float halfH = bitmap.getHeight() * scale / 2f;
-              end.set(cx - halfW, cy - halfH, cx + halfW, cy + halfH);
+              setMediaBounds(point[0] - origin[0], point[1] - origin[1]);
+              media.setVisibility(INVISIBLE);
               if (!tracking) settle(towardViewer, duration);
             });
+  }
+
+  private void setMediaBounds(float x, float y) {
+    if (photo == null) {
+      float scale =
+          Math.min(
+              (float) media.getWidth() / bitmap.getWidth(),
+              (float) media.getHeight() / bitmap.getHeight());
+      float cx = x + media.getWidth() / 2f, cy = y + media.getHeight() / 2f;
+      float halfW = bitmap.getWidth() * scale / 2f, halfH = bitmap.getHeight() * scale / 2f;
+      end.set(cx - halfW, cy - halfH, cx + halfW, cy + halfH);
+      endClip.set(end);
+      return;
+    }
+    View content = media.content;
+    float scale = content.getScaleX();
+    x += content.getTranslationX() + content.getPivotX() * (1f - scale);
+    y += content.getTranslationY() + content.getPivotY() * (1f - scale);
+    photo.imageBounds(photoBounds);
+    end.set(
+        x + photoBounds.left * scale, y + photoBounds.top * scale,
+        x + photoBounds.right * scale, y + photoBounds.bottom * scale);
+    endClip.set(x, y, x + photo.getWidth() * scale, y + photo.getHeight() * scale);
+    if (!endClip.intersect(end)) endClip.set(end);
   }
 
   private void update(float t) {
     progress = t;
     // Fade the gallery into the viewer's own theme surface underneath the moving photo.
-    backdrop.setAlpha(Math.round(255 * t));
+    backdrop.setAlpha(Math.round(255 * initialBackdrop * t));
     float tools = Math.max(0f, (t - .55f) / .45f);
-    chrome.accept(tools * tools * (3f - 2f * tools));
+    chrome.accept(initialChrome * tools * tools * (3f - 2f * tools));
     invalidate();
   }
 
@@ -117,8 +149,30 @@ final class TileTransition extends View {
     bounds.set(
         mix(start.left, end.left, t), mix(start.top, end.top, t),
         mix(start.right, end.right, t), mix(start.bottom, end.bottom, t));
+    bounds.offset(0, drift);
     if (bounds.isEmpty()) return;
 
+    int saved = canvas.save();
+    canvas.clipRect(
+        mix(start.left + tileClip.left, endClip.left, t),
+        mix(start.top + tileClip.top, endClip.top, t) + drift,
+        mix(start.left + tileClip.right, endClip.right, t),
+        mix(start.top + tileClip.bottom, endClip.bottom, t) + drift);
+    float corner = (1 - t) * radius;
+    if (photo != null) {
+      outline.rewind();
+      outline.addRoundRect(bounds, corner, corner, Path.Direction.CW);
+      canvas.clipPath(outline);
+      float scale =
+          Math.max(bounds.width() / photoBounds.width(), bounds.height() / photoBounds.height());
+      canvas.translate(
+          bounds.centerX() - photoBounds.centerX() * scale,
+          bounds.centerY() - photoBounds.centerY() * scale);
+      canvas.scale(scale, scale);
+      photo.draw(canvas);
+      canvas.restoreToCount(saved);
+      return;
+    }
     float scale =
         Math.max(bounds.width() / bitmap.getWidth(), bounds.height() / bitmap.getHeight());
     transform.setScale(scale, scale);
@@ -127,13 +181,6 @@ final class TileTransition extends View {
         bounds.centerY() - bitmap.getHeight() * scale / 2f);
     shader.setLocalMatrix(transform);
 
-    float left = mix(start.left + tileClip.left, end.left, t);
-    float top = mix(start.top + tileClip.top, end.top, t);
-    float right = mix(start.left + tileClip.right, end.right, t);
-    float bottom = mix(start.top + tileClip.bottom, end.bottom, t);
-    int saved = canvas.save();
-    canvas.clipRect(left, top, right, bottom);
-    float corner = (1 - t) * radius;
     canvas.drawRoundRect(bounds, corner, corner, paint);
     canvas.restoreToCount(saved);
   }
@@ -197,7 +244,13 @@ final class TileTransition extends View {
     animator = ValueAnimator.ofFloat(progress, target);
     animator.setDuration(millis);
     animator.setInterpolator(new android.view.animation.PathInterpolator(.24f, 0f, .18f, 1f));
-    animator.addUpdateListener(animation -> update((float) animation.getAnimatedValue()));
+    float lead = Math.min(getHeight() * .12f, releaseVelocity * millis / 1000f);
+    animator.addUpdateListener(
+        animation -> {
+          float time = Math.min(1f, (float) animation.getCurrentPlayTime() / millis);
+          drift = lead * time * (1f - time) * (1f - time);
+          update((float) animation.getAnimatedValue());
+        });
     animator.addListener(
         new AnimatorListenerAdapter() {
           @Override
