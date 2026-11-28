@@ -1,0 +1,33 @@
+<resources>
+    <string name="video_rewind">Back 10 seconds</string>
+    <string name="video_forward">Forward 10 seconds</string>
+    <string name="video_speed">Playback speed</string>
+    <string name="video_speed_description">Playback speed, %1$s</string>
+    <string name="video_speed_format">%1$s×</string>
+
+    <style name="Widget.Rosper.VideoTime" parent="">
+        <item name="android:layout_width">wrap_content</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:minWidth">34dp</item>
+        <item name="android:gravity">center</item>
+        <item name="android:textColor">#F2E8E0</item>
+        <item name="android:textSize">12sp</item>
+        <item name="android:fontFeatureSettings">tnum</item>
+        <item name="android:includeFontPadding">false</item>
+    </style>
+    <style name="Widget.Rosper.VideoButton" parent="">
+        <item name="android:layout_width">48dp</item>
+        <item name="android:layout_height">48dp</item>
+        <item name="android:layout_gravity">center_vertical</item>
+        <item name="android:scaleType">center</item>
+        <item name="android:background">?android:attr/selectableItemBackgroundBorderless</item>
+        <item name="android:focusable">true</item>
+        <item name="android:tint">#F2E8E0</item>
+    </style>
+    <style name="Widget.Rosper.VideoButton.Primary">
+        <item name="android:layout_width">56dp</item>
+        <item name="android:layout_height">56dp</item>
+        <item name="android:background">@drawable/video_play_background</item>
+        <item name="android:tint">#32170C</item>
+    </style>
+</resources>

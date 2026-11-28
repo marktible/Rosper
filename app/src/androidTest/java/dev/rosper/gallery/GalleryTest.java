@@ -231,9 +231,25 @@ public class GalleryTest {
         assertEquals(
             Integer.valueOf(android.view.PixelCopy.SUCCESS),
             copied.poll(15, java.util.concurrent.TimeUnit.SECONDS));
-        assertTrue("Rendered pixels for " + name, hasLightPixel(shot));
+        int[] surface = new int[1];
+        activity.onActivity(a -> surface[0] = a.color(R.color.surface));
+        assertTrue("Rendered pixels for " + name, hasPhotoPixels(shot, surface[0]));
       }
     }
+  }
+
+  private static boolean hasPhotoPixels(Bitmap shot, int surface) {
+    for (int y = shot.getHeight() / 4; y < shot.getHeight() * 3 / 4; y++) {
+      for (int x = shot.getWidth() / 4; x < shot.getWidth() * 3 / 4; x++) {
+        int pixel = shot.getPixel(x, y);
+        int difference =
+            Math.abs(Color.red(pixel) - Color.red(surface))
+                + Math.abs(Color.green(pixel) - Color.green(surface))
+                + Math.abs(Color.blue(pixel) - Color.blue(surface));
+        if (difference > 72) return true;
+      }
+    }
+    return false;
   }
 
   private static boolean hasLightPixel(Bitmap bitmap) {
@@ -580,6 +596,8 @@ public class GalleryTest {
             View library = frame.getChildAt(0);
             long start = android.os.SystemClock.uptimeMillis();
             SwipeStage stage = findSwipeStage(viewer);
+            var backdrop = (android.graphics.drawable.ColorDrawable) viewer.getBackground();
+            assertEquals(0, backdrop.getAlpha());
             assertEquals(View.INVISIBLE, stage.getVisibility());
             assertEquals(View.INVISIBLE, tile.getVisibility());
             viewer
@@ -589,8 +607,12 @@ public class GalleryTest {
                       @Override
                       public boolean onPreDraw() {
                         if (android.os.SystemClock.uptimeMillis() - start > 65
-                            && stage.getVisibility() == View.INVISIBLE) {
-                          assertEquals(0f, viewer.getAlpha(), .001f);
+                            && stage.getVisibility() == View.INVISIBLE
+                            && backdrop.getAlpha() > 0
+                            && backdrop.getAlpha() < 255) {
+                          assertEquals(
+                              a.color(R.color.surface) & 0x00ffffff,
+                              backdrop.getColor() & 0x00ffffff);
                           assertEquals(View.VISIBLE, library.getVisibility());
                           assertEquals(View.INVISIBLE, tile.getVisibility());
                           assertEquals(
@@ -599,8 +621,11 @@ public class GalleryTest {
                                   .getColor());
                           middle.set(true);
                         }
-                        if (viewer.getAlpha() == 1)
+                        if (stage.getVisibility() == View.VISIBLE) {
+                          assertEquals(255, backdrop.getAlpha());
+                          assertEquals(a.color(R.color.surface), backdrop.getColor());
                           viewer.getViewTreeObserver().removeOnPreDrawListener(this);
+                        }
                         return true;
                       }
                     });
@@ -836,7 +861,7 @@ public class GalleryTest {
                 (androidx.media3.ui.PlayerView)
                     described(a.getWindow().getDecorView(), "Video player");
             assertSame(player[0], video.getPlayer());
-            var seek = video.findViewById(androidx.media3.ui.R.id.exo_progress);
+            var seek = a.findViewById(androidx.media3.ui.R.id.exo_progress);
             var share = described(a.getWindow().getDecorView(), "Share");
             var bounds = new android.graphics.Rect();
             var tools = new android.graphics.Rect();
@@ -853,6 +878,76 @@ public class GalleryTest {
                     described(a.getWindow().getDecorView(), "Video player");
             return video.getVideoSurfaceView().getScaleX() <= 1.001f;
           });
+    }
+  }
+
+  @Test
+  public void videoPanelScrubsSkipsAndChangesSpeed() throws Exception {
+    var item = asset("clip.mp4");
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      activity.onActivity(a -> a.open(new Library.Stack(List.of(item), null)));
+      await(
+          activity,
+          a -> {
+            var video =
+                (androidx.media3.ui.PlayerView)
+                    described(a.getWindow().getDecorView(), "Video player");
+            return video != null
+                && video.getPlayer() != null
+                && video.getPlayer().getPlaybackState()
+                    == androidx.media3.common.Player.STATE_READY;
+          });
+      var current = new androidx.media3.common.Player[1];
+      activity.onActivity(
+          a -> {
+            var video =
+                (androidx.media3.ui.PlayerView)
+                    described(a.getWindow().getDecorView(), "Video player");
+            current[0] = video.getPlayer();
+            View playPause = a.findViewById(androidx.media3.ui.R.id.exo_play_pause);
+            assertTrue(playPause.performClick());
+            assertFalse(current[0].getPlayWhenReady());
+            assertEquals(10_000L, current[0].getSeekBackIncrement());
+            assertEquals(10_000L, current[0].getSeekForwardIncrement());
+            View seek = a.findViewById(androidx.media3.ui.R.id.exo_progress);
+            assertTrue(seek.isShown());
+            assertTrue(seek.getHeight() >= a.dp(48));
+            var time =
+                (android.widget.TextView) a.findViewById(androidx.media3.ui.R.id.exo_duration);
+            assertFalse(time.getText().toString().isEmpty());
+            long now = android.os.SystemClock.uptimeMillis();
+            motion(
+                seek,
+                now,
+                now,
+                MotionEvent.ACTION_DOWN,
+                seek.getWidth() * .20f,
+                seek.getHeight() / 2f);
+            motion(
+                seek,
+                now,
+                now + 50,
+                MotionEvent.ACTION_MOVE,
+                seek.getWidth() * .50f,
+                seek.getHeight() / 2f);
+            motion(
+                seek,
+                now,
+                now + 70,
+                MotionEvent.ACTION_UP,
+                seek.getWidth() * .50f,
+                seek.getHeight() / 2f);
+          });
+      await(activity, a -> current[0].getCurrentPosition() > current[0].getDuration() * .35);
+      activity.onActivity(
+          a -> assertTrue(a.findViewById(androidx.media3.ui.R.id.exo_rew).performClick()));
+      await(activity, a -> current[0].getCurrentPosition() < 100);
+      activity.onActivity(
+          a -> assertTrue(a.findViewById(androidx.media3.ui.R.id.exo_ffwd).performClick()));
+      await(activity, a -> current[0].getCurrentPosition() >= current[0].getDuration() - 100);
+      activity.onActivity(a -> assertTrue(a.findViewById(R.id.video_speed).performClick()));
+      tapText("1.5×");
+      await(activity, a -> current[0].getPlaybackParameters().speed == 1.5f);
     }
   }
 
@@ -1101,9 +1196,12 @@ public class GalleryTest {
             var stage = findSwipeStage(viewer);
             viewer.postDelayed(
                 () -> {
-                  assertEquals(0f, viewer.getAlpha(), .001f);
+                  var backdrop = (android.graphics.drawable.ColorDrawable) viewer.getBackground();
+                  assertTrue(backdrop.getAlpha() > 0 && backdrop.getAlpha() < 255);
+                  int before = backdrop.getAlpha();
                   assertEquals(View.INVISIBLE, tile.getVisibility());
                   a.getOnBackPressedDispatcher().onBackPressed();
+                  assertEquals(before, backdrop.getAlpha(), 5);
                   assertTrue(viewer.isAttachedToWindow());
                   assertEquals(View.INVISIBLE, stage.getVisibility());
                   intercepted.set(true);

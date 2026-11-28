@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<merge xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical">
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:gravity="center_vertical"
+            android:layoutDirection="ltr">
+            <TextView android:id="@id/exo_position" style="@style/Widget.Rosper.VideoTime" />
+            <androidx.media3.ui.DefaultTimeBar
+                android:id="@id/exo_progress"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:layout_marginHorizontal="8dp"
+                android:focusable="true"
+                app:bar_height="4dp"
+                app:touch_target_height="48dp"
+                app:played_color="#FFB584"
+                app:buffered_color="#B59E8F"
+                app:unplayed_color="#65554C"
+                app:scrubber_color="#FFDBC5"
+                app:scrubber_enabled_size="12dp"
+                app:scrubber_dragged_size="18dp" />
+            <TextView android:id="@id/exo_duration" style="@style/Widget.Rosper.VideoTime" />
+        </LinearLayout>
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="56dp"
+            android:gravity="center_vertical">
+            <Space
+                android:layout_width="0dp"
+                android:layout_height="1dp"
+                android:layout_weight="1" />
+            <ImageButton
+                android:id="@id/exo_rew"
+                style="@style/Widget.Rosper.VideoButton"
+                android:contentDescription="@string/video_rewind" />
+            <ImageButton
+                android:id="@id/exo_play_pause"
+                android:contentDescription="@string/exo_controls_play_description"
+                style="@style/Widget.Rosper.VideoButton.Primary"
+                android:layout_marginHorizontal="4dp" />
+            <ImageButton
+                android:id="@id/exo_ffwd"
+                style="@style/Widget.Rosper.VideoButton"
+                android:contentDescription="@string/video_forward" />
+            <FrameLayout
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1">
+                <TextView
+                    android:id="@+id/video_speed"
+                    android:layout_width="wrap_content"
+                    android:layout_height="48dp"
+                    android:layout_gravity="end|center_vertical"
+                    android:minWidth="48dp"
+                    android:paddingHorizontal="4dp"
+                    android:gravity="center"
+                    android:background="?android:attr/selectableItemBackgroundBorderless"
+                    android:focusable="true"
+                    android:textColor="#FFDBC5"
+                    android:textStyle="bold"
+                    android:textSize="13sp"
+                    android:contentDescription="@string/video_speed" />
+            </FrameLayout>
+        </LinearLayout>
+    </LinearLayout>
+</merge>

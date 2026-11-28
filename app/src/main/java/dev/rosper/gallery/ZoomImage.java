@@ -1,7 +1,8 @@
 package dev.rosper.gallery;
 
+import android.animation.ValueAnimator;
 import android.graphics.*;
-import android.graphics.RectF;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.view.*;
 
@@ -14,9 +15,15 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView {
   Runnable onViewportChanged;
   private float zoom = 1;
   private final MediaGestures gestures;
+  private final GallerySettings settings;
+  private final Paint previewPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
+  private final RectF previewBounds = new RectF();
+  private ValueAnimator previewFade;
+  private Bitmap fadingPreview;
 
   ZoomImage(MainActivity c) {
     super(c);
+    settings = c.settings;
     setScaleType(ScaleType.MATRIX);
     setContentDescription("Photo");
     gestures =
@@ -44,6 +51,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView {
 
   @Override
   public boolean onTouchEvent(MotionEvent e) {
+    if (e.getActionMasked() == MotionEvent.ACTION_DOWN && previewFade != null) previewFade.end();
     return gestures.touch(e);
   }
 
@@ -59,6 +67,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView {
   void display(Drawable d, boolean reset) {
     setImageDrawable(d);
     if (reset) {
+      if (previewFade != null) previewFade.end();
       clearDetail();
       fit();
     }
@@ -66,22 +75,58 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView {
 
   void upgrade(Drawable d) {
     Drawable old = getDrawable();
-    if (!isZoomed() || old == null) {
+    if (old == d) return;
+    if (old == null
+        || old.getIntrinsicWidth() <= 0
+        || old.getIntrinsicHeight() <= 0
+        || d.getIntrinsicWidth() <= 0
+        || d.getIntrinsicHeight() <= 0) {
+      display(d, true);
+      return;
+    }
+    float x = (float) old.getIntrinsicWidth() / d.getIntrinsicWidth();
+    float y = (float) old.getIntrinsicHeight() / d.getIntrinsicHeight();
+    if (Math.abs(x - y) > Math.max(x, y) * .03f) {
+      if (!isZoomed() && old instanceof BitmapDrawable preview) fadePreview(preview, d);
+      else display(d, true);
+      return;
+    }
+    if (!isZoomed()) {
       display(d, true);
       return;
     }
     Matrix previous = new Matrix(transform);
-    float x = (float) old.getIntrinsicWidth() / d.getIntrinsicWidth(),
-        y = (float) old.getIntrinsicHeight() / d.getIntrinsicHeight();
-    if (Math.abs(x - y) > Math.max(x, y) * .03f) {
-      display(d, true);
-      return;
-    }
     setImageDrawable(d);
     clearDetail();
     previous.preScale(x, y);
     transform.set(previous);
     constrain();
+  }
+
+  private void fadePreview(BitmapDrawable preview, Drawable full) {
+    int duration = settings.duration(145);
+    if (duration == 0 || getWidth() == 0 || getHeight() == 0) {
+      display(full, true);
+      return;
+    }
+    RectF previous = new RectF(0, 0, preview.getIntrinsicWidth(), preview.getIntrinsicHeight());
+    transform.mapRect(previous);
+    display(full, true);
+    fadingPreview = preview.getBitmap();
+    previewBounds.set(previous);
+    previewPaint.setAlpha(255);
+    previewFade = ValueAnimator.ofInt(255, 0);
+    previewFade.setDuration(duration);
+    previewFade.addUpdateListener(
+        animation -> {
+          previewPaint.setAlpha((int) animation.getAnimatedValue());
+          if (previewPaint.getAlpha() == 0) {
+            fadingPreview = null;
+            previewFade = null;
+          }
+          invalidate();
+        });
+    previewFade.start();
   }
 
   void clearDetail() {
@@ -111,6 +156,8 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView {
   protected void onDraw(Canvas canvas) {
     if (detail == null || getDrawable() == null || !isZoomed()) {
       super.onDraw(canvas);
+      if (fadingPreview != null)
+        canvas.drawBitmap(fadingPreview, null, previewBounds, previewPaint);
       return;
     }
     float w = getDrawable().getIntrinsicWidth(), h = getDrawable().getIntrinsicHeight();
@@ -132,6 +179,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView {
   protected void onSizeChanged(int w, int h, int oldW, int oldH) {
     super.onSizeChanged(w, h, oldW, oldH);
     gestures.cancel();
+    if (previewFade != null) previewFade.end();
     fit();
   }
 
@@ -149,6 +197,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView {
   @Override
   protected void onDetachedFromWindow() {
     gestures.cancel();
+    if (previewFade != null) previewFade.end();
     super.onDetachedFromWindow();
   }
 

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<androidx.media3.ui.PlayerControlView
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:layout_marginHorizontal="12dp"
+    android:background="@drawable/video_controls_background"
+    android:paddingHorizontal="12dp"
+    android:paddingBottom="8dp"
+    app:animation_enabled="false"
+    app:play_icon="@drawable/ic_video_play"
+    app:pause_icon="@drawable/ic_video_pause"
+    app:rewind_icon="@drawable/ic_rewind_10"
+    app:fastforward_icon="@drawable/ic_forward_10"
+    app:controller_layout_id="@layout/video_control_content"
+    app:show_timeout="0" />

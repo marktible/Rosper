@@ -2,26 +2,29 @@ package dev.rosper.gallery;
 
 import android.animation.*;
 import android.graphics.*;
+import android.graphics.drawable.ColorDrawable;
 import android.view.*;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import androidx.core.view.OneShotPreDrawListener;
 import java.util.function.Consumer;
 
-/** Owns the only visible copy of the photo for the duration of the grid/viewer handoff. */
+/** Draws the moving photo and its backdrop between the media and viewer controls. */
 final class TileTransition extends View {
-  private final ViewGroup root;
-  private final View viewer, media;
+  private final FrameLayout viewer;
+  private final View media;
   private final ImageView tile;
+  private final ColorDrawable backdrop;
   private boolean towardViewer;
   private final int duration;
+  private final Consumer<Float> chrome;
   private final Consumer<Boolean> complete;
   private final Bitmap bitmap;
   private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-  private final Path clip = new Path();
-  private final RectF start = new RectF(),
-      end = new RectF(),
-      bounds = new RectF(),
-      frame = new RectF();
+  private final BitmapShader shader;
+  private final Matrix transform = new Matrix();
+  private final Rect tileClip = new Rect();
+  private final RectF start = new RectF(), end = new RectF(), bounds = new RectF();
   private final ValueAnimator animator = ValueAnimator.ofFloat(0f, 1f);
   private OneShotPreDrawListener pending;
   private boolean finished;
@@ -29,12 +32,14 @@ final class TileTransition extends View {
   private final int radius;
 
   TileTransition(
-      View viewer,
+      FrameLayout viewer,
       View media,
       ImageView tile,
       Bitmap bitmap,
       boolean opening,
       int duration,
+      ColorDrawable backdrop,
+      Consumer<Float> chrome,
       Consumer<Boolean> complete) {
     super(viewer.getContext());
     this.viewer = viewer;
@@ -43,29 +48,36 @@ final class TileTransition extends View {
     this.bitmap = bitmap;
     this.towardViewer = opening;
     this.duration = duration;
+    this.backdrop = backdrop;
+    this.chrome = chrome;
     this.complete = complete;
-    root = (ViewGroup) viewer.getParent();
+    shader = new BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+    paint.setShader(shader);
     radius = Ui.dp(getContext(), 9);
   }
 
   void start() {
-    // Keep the gallery as the backdrop until the moving image reaches its destination.
-    viewer.setAlpha(0);
+    tile.getLocalVisibleRect(tileClip);
     viewer.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-    // Hide both endpoints before the next traversal, even if decoding finishes immediately.
     media.setVisibility(INVISIBLE);
     tile.setVisibility(INVISIBLE);
+    viewer.addView(this, 1, new FrameLayout.LayoutParams(-1, -1));
+    update(towardViewer ? 0 : 1);
     pending =
         OneShotPreDrawListener.add(
-            root,
+            viewer,
             () -> {
               pending = null;
-              if (!tile.isAttachedToWindow() || tile.getWidth() == 0 || media.getHeight() == 0) {
+              if (!tile.isAttachedToWindow()
+                  || tile.getWidth() == 0
+                  || tileClip.isEmpty()
+                  || media.getWidth() == 0
+                  || media.getHeight() == 0) {
                 finish();
                 return;
               }
               int[] origin = new int[2], point = new int[2];
-              root.getLocationInWindow(origin);
+              viewer.getLocationInWindow(origin);
               tile.getLocationInWindow(point);
               start.set(
                   point[0] - origin[0],
@@ -73,24 +85,19 @@ final class TileTransition extends View {
                   point[0] - origin[0] + tile.getWidth(),
                   point[1] - origin[1] + tile.getHeight());
               media.getLocationInWindow(point);
-              float x = point[0] - origin[0], y = point[1] - origin[1];
               float scale =
                   Math.min(
                       (float) media.getWidth() / bitmap.getWidth(),
                       (float) media.getHeight() / bitmap.getHeight());
-              float w = bitmap.getWidth() * scale, h = bitmap.getHeight() * scale;
-              end.set(
-                  x + (media.getWidth() - w) / 2,
-                  y + (media.getHeight() - h) / 2,
-                  x + (media.getWidth() + w) / 2,
-                  y + (media.getHeight() + h) / 2);
-              layout(0, 0, root.getWidth(), root.getHeight());
-              root.getOverlay().add(this);
-              update(towardViewer ? 0 : 1);
+              float cx = point[0] - origin[0] + media.getWidth() / 2f;
+              float cy = point[1] - origin[1] + media.getHeight() / 2f;
+              float halfW = bitmap.getWidth() * scale / 2f;
+              float halfH = bitmap.getHeight() * scale / 2f;
+              end.set(cx - halfW, cy - halfH, cx + halfW, cy + halfH);
               animator.setDuration(duration);
               animator.setInterpolator(
-                  new androidx.interpolator.view.animation.FastOutSlowInInterpolator());
-              animator.addUpdateListener(anim -> update((float) anim.getAnimatedValue()));
+                  new android.view.animation.PathInterpolator(.24f, 0f, .18f, 1f));
+              animator.addUpdateListener(animation -> update((float) animation.getAnimatedValue()));
               animator.addListener(
                   new AnimatorListenerAdapter() {
                     @Override
@@ -105,31 +112,42 @@ final class TileTransition extends View {
 
   private void update(float t) {
     progress = t;
-    bounds.set(
-        start.left + (end.left - start.left) * t,
-        start.top + (end.top - start.top) * t,
-        start.right + (end.right - start.right) * t,
-        start.bottom + (end.bottom - start.bottom) * t);
+    // Fade the gallery into the viewer's own theme surface underneath the moving photo.
+    backdrop.setAlpha(Math.round(255 * t));
+    float tools = Math.max(0f, (t - .55f) / .45f);
+    chrome.accept(tools * tools * (3f - 2f * tools));
     invalidate();
   }
 
   @Override
   protected void onDraw(Canvas canvas) {
+    float t = progress;
+    bounds.set(
+        mix(start.left, end.left, t), mix(start.top, end.top, t),
+        mix(start.right, end.right, t), mix(start.bottom, end.bottom, t));
+    if (bounds.isEmpty()) return;
+
     float scale =
         Math.max(bounds.width() / bitmap.getWidth(), bounds.height() / bitmap.getHeight());
-    float halfW = bitmap.getWidth() * scale * .5f, halfH = bitmap.getHeight() * scale * .5f;
-    frame.set(
-        bounds.centerX() - halfW,
-        bounds.centerY() - halfH,
-        bounds.centerX() + halfW,
-        bounds.centerY() + halfH);
-    float corner = (1 - progress) * radius;
-    clip.rewind();
-    clip.addRoundRect(bounds, corner, corner, Path.Direction.CW);
+    transform.setScale(scale, scale);
+    transform.postTranslate(
+        bounds.centerX() - bitmap.getWidth() * scale / 2f,
+        bounds.centerY() - bitmap.getHeight() * scale / 2f);
+    shader.setLocalMatrix(transform);
+
+    float left = mix(start.left + tileClip.left, end.left, t);
+    float top = mix(start.top + tileClip.top, end.top, t);
+    float right = mix(start.left + tileClip.right, end.right, t);
+    float bottom = mix(start.top + tileClip.bottom, end.bottom, t);
     int saved = canvas.save();
-    canvas.clipPath(clip);
-    canvas.drawBitmap(bitmap, null, frame, paint);
+    canvas.clipRect(left, top, right, bottom);
+    float corner = (1 - t) * radius;
+    canvas.drawRoundRect(bounds, corner, corner, paint);
     canvas.restoreToCount(saved);
+  }
+
+  private float mix(float a, float b, float t) {
+    return a + (b - a) * t;
   }
 
   void returnToTile() {
@@ -148,8 +166,8 @@ final class TileTransition extends View {
 
   private void finish() {
     if (finished) return;
+    update(towardViewer ? 1 : 0);
     cleanup();
-    if (towardViewer) viewer.setAlpha(1);
     complete.accept(towardViewer);
   }
 
@@ -159,7 +177,7 @@ final class TileTransition extends View {
       pending.removeListener();
       pending = null;
     }
-    root.getOverlay().remove(this);
+    viewer.removeView(this);
     tile.setVisibility(VISIBLE);
     media.setVisibility(VISIBLE);
     viewer.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_AUTO);

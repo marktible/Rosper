@@ -133,7 +133,7 @@ public final class MainActivity extends AppCompatActivity {
             });
     buildLibrary();
     setContentView(root);
-    bars(false, false);
+    bars(false);
     getContentResolver()
         .registerContentObserver(MediaStore.Files.getContentUri("external"), true, observer);
     if (state == null
@@ -141,12 +141,11 @@ public final class MainActivity extends AppCompatActivity {
         && getIntent().getData() != null) openExternal(getIntent().getData());
   }
 
-  private void bars(boolean viewerOpen, boolean immersive) {
+  private void bars(boolean immersive) {
     boolean light =
-        !viewerOpen
-            && (getResources().getConfiguration().uiMode
-                    & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
-                != android.content.res.Configuration.UI_MODE_NIGHT_YES;
+        (getResources().getConfiguration().uiMode
+                & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+            != android.content.res.Configuration.UI_MODE_NIGHT_YES;
     WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(getWindow(), root);
     controller.setAppearanceLightStatusBars(light);
     controller.setAppearanceLightNavigationBars(light);
@@ -154,11 +153,14 @@ public final class MainActivity extends AppCompatActivity {
         WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
     if (immersive) controller.hide(WindowInsetsCompat.Type.systemBars());
     else controller.show(WindowInsetsCompat.Type.systemBars());
-    root.setBackgroundColor(viewerOpen ? Viewer.BACKGROUND : color(R.color.surface));
   }
 
   void viewerChrome(boolean shown) {
-    if (viewer != null) bars(true, !shown);
+    if (viewer != null) bars(!shown);
+  }
+
+  void showLibraryBehindViewer(boolean show) {
+    if (viewer != null) library.setVisibility(show ? View.VISIBLE : View.INVISIBLE);
   }
 
   private void buildLibrary() {
@@ -1054,7 +1056,7 @@ public final class MainActivity extends AppCompatActivity {
     getWindow().setColorMode(android.content.pm.ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT);
     library.setVisibility(View.VISIBLE);
     library.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
-    bars(false, false);
+    bars(false);
     refreshLibrary();
   }
 

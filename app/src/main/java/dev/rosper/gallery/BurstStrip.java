@@ -69,7 +69,8 @@ final class BurstStrip extends RecyclerView.Adapter<BurstStrip.Frame> {
     h.item = item;
     h.image.setImageDrawable(null);
     Ui.pad(h.image, 3, 3, 3, 3);
-    h.image.setBackgroundColor(index == selected ? 0xffffb584 : 0xff151412);
+    h.image.setBackgroundColor(
+        index == selected ? activity.color(R.color.primary) : activity.color(R.color.tile));
     h.image.setSelected(index == selected);
     h.image.setContentDescription("Burst frame " + (index + 1) + " of " + frames.size());
     h.image.setOnClickListener(

@@ -15,8 +15,10 @@ import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.ProgressiveMediaSource;
 import androidx.media3.extractor.jpeg.JpegExtractor;
+import androidx.media3.ui.PlayerControlView;
 import androidx.media3.ui.PlayerView;
 import com.google.android.material.bottomsheet.BottomSheetDialog;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.text.DateFormat;
@@ -24,8 +26,9 @@ import java.util.*;
 import java.util.concurrent.*;
 import org.json.*;
 
+@androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
 final class Viewer {
-  static final int BACKGROUND = 0xff151412;
+  private static final float[] VIDEO_SPEEDS = {.25f, .5f, .75f, 1f, 1.25f, 1.5f, 1.75f, 2f};
   final FrameLayout view;
   private final MainActivity a;
   private Library.Stack stack;
@@ -48,6 +51,10 @@ final class Viewer {
   private final FrameLayout stage;
   private final SwipeStage swipe;
   private final LinearLayout bar, bottom, actions;
+  private final ColorDrawable backdrop;
+  private PlayerControlView playback;
+  private ImageView poster;
+  private boolean dismissing, firstVideoFrame;
   private androidx.core.graphics.Insets safeArea = androidx.core.graphics.Insets.NONE;
   private ZoomVideo videoZoom;
   private PlayerView video;
@@ -83,24 +90,27 @@ final class Viewer {
             return transition != null || super.onInterceptTouchEvent(event);
           }
         };
-    view.setBackgroundColor(BACKGROUND);
+    backdrop = new ColorDrawable(a.color(R.color.surface));
+    view.setBackground(backdrop);
     bar = Ui.row(a);
     bar.setBackground(shade(GradientDrawable.Orientation.TOP_BOTTOM));
     bar.addView(
-        Ui.icon(a, R.drawable.ic_back, "Back to library", -1, a::returnToLibrary),
+        Ui.icon(a, R.drawable.ic_back, "Back to library", a.color(R.color.ink), a::returnToLibrary),
         a.dp(48),
         a.dp(48));
     LinearLayout labels = Ui.column(a);
     Ui.pad(labels, 6, 0, 0, 0);
-    name = Ui.label(a, "", 17, -1);
+    name = Ui.label(a, "", 17, a.color(R.color.ink));
     name.setSingleLine();
     name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-    caption = Ui.label(a, "", 12, 0xffcabdb4);
+    caption = Ui.label(a, "", 12, a.color(R.color.muted));
     labels.addView(name);
     labels.addView(caption);
     bar.addView(labels, Ui.weight());
     bar.addView(
-        Ui.icon(a, R.drawable.ic_info, "File details", -1, this::details), a.dp(48), a.dp(48));
+        Ui.icon(a, R.drawable.ic_info, "File details", a.color(R.color.ink), this::details),
+        a.dp(48),
+        a.dp(48));
     image = new ZoomImage(a);
     image.setOnClickListener(v -> toggleChrome());
     swipe =
@@ -114,7 +124,8 @@ final class Viewer {
             this::step,
             a::closeViewer);
     stage = swipe.content;
-    stage.setBackgroundColor(BACKGROUND);
+    stage.setBackgroundColor(a.color(R.color.surface));
+    swipe.dismissProgress = this::dismissProgress;
     swipe.neighborPreview = d -> previewFor(d < 0 ? leftItem : rightItem);
     image.onViewportChanged =
         () -> {
@@ -145,48 +156,92 @@ final class Viewer {
   }
 
   private GradientDrawable shade(GradientDrawable.Orientation direction) {
-    return new GradientDrawable(direction, new int[] {0xd0000000, 0x00000000});
+    int surface = a.color(R.color.surface);
+    var shade = new GradientDrawable();
+    shade.setOrientation(direction);
+    shade.setColors(new int[] {surface, surface, surface & 0x00ffffff}, new float[] {0f, .55f, 1f});
+    return shade;
   }
 
   void insets(androidx.core.graphics.Insets insets) {
     safeArea = insets;
     bar.setPadding(insets.left + a.dp(4), insets.top + a.dp(4), insets.right + a.dp(6), a.dp(10));
     bottom.setPadding(insets.left, a.dp(4), insets.right, insets.bottom);
-    updateVideoControls();
   }
 
   private void toggleChrome() {
     if (opening || closingToTile || closed) return;
     showChrome = !showChrome;
     a.viewerChrome(showChrome);
-    animateChrome(bar);
-    animateChrome(bottom);
-    updateVideoControls();
+    if (showChrome && playback != null && player != null) playback.show();
+    animateChrome(bar, -1);
+    animateChrome(bottom, 1);
   }
 
-  private void animateChrome(View controls) {
+  private void animateChrome(View controls, int direction) {
     controls.animate().cancel();
     if (showChrome) controls.setVisibility(View.VISIBLE);
-    int duration = a.settings.duration(150);
+    float alpha = showChrome ? 1f : 0f;
+    float translation = showChrome ? 0 : direction * a.dp(10);
+    int duration = a.settings.duration(190);
     if (duration == 0) {
-      controls.setAlpha(showChrome ? 1f : 0f);
-      if (!showChrome) controls.setVisibility(View.INVISIBLE);
+      controls.setAlpha(alpha);
+      controls.setTranslationY(translation);
+      if (!showChrome) hideChrome(controls);
       return;
     }
     controls
         .animate()
-        .alpha(showChrome ? 1f : 0f)
+        .alpha(alpha)
+        .translationY(translation)
+        .setInterpolator(new androidx.interpolator.view.animation.FastOutSlowInInterpolator())
         .setDuration(duration)
         .withEndAction(
             () -> {
-              if (!showChrome) controls.setVisibility(View.INVISIBLE);
+              if (!showChrome) hideChrome(controls);
             })
         .start();
+  }
+
+  private void hideChrome(View controls) {
+    controls.setVisibility(View.INVISIBLE);
+    if (controls == bottom && playback != null && player != null) playback.hide();
+  }
+
+  private void transitionChrome(float alpha) {
+    if (!showChrome) return;
+    bar.setAlpha(alpha);
+    bottom.setAlpha(alpha);
+    bar.setTranslationY(-(1f - alpha) * a.dp(8));
+    bottom.setTranslationY((1f - alpha) * a.dp(8));
+  }
+
+  private void dismissProgress(float progress) {
+    if (dismissing != (progress > 0)) {
+      dismissing = progress > 0;
+      a.showLibraryBehindViewer(dismissing);
+    }
+    backdrop.setAlpha(Math.round(255 * (1f - progress)));
+    transitionChrome(1f - Math.min(1f, progress * 2.4f));
   }
 
   void finishOpening() {
     opening = false;
     a.getWindow().setColorMode(colorMode);
+    if (firstVideoFrame) revealVideoFrame();
+    if (drawable != null && image.getParent() == stage) {
+      image.upgrade(drawable);
+      startImageAnimation();
+    }
+    warmNeighbors(generation);
+  }
+
+  private void startImageAnimation() {
+    if (!paused && drawable instanceof Animatable anim) anim.start();
+    if (session != null) {
+      frameDelay = session.delay;
+      scheduleFrame();
+    }
   }
 
   private void updateColorMode(int requested) {
@@ -194,17 +249,50 @@ final class Viewer {
     if (!opening) a.getWindow().setColorMode(requested);
   }
 
-  @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
-  private void updateVideoControls() {
-    if (video == null) return;
-    View controls = video.findViewById(androidx.media3.ui.R.id.exo_controller);
-    if (controls != null) {
-      int extra = stack.members().size() > 1 ? 58 : 0;
-      controls.setPadding(
-          safeArea.left, safeArea.top, safeArea.right, safeArea.bottom + a.dp(54 + extra));
+  private void bindPlayback() {
+    if (playback == null) {
+      playback =
+          (PlayerControlView) a.getLayoutInflater().inflate(R.layout.video_controls, bottom, false);
+      bottom.addView(playback, 0);
+      playback.findViewById(R.id.video_speed).setOnClickListener(v -> chooseSpeed());
     }
-    if (showChrome) video.showController();
-    else video.hideController();
+    playback.setPlayer(player);
+    if (showChrome) playback.show();
+    else playback.hide();
+    updateSpeedLabel(player.getPlaybackParameters().speed);
+  }
+
+  private String formatSpeed(float speed) {
+    return a.getString(
+        R.string.video_speed_format, java.text.NumberFormat.getNumberInstance().format(speed));
+  }
+
+  private void updateSpeedLabel(float speed) {
+    TextView label = playback.findViewById(R.id.video_speed);
+    String value = formatSpeed(speed);
+    label.setText(value);
+    label.setContentDescription(a.getString(R.string.video_speed_description, value));
+  }
+
+  private void chooseSpeed() {
+    ExoPlayer active = player;
+    if (active == null) return;
+    String[] labels = new String[VIDEO_SPEEDS.length];
+    int selected = -1;
+    for (int i = 0; i < VIDEO_SPEEDS.length; i++) {
+      labels[i] = formatSpeed(VIDEO_SPEEDS[i]);
+      if (active.getPlaybackParameters().speed == VIDEO_SPEEDS[i]) selected = i;
+    }
+    new MaterialAlertDialogBuilder(a)
+        .setTitle(R.string.video_speed)
+        .setSingleChoiceItems(
+            labels,
+            selected,
+            (dialog, position) -> {
+              if (player == active) active.setPlaybackSpeed(VIDEO_SPEEDS[position]);
+              dialog.dismiss();
+            })
+        .show();
   }
 
   Library.Item item() {
@@ -222,6 +310,11 @@ final class Viewer {
     if (n >= 0 && n < stack.members().size()) return stack.members().get(n);
     var next = a.neighbor(stack, delta);
     return next == null ? null : next.members().get(delta > 0 ? 0 : next.members().size() - 1);
+  }
+
+  private void warmNeighbors(int token) {
+    warm(rightItem, token);
+    warm(leftItem, token);
   }
 
   private void warm(Library.Item candidate, int token) {
@@ -271,14 +364,14 @@ final class Viewer {
   }
 
   void openFrom(ImageView tile, Runnable finished) {
-    int duration = a.settings.duration(265);
+    int duration = a.settings.duration(325);
     if (duration == 0 || !(tile.getDrawable() instanceof BitmapDrawable source)) {
       finished.run();
       return;
     }
     Bitmap bitmap = source.getBitmap();
-    if (!item().video() && image.getDrawable() == null)
-      image.display(new BitmapDrawable(a.getResources(), bitmap), true);
+    if (!item().video()) image.display(new BitmapDrawable(a.getResources(), bitmap), true);
+    else if (video != null) showVideoPoster(bitmap);
     transition =
         new TileTransition(
             view,
@@ -287,6 +380,8 @@ final class Viewer {
             bitmap,
             true,
             duration,
+            backdrop,
+            this::transitionChrome,
             arrived -> {
               transition = null;
               if (arrived) finished.run();
@@ -308,7 +403,7 @@ final class Viewer {
         || image.isZoomed()
         || image.getParent() != stage
         || !(image.getDrawable() instanceof BitmapDrawable still)
-        || a.settings.duration(225) == 0) return false;
+        || a.settings.duration(280) == 0) return false;
     closingToTile = true;
     transition =
         new TileTransition(
@@ -317,7 +412,9 @@ final class Viewer {
             tile,
             still.getBitmap(),
             false,
-            a.settings.duration(225),
+            a.settings.duration(280),
+            backdrop,
+            this::transitionChrome,
             arrived -> {
               transition = null;
               finished.run();
@@ -396,8 +493,7 @@ final class Viewer {
     var item = item();
     leftItem = adjacentItem(-1);
     rightItem = adjacentItem(1);
-    warm(rightItem, token);
-    warm(leftItem, token);
+    if (!opening) warmNeighbors(token);
     burst.show(stack.members(), member);
     name.setText(item.name());
     caption.setText(
@@ -431,9 +527,9 @@ final class Viewer {
               if (preview != null)
                 main.post(
                     () -> {
-                      if (token == generation) {
+                      if (token == generation && (!opening || image.getDrawable() == null)) {
                         stage.removeView(spinner);
-                        image.display(new BitmapDrawable(a.getResources(), preview), true);
+                        image.upgrade(new BitmapDrawable(a.getResources(), preview));
                       }
                     });
             }
@@ -465,6 +561,7 @@ final class Viewer {
               decoder = new Images.Session(a, item, edge, display);
               d = new BitmapDrawable(a.getResources(), decoder.render(0));
             }
+            if (d instanceof BitmapDrawable still) still.getBitmap().prepareToDraw();
             Images.Session ready = decoder;
             Drawable result = d;
             main.post(
@@ -492,14 +589,8 @@ final class Viewer {
                           ? ActivityInfo.COLOR_MODE_HDR
                           : ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT);
                   stage.removeView(spinner);
-                  image.upgrade(result);
-                  image.setAlpha(1f);
-                  if (!paused && result instanceof Animatable anim) anim.start();
-                  if (ready != null) {
-                    frameDelay = ready.delay;
-                    scheduleFrame();
-                  }
-                  controls();
+                  if (!opening || image.getDrawable() == null) image.upgrade(result);
+                  if (!opening) startImageAnimation();
                 });
             if (!item.jxl()
                 && (item.mime().equals("image/jpeg")
@@ -608,7 +699,7 @@ final class Viewer {
             a,
             fav ? R.drawable.ic_heart : R.drawable.ic_heart_outline,
             fav ? "Remove from favorites" : "Add to favorites",
-            fav ? 0xffffb584 : -1,
+            fav ? a.color(R.color.primary) : a.color(R.color.ink),
             () -> {
               a.toggleFavorite(item());
               controls();
@@ -629,34 +720,56 @@ final class Viewer {
               }));
     }
     actions.addView(
-        Ui.icon(a, R.drawable.ic_share, "Share", -1, () -> a.share(item())), a.dp(48), a.dp(48));
+        Ui.icon(a, R.drawable.ic_share, "Share", a.color(R.color.ink), () -> a.share(item())),
+        a.dp(48),
+        a.dp(48));
     actions.addView(
-        Ui.icon(a, R.drawable.ic_delete, "Delete", -1, () -> a.delete(item())), a.dp(48), a.dp(48));
+        Ui.icon(a, R.drawable.ic_delete, "Delete", a.color(R.color.ink), () -> a.delete(item())),
+        a.dp(48),
+        a.dp(48));
   }
 
-  @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
   private void play(Library.Item media, boolean embeddedFile) {
     releasePlayer();
     animationEpoch++;
     if (drawable instanceof Animatable anim) anim.stop();
+    Bitmap preview =
+        item().video()
+            ? previewFor(media)
+            : image.getDrawable() instanceof BitmapDrawable still ? still.getBitmap() : null;
     stage.removeAllViews();
     motionPlaying = !item().video();
     updateColorMode(ActivityInfo.COLOR_MODE_HDR);
-    video = new PlayerView(a);
-    video.setControllerAutoShow(false);
-    video.setControllerHideOnTouch(false);
-    video.setControllerShowTimeoutMs(0);
+    video = (PlayerView) a.getLayoutInflater().inflate(R.layout.video_player, stage, false);
+    video.setShutterBackgroundColor(a.color(R.color.surface));
+    video.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
     videoZoom = new ZoomVideo(a, video, this::toggleChrome);
     stage.addView(video, -1, -1);
-    player = new ExoPlayer.Builder(a).build();
+    if (preview != null) showVideoPoster(preview);
+    player =
+        new ExoPlayer.Builder(a)
+            .setSeekBackIncrementMs(10_000)
+            .setSeekForwardIncrementMs(10_000)
+            .build();
     video.setPlayer(player);
-    updateVideoControls();
+    bindPlayback();
     player.setAudioAttributes(AudioAttributes.DEFAULT, true);
     player.addListener(
         new Player.Listener() {
           @Override
           public void onPlayerError(PlaybackException e) {
             error(e.getErrorCodeName());
+          }
+
+          @Override
+          public void onRenderedFirstFrame() {
+            firstVideoFrame = true;
+            revealVideoFrame();
+          }
+
+          @Override
+          public void onPlaybackParametersChanged(PlaybackParameters parameters) {
+            updateSpeedLabel(parameters.speed);
           }
 
           @Override
@@ -676,7 +789,38 @@ final class Viewer {
     controls();
   }
 
+  private void showVideoPoster(Bitmap bitmap) {
+    if (poster == null) {
+      poster = new ImageView(a);
+      poster.setScaleType(ImageView.ScaleType.FIT_CENTER);
+      poster.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+      stage.addView(poster, -1, -1);
+    }
+    poster.setImageBitmap(bitmap);
+  }
+
+  private void revealVideoFrame() {
+    if (opening || poster == null) return;
+    ImageView placeholder = poster;
+    poster = null;
+    int duration = a.settings.duration(130);
+    if (duration == 0) stage.removeView(placeholder);
+    else
+      placeholder
+          .animate()
+          .alpha(0f)
+          .setDuration(duration)
+          .withEndAction(() -> stage.removeView(placeholder))
+          .start();
+  }
+
   private void releasePlayer() {
+    poster = null;
+    firstVideoFrame = false;
+    if (playback != null) {
+      playback.setPlayer(null);
+      playback.hide();
+    }
     if (video != null) video.setPlayer(null);
     video = null;
     videoZoom = null;
@@ -687,13 +831,14 @@ final class Viewer {
   }
 
   private void error(String message) {
+    releasePlayer();
     stage.removeAllViews();
     TextView t =
         Ui.label(
             a,
             "Couldn’t display this file" + (message == null ? "" : "\n" + message),
             16,
-            0xfff2e8e0);
+            a.color(R.color.ink));
     Ui.pad(t, 24, 0, 24, 0);
     t.setGravity(Gravity.CENTER);
     t.setOnClickListener(v -> toggleChrome());
@@ -744,8 +889,10 @@ final class Viewer {
     if (!paused) return;
     paused = false;
     if (player != null && resumePlayer) player.play();
-    if (drawable instanceof Animatable anim) anim.start();
-    scheduleFrame();
+    if (!opening) {
+      if (drawable instanceof Animatable anim) anim.start();
+      scheduleFrame();
+    }
   }
 
   void close() {

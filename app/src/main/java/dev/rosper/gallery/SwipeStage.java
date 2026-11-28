@@ -4,12 +4,11 @@ import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
 import android.graphics.Bitmap;
-import android.graphics.Rect;
 import android.view.*;
-import android.view.animation.DecelerateInterpolator;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.function.IntPredicate;
 
@@ -22,15 +21,14 @@ final class SwipeStage extends FrameLayout {
   }
 
   NeighborPreview neighborPreview;
+  Consumer<Float> dismissProgress;
   private final ImageView behind;
-  private final Rect controlBounds = new Rect();
   private final BooleanSupplier zoomed;
   private final IntPredicate available;
   private final IntConsumer page;
   private final Runnable dismiss;
   private final int slop, flingVelocity;
   private final GallerySettings settings;
-  private final DecelerateInterpolator easing = new DecelerateInterpolator(1.5f);
   private ValueAnimator animator;
   private VelocityTracker velocity;
   private Bitmap preview;
@@ -106,7 +104,10 @@ final class SwipeStage extends FrameLayout {
 
   private void move(float x, float y) {
     content.setTranslationX(x);
-    content.setTranslationY(y);
+    if (content.getTranslationY() != y) {
+      content.setTranslationY(y);
+      if (dismissProgress != null) dismissProgress.accept(y / Math.max(1, getHeight()));
+    }
     int direction = direction(x);
     boolean show = x != 0 && canPage(direction) && neighborPreview != null;
     Bitmap bitmap = show ? neighborPreview.get(direction) : null;
@@ -130,19 +131,14 @@ final class SwipeStage extends FrameLayout {
     axis = 0;
     startX = e.getX();
     startY = e.getY();
-    offsetX = x;
-    offsetY = y;
     hasPrevious = available.test(-1);
     hasNext = available.test(1);
+    offsetX = canPage(direction(x)) ? x : x / .24f;
+    offsetY = y;
     move(x, y);
     releaseVelocity();
     velocity = VelocityTracker.obtain();
     blocked = zoomed.getAsBoolean();
-    View seek = findViewById(androidx.media3.ui.R.id.exo_progress);
-    if (seek != null
-        && seek.isShown()
-        && seek.getGlobalVisibleRect(controlBounds)
-        && controlBounds.contains((int) e.getRawX(), (int) e.getRawY())) blocked = true;
   }
 
   @Override
@@ -153,7 +149,7 @@ final class SwipeStage extends FrameLayout {
     if (action == MotionEvent.ACTION_POINTER_DOWN) {
       blocked = true;
       if (axis != 0) {
-        settle(0, false);
+        settle(0, false, 0f);
         return true;
       }
     }
@@ -171,21 +167,28 @@ final class SwipeStage extends FrameLayout {
     if (axis == 0) {
       super.dispatchTouchEvent(e);
       if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-        if (content.getTranslationX() != 0 || content.getTranslationY() != 0) settle(0, false);
+        if (content.getTranslationX() != 0 || content.getTranslationY() != 0) settle(0, false, 0f);
         else releaseVelocity();
       }
       return true;
     }
     if (action == MotionEvent.ACTION_MOVE) {
       if (axis == 1) {
-        float x = Math.max(-getWidth(), Math.min(getWidth(), offsetX + dx));
-        move(canPage(direction(x)) ? x : x * .24f, 0);
+        float x = offsetX + dx;
+        float shown = canPage(direction(x)) ? x : x * .24f;
+        move(Math.max(-getWidth(), Math.min(getWidth(), shown)), 0);
       } else move(0, Math.min(getHeight(), Math.max(0, offsetY + dy)));
     }
     if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
       int next = 0;
       boolean close = false;
+      float speedX = 0f, speedY = 0f;
       if (action == MotionEvent.ACTION_UP) {
+        if (velocity != null) {
+          velocity.computeCurrentVelocity(1000);
+          speedX = velocity.getXVelocity();
+          speedY = velocity.getYVelocity();
+        }
         if (axis == 1) {
           float travel = content.getTranslationX();
           int direction = direction(travel);
@@ -193,28 +196,28 @@ final class SwipeStage extends FrameLayout {
               && Math.abs(travel) > Math.min(getWidth() * .22f, Ui.dp(getContext(), 72))) {
             next = direction;
           }
-          if (velocity != null && Math.abs(dx) > slop * 2) {
-            velocity.computeCurrentVelocity(1000);
-            float speed = velocity.getXVelocity();
-            if (Math.abs(speed) > flingVelocity
-                && Math.abs(speed) > Math.abs(velocity.getYVelocity())
-                && canPage(direction(speed))) next = direction(speed);
-          }
+          if (Math.abs(dx) > slop * 2
+              && Math.abs(speedX) > flingVelocity
+              && Math.abs(speedX) > Math.abs(speedY)
+              && canPage(direction(speedX))) next = direction(speedX);
         } else
           close = content.getTranslationY() > Math.min(getHeight() * .22f, Ui.dp(getContext(), 88));
       }
-      settle(next, close);
+      settle(next, close, axis == 1 ? speedX : speedY);
     }
     return true;
   }
 
-  private void settle(int next, boolean close) {
+  private void settle(int next, boolean close, float velocity) {
     stopSettle();
     releaseVelocity();
     axis = 0;
     float fromX = content.getTranslationX(), fromY = content.getTranslationY();
     float toX = -next * getWidth(), toY = close ? getHeight() : 0;
-    int duration = settings.duration(next != 0 || close ? 155 : 175);
+    float distance = next != 0 || fromX != 0f ? toX - fromX : toY - fromY;
+    int dimension = next != 0 || fromX != 0f ? getWidth() : getHeight();
+    float fraction = Math.min(1f, Math.abs(distance) / Math.max(1, dimension));
+    int duration = settings.duration(125 + Math.round(150 * (float) Math.sqrt(fraction)));
     if (duration == 0 || (fromX == toX && fromY == toY)) {
       finish(next, close);
       return;
@@ -222,7 +225,10 @@ final class SwipeStage extends FrameLayout {
     targetPage = next;
     animator = ValueAnimator.ofFloat(0f, 1f);
     animator.setDuration(duration);
-    animator.setInterpolator(easing);
+    // Match the release velocity when it points toward the target and ease to rest.
+    float slope = velocity * duration / (1000f * distance);
+    float launch = Math.max(0f, Math.min(2.75f, slope));
+    animator.setInterpolator(t -> t * t * (3f - 2f * t) + launch * t * (1f - t) * (1f - t));
     animator.addUpdateListener(
         animation -> {
           float t = (float) animation.getAnimatedValue();
