@@ -1,0 +1,204 @@
+package dev.rosper.gallery;
+
+import android.content.SharedPreferences;
+import android.graphics.Typeface;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.*;
+import androidx.appcompat.app.AppCompatDelegate;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import com.google.android.material.materialswitch.MaterialSwitch;
+import java.util.*;
+import java.util.function.IntConsumer;
+
+final class GallerySettings {
+  private final MainActivity a;
+  private final SharedPreferences prefs;
+  private static final String[] SIZES = {"Small", "Standard", "Large"};
+  private static final int[] PHOTO_DP = {88, 116, 160}, ALBUM_DP = {140, 180, 240};
+  private static final String[] ZOOM_LABELS = {"2×", "2.5×", "4×"};
+  private static final float[] ZOOMS = {2f, 2.5f, 4f};
+  private static final int[] NIGHT_MODES = {
+    AppCompatDelegate.MODE_NIGHT_NO,
+    AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM,
+    AppCompatDelegate.MODE_NIGHT_YES
+  };
+
+  GallerySettings(MainActivity a) {
+    this.a = a;
+    prefs = a.getSharedPreferences("appearance", 0);
+  }
+
+  private int choice(String key) {
+    return Math.max(0, Math.min(2, prefs.getInt(key, 1)));
+  }
+
+  int columns(int widthDp, boolean albums) {
+    int size = choice("size");
+    int preferred = albums ? ALBUM_DP[size] : PHOTO_DP[size];
+    int minimum = (albums ? 3 : 4) - size;
+    return Math.max(minimum, widthDp / preferred);
+  }
+
+  boolean pinnedScrollbar() {
+    return prefs.getBoolean("pinnedScrollbar", false);
+  }
+
+  int duration(int millis) {
+    return prefs.getBoolean("motion", true) && android.animation.ValueAnimator.areAnimatorsEnabled()
+        ? millis
+        : 0;
+  }
+
+  float zoom() {
+    return ZOOMS[choice("zoom")];
+  }
+
+  int nightMode() {
+    return NIGHT_MODES[choice("theme")];
+  }
+
+  List<HomeTab> tabs() {
+    var order = new LinkedHashSet<HomeTab>();
+    for (String name : prefs.getString("tabOrder", "").split(",")) {
+      for (var tab : HomeTab.values()) if (tab.name().equals(name)) order.add(tab);
+    }
+    Collections.addAll(order, HomeTab.values());
+    return new ArrayList<>(order);
+  }
+
+  boolean shown(HomeTab tab) {
+    return !tab.optional || prefs.getBoolean("show" + tab.name(), true);
+  }
+
+  View create() {
+    var scroll = new ScrollView(a);
+    var list = Ui.column(a);
+    Ui.pad(list, 16, 0, 16, 24);
+    scroll.addView(list);
+    LinearLayout appearance = section(list, "Appearance");
+    choiceRow(
+        appearance,
+        "Theme",
+        "theme",
+        new String[] {"Light", "System default", "Dark"},
+        index -> a.getDelegate().setLocalNightMode(NIGHT_MODES[index]));
+    LinearLayout gallery = section(list, "Gallery");
+    choiceRow(gallery, "Thumbnail size", "size", SIZES, index -> a.refreshLibrary());
+    switchRow(gallery, "Keep scrollbar visible", "pinnedScrollbar", false);
+    LinearLayout viewer = section(list, "Motion and gestures");
+    choiceRow(viewer, "Double-tap zoom", "zoom", ZOOM_LABELS, index -> {});
+    switchRow(viewer, "Animate transitions", "motion", true);
+    LinearLayout home = section(list, "Home tabs");
+    tabRows(home);
+    return scroll;
+  }
+
+  private void tabRows(LinearLayout group) {
+    group.removeAllViews();
+    var order = tabs();
+    for (int i = 0; i < order.size(); i++) {
+      int position = i;
+      HomeTab tab = order.get(i);
+      var row = Ui.row(a);
+      Ui.pad(row, 16, 0, 4, 0);
+      row.setMinimumHeight(a.dp(56));
+      if (tab.optional) {
+        var toggle = new MaterialSwitch(a);
+        toggle.setText(tab.title);
+        toggle.setTextColor(a.color(R.color.ink));
+        toggle.setTextSize(16);
+        toggle.setMinimumHeight(a.dp(48));
+        toggle.setChecked(shown(tab));
+        toggle.setOnCheckedChangeListener(
+            (button, checked) -> {
+              prefs.edit().putBoolean("show" + tab.name(), checked).apply();
+              a.updateHomeTabs();
+            });
+        row.addView(toggle, Ui.weight());
+      } else {
+        row.addView(Ui.label(a, tab.title, 16, a.color(R.color.ink)), Ui.weight());
+      }
+      for (int step : new int[] {-1, 1}) {
+        int target = position + step;
+        var move =
+            Ui.icon(
+                a,
+                R.drawable.ic_back,
+                "Move " + tab.title + (step < 0 ? " up" : " down"),
+                a.color(R.color.ink),
+                () -> {
+                  Collections.swap(order, position, target);
+                  var names = new ArrayList<String>();
+                  for (var t : order) names.add(t.name());
+                  prefs.edit().putString("tabOrder", String.join(",", names)).apply();
+                  tabRows(group);
+                  group.getChildAt(target).findViewWithTag(step).requestFocus();
+                  a.updateHomeTabs();
+                });
+        move.setTag(step);
+        move.setRotation(step < 0 ? 90 : -90);
+        boolean enabled = target >= 0 && target < order.size();
+        move.setEnabled(enabled);
+        move.setAlpha(enabled ? 1f : .28f);
+        row.addView(move, a.dp(48), a.dp(48));
+      }
+      group.addView(row, -1, -2);
+    }
+  }
+
+  private LinearLayout section(LinearLayout list, String name) {
+    var label = Ui.label(a, name, 14, a.color(R.color.primary));
+    label.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+    Ui.pad(label, 6, 20, 0, 8);
+    list.addView(label);
+    var group = Ui.column(a);
+    group.setBackground(Ui.shape(a.color(R.color.tile), a.dp(16)));
+    group.setClipToOutline(true);
+    list.addView(group, -1, -2);
+    return group;
+  }
+
+  private void choiceRow(
+      LinearLayout group, String name, String key, String[] labels, IntConsumer changed) {
+    var row = Ui.row(a);
+    Ui.pad(row, 16, 12, 16, 12);
+    row.setMinimumHeight(a.dp(58));
+    row.addView(Ui.label(a, name, 16, a.color(R.color.ink)), Ui.weight());
+    var value = Ui.label(a, labels[choice(key)], 14, a.color(R.color.primary));
+    row.addView(value);
+    var attr = new android.util.TypedValue();
+    a.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, attr, true);
+    row.setBackgroundResource(attr.resourceId);
+    row.setFocusable(true);
+    row.setOnClickListener(
+        v ->
+            new MaterialAlertDialogBuilder(a)
+                .setTitle(name)
+                .setSingleChoiceItems(
+                    labels,
+                    choice(key),
+                    (dialog, index) -> {
+                      prefs.edit().putInt(key, index).apply();
+                      value.setText(labels[index]);
+                      dialog.dismiss();
+                      changed.accept(index);
+                    })
+                .show());
+    group.addView(row, -1, -2);
+  }
+
+  private void switchRow(LinearLayout group, String name, String key, boolean initial) {
+    var control = new MaterialSwitch(a);
+    control.setText(name);
+    control.setGravity(Gravity.CENTER_VERTICAL);
+    control.setTextSize(16);
+    control.setTextColor(a.color(R.color.ink));
+    control.setMinHeight(a.dp(58));
+    Ui.pad(control, 16, 8, 16, 8);
+    control.setChecked(prefs.getBoolean(key, initial));
+    control.setOnCheckedChangeListener(
+        (button, checked) -> prefs.edit().putBoolean(key, checked).apply());
+    group.addView(control, -1, -2);
+  }
+}

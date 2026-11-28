@@ -1,0 +1,43 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'dev.rosper.gallery'
+    compileSdk 35
+    ndkVersion '28.2.13676358'
+    defaultConfig {
+        applicationId 'dev.rosper.gallery'
+        minSdk 29
+        targetSdk 35
+        versionCode 5
+        versionName '0.5.0'
+        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    sourceSets.androidTest.assets.srcDir "../native/tests/fixtures"
+    sourceSets.main.jniLibs.srcDir layout.buildDirectory.dir("rust-libs")
+}
+
+def rustBuild = tasks.register('buildRust', Exec) {
+    workingDir rootDir
+    inputs.files(fileTree('../native/src'), '../native/Cargo.toml', '../Cargo.toml', '../Cargo.lock', '../scripts/build-native.sh')
+    outputs.dir layout.buildDirectory.dir("rust-libs")
+    doFirst {
+        environment 'ANDROID_NDK_HOME', android.ndkDirectory.absolutePath
+    }
+    commandLine 'bash', 'scripts/build-native.sh'
+}
+tasks.named('preBuild').configure { dependsOn rustBuild }
+
+dependencies {
+    androidTestImplementation 'androidx.test.ext:junit:1.2.1'
+    androidTestImplementation 'androidx.test:runner:1.6.2'
+    implementation 'com.google.android.material:material:1.12.0'
+    implementation 'androidx.recyclerview:recyclerview:1.4.0'
+    implementation 'androidx.viewpager2:viewpager2:1.1.0'
+    implementation 'androidx.exifinterface:exifinterface:1.4.1'
+    implementation 'androidx.media3:media3-exoplayer:1.6.1'
+    implementation 'androidx.media3:media3-ui:1.6.1'
+}

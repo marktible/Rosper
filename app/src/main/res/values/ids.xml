@@ -1,0 +1,6 @@
+<resources>
+    <item type="id" name="photos"/>
+    <item type="id" name="albums"/>
+    <item type="id" name="favorites"/>
+    <item type="id" name="settings"/>
+</resources>

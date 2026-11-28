@@ -1,0 +1,9 @@
+<resources>
+    <color name="surface">#191613</color>
+    <color name="ink">#F2E8E0</color>
+    <color name="primary">#FFB584</color>
+    <color name="on_primary">#4F2810</color>
+    <color name="selected">#61391F</color>
+    <color name="tile">#302A25</color>
+    <color name="muted">#C8BBB1</color>
+</resources>

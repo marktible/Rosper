@@ -1,0 +1,1228 @@
+package dev.rosper.gallery;
+
+import static org.junit.Assert.*;
+
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.Color;
+import android.net.Uri;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import androidx.recyclerview.widget.RecyclerView;
+import androidx.test.core.app.ActivityScenario;
+import androidx.test.ext.junit.runners.AndroidJUnit4;
+import androidx.test.platform.app.InstrumentationRegistry;
+import androidx.viewpager2.widget.ViewPager2;
+import java.io.*;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+
+@RunWith(AndroidJUnit4.class)
+public class GalleryTest {
+  private final Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+
+  private Library.Item asset(String name) throws Exception {
+    File f = new File(context.getCacheDir(), new File(name).getName());
+    try (InputStream in =
+            InstrumentationRegistry.getInstrumentation().getContext().getAssets().open(name);
+        OutputStream out = new FileOutputStream(f)) {
+      byte[] buf = new byte[8192];
+      int n;
+      while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+    }
+    boolean video = name.endsWith(".mp4");
+    String mime =
+        video
+            ? "video/mp4"
+            : name.endsWith(".png")
+                ? "image/png"
+                : name.endsWith(".jxl") ? "image/jxl" : "image/jpeg";
+    return new Library.Item(Uri.fromFile(f), name, mime, "Test/", 0, f.length(), 0, video);
+  }
+
+  @Test
+  public void nativeBitmapFramesAndAlpha() throws Exception {
+    try (Images.Session s = new Images.Session(context, asset("animation.jxl"), 16, 0)) {
+      assertEquals(2, s.info.getInt("frames"));
+      Bitmap red = s.render(0);
+      assertEquals(100, s.delay);
+      assertEquals(Color.RED, red.getPixel(0, 0));
+      assertEquals(Color.BLUE, s.render(1).getPixel(0, 0));
+      assertEquals(250, s.delay);
+    }
+    try (Images.Session s = new Images.Session(context, asset("alpha.jxl"), 16, 0)) {
+      assertEquals(128, Color.alpha(s.render(0).getPixel(1, 0)));
+      s.channel = 0;
+      assertEquals(Color.rgb(128, 128, 128), s.render(0).getPixel(1, 0));
+    }
+    try (Images.Session s = new Images.Session(context, asset("pq.jxl"), 16, 1)) {
+      assertEquals(Bitmap.Config.RGBA_F16, s.render(0).getConfig());
+    }
+  }
+
+  private static View described(View v, String label) {
+    if (v.getVisibility() != View.VISIBLE) return null;
+    if (label.contentEquals(v.getContentDescription() == null ? "" : v.getContentDescription()))
+      return v;
+    if (v instanceof android.widget.TextView t && label.contentEquals(t.getText())) return v;
+    if (v instanceof androidx.media3.ui.PlayerView && label.equals("Video player")) return v;
+    if (v instanceof ViewGroup group)
+      for (int i = 0; i < group.getChildCount(); i++) {
+        View match = described(group.getChildAt(i), label);
+        if (match != null) return match;
+      }
+    return null;
+  }
+
+  @Test
+  public void fullResolutionDetailReadsTheRequestedPixels() throws Exception {
+    try (Images.Session session = new Images.Session(context, asset("bands.jxl"), 180, 0)) {
+      Bitmap tile = session.detail(new android.graphics.Rect(916, 63, 920, 67), 4, 4);
+      assertEquals(Color.GREEN, tile.getPixel(0, 0));
+      assertEquals(Color.BLUE, tile.getPixel(3, 0));
+      assertEquals(Color.RED, tile.getPixel(0, 3));
+      assertEquals(Color.GREEN, tile.getPixel(3, 3));
+      assertTrue(hasLightPixel(session.render(0)));
+    }
+  }
+
+  @Test
+  public void viewerDisplaysJxlAndRetainsFavoriteAcrossRecreation() throws Exception {
+    var item = asset("alpha.jxl");
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      activity.onActivity(
+          a -> {
+            if (a.isFavorite(item)) a.toggleFavorite(item);
+            a.open(new Library.Stack(List.of(item), null));
+            assertTrue(described(a.getWindow().getDecorView(), "Add to favorites").performClick());
+          });
+      AtomicBoolean loaded = new AtomicBoolean();
+      for (int i = 0; i < 120 && !loaded.get(); i++) {
+        activity.onActivity(
+            a -> {
+              View v = described(a.getWindow().getDecorView(), "Photo");
+              loaded.set(v instanceof ZoomImage z && z.getDrawable() != null);
+            });
+        if (!loaded.get()) Thread.sleep(250);
+      }
+      assertTrue("JPEG XL reached the viewer", loaded.get());
+      activity.onActivity(MainActivity::closeViewer);
+      activity.recreate();
+      activity.onActivity(
+          a -> {
+            assertTrue(a.isFavorite(item));
+            a.toggleFavorite(item);
+          });
+    }
+  }
+
+  @Test
+  public void embeddedMotionAndStandaloneVideoReachThePlayer() throws Exception {
+    var motion = asset("motion.jpg");
+    var clip = asset("clip.mp4");
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      for (var item : List.of(motion, clip)) {
+        activity.onActivity(a -> a.open(new Library.Stack(List.of(item), null)));
+        AtomicBoolean ready = new AtomicBoolean();
+        AtomicBoolean started = new AtomicBoolean();
+        for (int i = 0; i < 160 && !ready.get(); i++) {
+          activity.onActivity(
+              a -> {
+                View root = a.getWindow().getDecorView();
+                View play = described(root, "Play live");
+                if (play != null && started.compareAndSet(false, true)) play.performClick();
+                View v = described(root, "Video player");
+                if (v instanceof androidx.media3.ui.PlayerView player
+                    && player.getPlayer() != null) {
+                  var p = player.getPlayer();
+                  p.pause();
+                  assertNull(p.getPlayerError());
+                  ready.set(
+                      p.getPlaybackState() == androidx.media3.common.Player.STATE_READY
+                          && p.getDuration() > 3000);
+                }
+              });
+          if (!ready.get()) Thread.sleep(250);
+        }
+        assertTrue(item.name() + " reached ready state", ready.get());
+      }
+    }
+  }
+
+  private static void await(
+      ActivityScenario<MainActivity> activity, java.util.function.Predicate<MainActivity> condition)
+      throws Exception {
+    long deadline = android.os.SystemClock.elapsedRealtime() + 120000;
+    AtomicBoolean ok = new AtomicBoolean();
+    do {
+      activity.onActivity(a -> ok.set(condition.test(a)));
+      if (ok.get()) return;
+      Thread.sleep(100);
+    } while (android.os.SystemClock.elapsedRealtime() < deadline);
+    fail("Viewer did not reach expected state");
+  }
+
+  private List<String> sampleNames(String fixture, boolean jxl) throws IOException {
+    List<String> names = new java.util.ArrayList<>(List.of(fixture));
+    for (String s :
+        InstrumentationRegistry.getInstrumentation().getContext().getAssets().list("samples"))
+      if (s.endsWith(".jxl") == jxl) names.add("samples/" + s);
+    return names;
+  }
+
+  @Test
+  public void jpegXlGridDrawsCompleteThumbnails() throws Exception {
+    Images images = new Images(context);
+    try {
+      for (String name : sampleNames("alpha.jxl", true)) {
+        var item = asset(name);
+        var result = new java.util.concurrent.CompletableFuture<Bitmap>();
+        images.thumbnail(item, 180, result::complete);
+        // Whole-CPU software emulation can take several minutes for a camera-sized frame.
+        Bitmap bitmap = result.get(8, java.util.concurrent.TimeUnit.MINUTES);
+        assertNotNull("Decoder returned no thumbnail for " + name, bitmap);
+        assertTrue(name, hasLightPixel(bitmap));
+      }
+    } finally {
+      images.close();
+    }
+  }
+
+  @Test
+  public void fullscreenDrawsPhotoPixels() throws Exception {
+    List<String> names = sampleNames("original.jpg", false);
+    names.add("alpha.jxl");
+    for (String actual :
+        InstrumentationRegistry.getInstrumentation().getContext().getAssets().list("samples"))
+      if (actual.equals("actual.jxl")) names.add("samples/" + actual);
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      for (String name : names) {
+        var item = asset(name);
+        activity.onActivity(a -> a.open(new Library.Stack(List.of(item), null)));
+        await(
+            activity,
+            a -> {
+              View v = described(a.getWindow().getDecorView(), "Photo");
+              return v instanceof ZoomImage z
+                  && z.getDrawable() != null
+                  && z.getAlpha() > .99f
+                  && z.getWidth() > 0;
+            });
+        Bitmap shot = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888);
+        java.util.concurrent.LinkedBlockingQueue<Integer> copied =
+            new java.util.concurrent.LinkedBlockingQueue<>();
+        activity.onActivity(
+            a -> {
+              ZoomImage v = (ZoomImage) described(a.getWindow().getDecorView(), "Photo");
+              assertEquals("Drawable alpha for " + name, 255, v.getImageAlpha());
+              int[] loc = new int[2];
+              v.getLocationInWindow(loc);
+              android.view.PixelCopy.request(
+                  a.getWindow(),
+                  new android.graphics.Rect(
+                      loc[0], loc[1], loc[0] + v.getWidth(), loc[1] + v.getHeight()),
+                  shot,
+                  copied::offer,
+                  new android.os.Handler(android.os.Looper.getMainLooper()));
+            });
+        assertEquals(
+            Integer.valueOf(android.view.PixelCopy.SUCCESS),
+            copied.poll(15, java.util.concurrent.TimeUnit.SECONDS));
+        assertTrue("Rendered pixels for " + name, hasLightPixel(shot));
+      }
+    }
+  }
+
+  private static boolean hasLightPixel(Bitmap bitmap) {
+    for (int y = 0; y < bitmap.getHeight(); y++)
+      for (int x = 0; x < bitmap.getWidth(); x++) {
+        int c = bitmap.getPixel(x, y);
+        if (Color.alpha(c) > 0
+            && Math.max(Color.red(c), Math.max(Color.green(c), Color.blue(c))) > 48) return true;
+      }
+    return false;
+  }
+
+  private static android.view.accessibility.AccessibilityNodeInfo accessible(
+      java.util.function.Predicate<android.view.accessibility.AccessibilityNodeInfo> matches)
+      throws Exception {
+    var ui = InstrumentationRegistry.getInstrumentation().getUiAutomation();
+    long stop = android.os.SystemClock.elapsedRealtime() + 45000;
+    do {
+      var nodes = new java.util.ArrayDeque<android.view.accessibility.AccessibilityNodeInfo>();
+      var root = ui.getRootInActiveWindow();
+      if (root != null) nodes.add(root);
+      while (!nodes.isEmpty()) {
+        var node = nodes.remove();
+        if (matches.test(node)) return node;
+        for (int i = 0; i < node.getChildCount(); i++) {
+          var child = node.getChild(i);
+          if (child != null) nodes.add(child);
+        }
+      }
+      Thread.sleep(200);
+    } while (android.os.SystemClock.elapsedRealtime() < stop);
+    throw new AssertionError("Expected Android action was not visible");
+  }
+
+  private static void tapAccessible(android.view.accessibility.AccessibilityNodeInfo node) {
+    while (!node.isClickable() && node.getParent() != null) node = node.getParent();
+    assertTrue(node.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK));
+  }
+
+  @Test
+  public void longPressShareAndConfirmDeletion() throws Exception {
+    var resolver = context.getContentResolver();
+    String name = "Rosper-test-" + java.util.UUID.randomUUID() + ".jpg";
+    var values = new android.content.ContentValues();
+    values.put("_display_name", name);
+    values.put("mime_type", "image/jpeg");
+    values.put("relative_path", "Pictures/RosperTest/");
+    values.put("is_pending", 1);
+    Uri collection = android.provider.MediaStore.Images.Media.getContentUri("external_primary");
+    Uri uri = resolver.insert(collection, values);
+    assertNotNull(uri);
+    try {
+      try (var out = resolver.openOutputStream(uri);
+          var in =
+              InstrumentationRegistry.getInstrumentation()
+                  .getContext()
+                  .getAssets()
+                  .open("original.jpg")) {
+        byte[] buffer = new byte[8192];
+        int n;
+        while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+      }
+      values.clear();
+      values.put("is_pending", 0);
+      resolver.update(uri, values, null, null);
+      try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+        await(activity, a -> described(a.getWindow().getDecorView(), name + " ") != null);
+        activity.onActivity(
+            a ->
+                assertTrue(described(a.getWindow().getDecorView(), name + " ").performLongClick()));
+        var instrumentation = InstrumentationRegistry.getInstrumentation();
+        var shareMonitor =
+            instrumentation.addMonitor(
+                new android.content.IntentFilter(android.content.Intent.ACTION_CHOOSER),
+                null,
+                true);
+        try {
+          activity.onActivity(
+              a -> {
+                assertNotNull(described(a.getWindow().getDecorView(), "1 selected"));
+                assertTrue(described(a.getWindow().getDecorView(), "Share").performClick());
+              });
+          assertEquals("Share launched Android's chooser", 1, shareMonitor.getHits());
+        } finally {
+          instrumentation.removeMonitor(shareMonitor);
+        }
+        var ui = instrumentation.getUiAutomation();
+        activity.onActivity(
+            a -> {
+              described(a.getWindow().getDecorView(), "Clear selection").performClick();
+              described(a.getWindow().getDecorView(), name + " ").performClick();
+            });
+        var service = ui.getServiceInfo();
+        service.flags |= android.accessibilityservice.AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
+        ui.setServiceInfo(service);
+        for (String button : List.of("button2", "button1")) {
+          activity.onActivity(
+              a -> assertTrue(described(a.getWindow().getDecorView(), "Delete").performClick()));
+          tapAccessible(
+              accessible(n -> ("android:id/" + button).equals(n.getViewIdResourceName())));
+          await(activity, a -> a.hasWindowFocus());
+          if (button.equals("button2")) {
+            try (var file = resolver.openFileDescriptor(uri, "r")) {
+              assertNotNull(file);
+            }
+          }
+        }
+        await(
+            activity,
+            a ->
+                described(a.getWindow().getDecorView(), "Back to library") == null
+                    && described(a.getWindow().getDecorView(), name + " ") == null);
+        try (var cursor =
+            resolver.query(
+                collection,
+                new String[] {"_id"},
+                "_id=?",
+                new String[] {uri.getLastPathSegment()},
+                null)) {
+          assertNotNull(cursor);
+          assertFalse(cursor.moveToFirst());
+        }
+      }
+    } finally {
+      resolver.delete(
+          collection, "_id=? AND _display_name=?", new String[] {uri.getLastPathSegment(), name});
+    }
+  }
+
+  @Test
+  public void multipleSelectionSharesOnlyTheChosenItems() throws Exception {
+    var pic = asset("original.jpg");
+    var movie = asset("clip.mp4");
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      activity.onActivity(
+          a -> {
+            a.toggleSelection(pic);
+            a.toggleSelection(movie);
+            assertTrue(a.selected(pic));
+            assertTrue(a.selected(movie));
+            assertNotNull(described(a.getWindow().getDecorView(), "2 selected"));
+            android.content.Intent chooser = MainActivity.shareIntent(List.of(pic, movie));
+            android.content.Intent send =
+                chooser.getParcelableExtra(android.content.Intent.EXTRA_INTENT);
+            assertEquals(android.content.Intent.ACTION_SEND_MULTIPLE, send.getAction());
+            assertEquals(
+                List.of(pic.uri(), movie.uri()),
+                send.getParcelableArrayListExtra(android.content.Intent.EXTRA_STREAM));
+            assertEquals(2, send.getClipData().getItemCount());
+            a.toggleSelection(movie);
+            assertFalse(a.selected(movie));
+            assertTrue(described(a.getWindow().getDecorView(), "Clear selection").performClick());
+            assertFalse(a.selecting());
+          });
+    }
+  }
+
+  @Test
+  public void gridSwipesSwitchTabs() throws Exception {
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      for (int tabId :
+          new int[] {
+            R.id.albums, R.id.favorites, R.id.settings, R.id.favorites, R.id.albums, R.id.photos
+          }) {
+        await(
+            activity,
+            a ->
+                pager(a).getScrollState() == ViewPager2.SCROLL_STATE_IDLE && activePage(a) != null);
+        activity.onActivity(
+            a -> {
+              ViewPager2 stage = pager(a);
+              boolean forward =
+                  tabId == R.id.settings
+                      || tabId == R.id.favorites && a.findViewById(R.id.albums).isSelected()
+                      || a.findViewById(R.id.photos).isSelected();
+              long now = android.os.SystemClock.uptimeMillis();
+              motion(
+                  stage,
+                  now,
+                  now,
+                  MotionEvent.ACTION_DOWN,
+                  stage.getWidth() * .5f,
+                  stage.getHeight() * .35f);
+              motion(
+                  stage,
+                  now,
+                  now + 80,
+                  MotionEvent.ACTION_MOVE,
+                  stage.getWidth() * (forward ? .4f : .6f),
+                  stage.getHeight() * .35f);
+              motion(
+                  stage,
+                  now,
+                  now + 160,
+                  MotionEvent.ACTION_MOVE,
+                  stage.getWidth() * (forward ? .2f : .8f),
+                  stage.getHeight() * .35f);
+              var strip = (RecyclerView) stage.getChildAt(0);
+              assertEquals(ViewPager2.SCROLL_STATE_DRAGGING, stage.getScrollState());
+              var incoming =
+                  strip.findViewHolderForAdapterPosition(
+                          stage.getCurrentItem() + (forward ? 1 : -1))
+                      .itemView;
+              assertTrue(Math.abs(incoming.getLeft()) < stage.getWidth());
+              motion(
+                  stage,
+                  now,
+                  now + 190,
+                  MotionEvent.ACTION_MOVE,
+                  stage.getWidth() * (forward ? .06f : .94f),
+                  stage.getHeight() * .35f);
+              motion(
+                  stage,
+                  now,
+                  now + 200,
+                  MotionEvent.ACTION_UP,
+                  stage.getWidth() * (forward ? .04f : .96f),
+                  stage.getHeight() * .35f);
+            });
+        await(activity, a -> a.<View>findViewById(tabId).isSelected());
+      }
+    }
+  }
+
+  private static ViewPager2 pager(MainActivity a) {
+    return findPager(a.findViewById(android.R.id.content));
+  }
+
+  private static ViewPager2 findPager(View view) {
+    if (view instanceof ViewPager2 stage) return stage;
+    if (view instanceof ViewGroup group)
+      for (int i = 0; i < group.getChildCount(); i++) {
+        var stage = findPager(group.getChildAt(i));
+        if (stage != null) return stage;
+      }
+    return null;
+  }
+
+  private static ViewGroup activePage(MainActivity a) {
+    var pager = pager(a);
+    var holder =
+        ((RecyclerView) pager.getChildAt(0))
+            .findViewHolderForAdapterPosition(pager.getCurrentItem());
+    return holder == null ? null : (ViewGroup) ((ViewGroup) holder.itemView).getChildAt(0);
+  }
+
+  @Test
+  public void scrollingMovesTheCompactHeaderOffscreen() throws Exception {
+    var stack = new Library.Stack(List.of(asset("original.jpg")), null);
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      await(
+          activity,
+          a -> {
+            var stage = pager(a);
+            return activePage(a) != null
+                && stage.getHeight() > 0
+                && described(a.getWindow().getDecorView(), "Reading library…") == null;
+          });
+      activity.onActivity(
+          a -> {
+            galleryTimeline(a).show(java.util.Collections.nCopies(90, stack), false);
+          });
+      await(activity, a -> galleryTimeline(a).view.canScrollVertically(1));
+      activity.onActivity(a -> dragStage(pager(a), 0, -.33f));
+      await(
+          activity,
+          a -> {
+            ViewPager2 stage = pager(a);
+            var header =
+                (com.google.android.material.appbar.AppBarLayout)
+                    ((ViewGroup) stage.getParent()).getChildAt(0);
+            return header.getBottom() == 0;
+          });
+    }
+  }
+
+  @Test
+  public void rightEdgeHandleJumpsAndFadesAfterRelease() throws Exception {
+    var stack = new Library.Stack(List.of(asset("original.jpg")), null);
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      await(activity, a -> described(a.getWindow().getDecorView(), "Reading library…") == null);
+      activity.onActivity(
+          a -> {
+            galleryTimeline(a).show(java.util.Collections.nCopies(300, stack), false);
+          });
+      await(activity, a -> galleryTimeline(a).view.canScrollVertically(1));
+      activity.onActivity(a -> dragStage(pager(a), 0, -.24f));
+      await(
+          activity,
+          a -> described(a.getWindow().getDecorView(), "Scroll through gallery").getAlpha() > .95f);
+      activity.onActivity(
+          a -> {
+            View handle = described(a.getWindow().getDecorView(), "Scroll through gallery");
+            ViewGroup coordinator = (ViewGroup) handle.getParent();
+            float x = handle.getRight() - a.dp(7);
+            float y = handle.getSystemGestureExclusionRects().get(0).centerY() + handle.getTop();
+            long now = android.os.SystemClock.uptimeMillis();
+            motion(coordinator, now, now, MotionEvent.ACTION_DOWN, x, y);
+            motion(
+                coordinator,
+                now,
+                now + 120,
+                MotionEvent.ACTION_MOVE,
+                x,
+                handle.getBottom() - a.dp(7));
+            motion(
+                coordinator,
+                now,
+                now + 150,
+                MotionEvent.ACTION_UP,
+                x,
+                handle.getBottom() - a.dp(7));
+          });
+      await(activity, a -> galleryTimeline(a).scrollFraction() > .95f);
+      await(
+          activity,
+          a -> described(a.getWindow().getDecorView(), "Scroll through gallery").getAlpha() < .01f);
+    }
+  }
+
+  private static Timeline galleryTimeline(MainActivity a) {
+    return (Timeline) ((RecyclerView) activePage(a).getChildAt(0)).getAdapter();
+  }
+
+  @Test
+  public void onlyTheTransitionPhotoShowsUntilFullscreenTakesOver() throws Exception {
+    var item = asset("original.jpg");
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      await(activity, a -> described(a.getWindow().getDecorView(), "Reading library…") == null);
+      activity.onActivity(
+          a -> galleryTimeline(a).show(List.of(new Library.Stack(List.of(item), null)), false));
+      await(activity, a -> galleryTimeline(a).visibleTile(item) != null);
+      var middle = new AtomicBoolean();
+      activity.onActivity(
+          a -> {
+            var tile = galleryTimeline(a).visibleTile(item);
+            View cell = (View) tile.getParent().getParent();
+            assertTrue(cell.performClick());
+            var root = a.getWindow().getDecorView();
+            assertNotNull(described(root, "Back to library"));
+            ViewGroup viewer =
+                (ViewGroup) described(root, "Back to library").getParent().getParent();
+            ViewGroup frame = (ViewGroup) viewer.getParent();
+            View library = frame.getChildAt(0);
+            long start = android.os.SystemClock.uptimeMillis();
+            SwipeStage stage = findSwipeStage(viewer);
+            assertEquals(View.INVISIBLE, stage.getVisibility());
+            assertEquals(View.INVISIBLE, tile.getVisibility());
+            viewer
+                .getViewTreeObserver()
+                .addOnPreDrawListener(
+                    new android.view.ViewTreeObserver.OnPreDrawListener() {
+                      @Override
+                      public boolean onPreDraw() {
+                        if (android.os.SystemClock.uptimeMillis() - start > 65
+                            && stage.getVisibility() == View.INVISIBLE) {
+                          assertEquals(0f, viewer.getAlpha(), .001f);
+                          assertEquals(View.VISIBLE, library.getVisibility());
+                          assertEquals(View.INVISIBLE, tile.getVisibility());
+                          assertEquals(
+                              a.color(R.color.surface),
+                              ((android.graphics.drawable.ColorDrawable) frame.getBackground())
+                                  .getColor());
+                          middle.set(true);
+                        }
+                        if (viewer.getAlpha() == 1)
+                          viewer.getViewTreeObserver().removeOnPreDrawListener(this);
+                        return true;
+                      }
+                    });
+          });
+      await(
+          activity,
+          a ->
+              described(a.getWindow().getDecorView(), "Photo") instanceof ZoomImage z
+                  && z.getDrawable() != null);
+      assertTrue("A real intermediate frame was rendered", middle.get());
+      activity.onActivity(
+          a ->
+              assertTrue(
+                  described(a.getWindow().getDecorView(), "Back to library").performClick()));
+      await(activity, a -> described(a.getWindow().getDecorView(), "Back to library") == null);
+    }
+  }
+
+  @Test
+  public void zoomAnimatesInBothDirections() throws Exception {
+    var item = asset("original.jpg");
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      activity.onActivity(a -> a.open(new Library.Stack(List.of(item), null)));
+      await(
+          activity,
+          a ->
+              described(a.getWindow().getDecorView(), "Photo") instanceof ZoomImage z
+                  && z.getWidth() > 0
+                  && z.getDrawable() != null);
+      var inBetween = new AtomicBoolean();
+      var initial = new float[1];
+      activity.onActivity(
+          a -> {
+            var z = (ZoomImage) described(a.getWindow().getDecorView(), "Photo");
+            initial[0] = scaleOf(z);
+            z.getViewTreeObserver()
+                .addOnPreDrawListener(
+                    new android.view.ViewTreeObserver.OnPreDrawListener() {
+                      @Override
+                      public boolean onPreDraw() {
+                        float zoom = scaleOf(z) / initial[0];
+                        if (zoom > 1.03f && zoom < 2.48f) inBetween.set(true);
+                        if (zoom > 2.49f) z.getViewTreeObserver().removeOnPreDrawListener(this);
+                        return true;
+                      }
+                    });
+            doubleTap(z);
+            assertEquals(initial[0], scaleOf(z), .0001f);
+          });
+      await(
+          activity,
+          a ->
+              scaleOf((ZoomImage) described(a.getWindow().getDecorView(), "Photo")) / initial[0]
+                  > 2.49f);
+      assertTrue(inBetween.get());
+      Thread.sleep(android.view.ViewConfiguration.getDoubleTapTimeout());
+      activity.onActivity(
+          a -> {
+            var z = (ZoomImage) described(a.getWindow().getDecorView(), "Photo");
+            doubleTap(z);
+            assertTrue(z.isZoomed());
+          });
+      await(
+          activity,
+          a -> !((ZoomImage) described(a.getWindow().getDecorView(), "Photo")).isZoomed());
+    }
+  }
+
+  private static float scaleOf(ZoomImage image) {
+    float[] values = new float[9];
+    image.getImageMatrix().getValues(values);
+    return values[android.graphics.Matrix.MSCALE_X];
+  }
+
+  private static void doubleTap(View z) {
+    float x = z.getWidth() * .55f, y = z.getHeight() * .55f;
+    long now = android.os.SystemClock.uptimeMillis();
+    for (long down : new long[] {now - 100, now - 20}) {
+      motion(z, down, down, MotionEvent.ACTION_DOWN, x, y);
+      motion(z, down, down + 20, MotionEvent.ACTION_UP, x, y);
+    }
+  }
+
+  private static void motion(View view, long down, long time, int action, float x, float y) {
+    MotionEvent e = MotionEvent.obtain(down, time, action, x, y, 0);
+    view.dispatchTouchEvent(e);
+    e.recycle();
+  }
+
+  @Test
+  public void settingsApplyAndPersistAcrossRecreation() throws Exception {
+    var prefs = context.getSharedPreferences("appearance", 0);
+    var saved = new android.os.Bundle();
+    if (prefs.contains("zoom")) saved.putInt("zoom", prefs.getInt("zoom", 1));
+    if (prefs.contains("pinnedScrollbar"))
+      saved.putBoolean("pinnedScrollbar", prefs.getBoolean("pinnedScrollbar", false));
+    if (prefs.contains("motion")) saved.putBoolean("motion", prefs.getBoolean("motion", true));
+    prefs.edit().remove("zoom").remove("pinnedScrollbar").remove("motion").commit();
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      activity.onActivity(a -> assertTrue(a.findViewById(R.id.settings).performClick()));
+      await(
+          activity,
+          a ->
+              activePage(a) != null
+                  && a.findViewById(R.id.settings).isSelected()
+                  && pager(a).getScrollState() == ViewPager2.SCROLL_STATE_IDLE);
+      activity.onActivity(
+          a -> {
+            View root = activePage(a);
+            var scrollbar =
+                (android.widget.CompoundButton) described(root, "Keep scrollbar visible");
+            var animations = (android.widget.CompoundButton) described(root, "Animate transitions");
+            scrollbar.performClick();
+            animations.performClick();
+            assertTrue(scrollbar.isChecked());
+            assertFalse(animations.isChecked());
+            assertTrue(((View) described(root, "Double-tap zoom").getParent()).performClick());
+          });
+      tapText("4×");
+      await(activity, a -> a.settings.zoom() == 4f);
+      activity.recreate();
+      await(activity, a -> activePage(a) != null);
+      activity.onActivity(
+          a -> {
+            assertTrue(a.findViewById(R.id.settings).isSelected());
+            View root = a.getWindow().getDecorView();
+            assertNotNull(described(root, "4×"));
+            assertEquals(4f, a.settings.zoom(), .0001f);
+            assertTrue(a.settings.pinnedScrollbar());
+            assertEquals(0, a.settings.duration(200));
+          });
+    } finally {
+      var edit = prefs.edit().remove("zoom").remove("pinnedScrollbar").remove("motion");
+      if (saved.containsKey("zoom")) edit.putInt("zoom", saved.getInt("zoom"));
+      if (saved.containsKey("pinnedScrollbar"))
+        edit.putBoolean("pinnedScrollbar", saved.getBoolean("pinnedScrollbar"));
+      if (saved.containsKey("motion")) edit.putBoolean("motion", saved.getBoolean("motion"));
+      edit.commit();
+    }
+  }
+
+  @Test
+  public void photoSingleTapTogglesImmersiveControlsWithoutResizingMedia() throws Exception {
+    var item = asset("original.jpg");
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      activity.onActivity(a -> a.open(new Library.Stack(List.of(item), null)));
+      await(activity, a -> photo(a) != null && photo(a).getDrawable() != null);
+      var height = new int[1];
+      activity.onActivity(
+          a -> {
+            height[0] = photo(a).getHeight();
+            singleTap(photo(a));
+          });
+      await(
+          activity,
+          a ->
+              described(a.getWindow().getDecorView(), "Back to library") == null
+                  && !a.getWindow()
+                      .getDecorView()
+                      .getRootWindowInsets()
+                      .isVisible(android.view.WindowInsets.Type.statusBars()));
+      activity.onActivity(
+          a -> {
+            assertEquals(height[0], photo(a).getHeight());
+            assertFalse(photo(a).isZoomed());
+            singleTap(photo(a));
+          });
+      await(
+          activity,
+          a ->
+              described(a.getWindow().getDecorView(), "Back to library") != null
+                  && a.getWindow()
+                      .getDecorView()
+                      .getRootWindowInsets()
+                      .isVisible(android.view.WindowInsets.Type.statusBars()));
+      activity.onActivity(a -> assertEquals(height[0], photo(a).getHeight()));
+    }
+  }
+
+  @Test
+  public void videoDoubleTapZoomsSurfaceAndKeepsPlaybackControls() throws Exception {
+    var item = asset("clip.mp4");
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      activity.onActivity(a -> a.open(new Library.Stack(List.of(item), null)));
+      await(
+          activity,
+          a -> {
+            var video =
+                (androidx.media3.ui.PlayerView)
+                    described(a.getWindow().getDecorView(), "Video player");
+            return video != null
+                && video.getPlayer() != null
+                && video.getPlayer().getPlaybackState() == androidx.media3.common.Player.STATE_READY
+                && video.getVideoSurfaceView().getWidth() > 0;
+          });
+      var player = new androidx.media3.common.Player[1];
+      var starting = new AtomicBoolean();
+      activity.onActivity(
+          a -> {
+            var video =
+                (androidx.media3.ui.PlayerView)
+                    described(a.getWindow().getDecorView(), "Video player");
+            player[0] = video.getPlayer();
+            player[0].pause();
+            var surface = video.getVideoSurfaceView();
+            surface
+                .getViewTreeObserver()
+                .addOnPreDrawListener(
+                    new android.view.ViewTreeObserver.OnPreDrawListener() {
+                      @Override
+                      public boolean onPreDraw() {
+                        float scale = surface.getScaleX();
+                        if (scale > 1.01f && scale < 2.49f) starting.set(true);
+                        if (scale >= 2.49f)
+                          surface.getViewTreeObserver().removeOnPreDrawListener(this);
+                        return true;
+                      }
+                    });
+            doubleTap(video);
+          });
+      await(
+          activity,
+          a -> {
+            var video =
+                (androidx.media3.ui.PlayerView)
+                    described(a.getWindow().getDecorView(), "Video player");
+            return video.getVideoSurfaceView().getScaleX() > 2.49f;
+          });
+      assertTrue(starting.get());
+      activity.onActivity(
+          a -> {
+            var video =
+                (androidx.media3.ui.PlayerView)
+                    described(a.getWindow().getDecorView(), "Video player");
+            assertSame(player[0], video.getPlayer());
+            var seek = video.findViewById(androidx.media3.ui.R.id.exo_progress);
+            var share = described(a.getWindow().getDecorView(), "Share");
+            var bounds = new android.graphics.Rect();
+            var tools = new android.graphics.Rect();
+            assertTrue(seek.getGlobalVisibleRect(bounds));
+            assertTrue(share.getGlobalVisibleRect(tools));
+            assertTrue(bounds.bottom <= tools.top);
+            doubleTap(video);
+          });
+      await(
+          activity,
+          a -> {
+            var video =
+                (androidx.media3.ui.PlayerView)
+                    described(a.getWindow().getDecorView(), "Video player");
+            return video.getVideoSurfaceView().getScaleX() <= 1.001f;
+          });
+    }
+  }
+
+  @Test
+  public void themeChoiceAppliesAndHomeTabsKeepTheirCustomOrder() throws Exception {
+    var prefs = context.getSharedPreferences("appearance", 0);
+    String[] keys = {"theme", "tabOrder", "showALBUMS", "showFAVORITES"};
+    var prior = prefs.getAll();
+    var clean = prefs.edit();
+    for (String key : keys) clean.remove(key);
+    clean.commit();
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      activity.onActivity(a -> a.findViewById(R.id.settings).performClick());
+      await(
+          activity,
+          a ->
+              a.findViewById(R.id.settings).isSelected()
+                  && pager(a).getScrollState() == ViewPager2.SCROLL_STATE_IDLE
+                  && activePage(a) != null);
+      activity.onActivity(
+          a -> {
+            var page = activePage(a);
+            described(page, "Move Favorites up").performClick();
+            described(page, "Move Favorites up").performClick();
+            ((android.widget.CompoundButton) described(page, "Albums")).performClick();
+            ((android.widget.CompoundButton) described(page, "Favorites")).performClick();
+          });
+      await(
+          activity,
+          a ->
+              activePage(a) != null
+                  && a.findViewById(R.id.albums) == null
+                  && a.findViewById(R.id.favorites) == null);
+      activity.onActivity(
+          a ->
+              ((android.widget.CompoundButton) described(activePage(a), "Favorites"))
+                  .performClick());
+      await(activity, a -> activePage(a) != null && a.findViewById(R.id.favorites) != null);
+      activity.onActivity(
+          a -> assertTrue(((View) described(activePage(a), "Theme").getParent()).performClick()));
+      tapText("Dark");
+      assertPreference(prefs, "theme", 2);
+      await(
+          activity,
+          a ->
+              night(a) == android.content.res.Configuration.UI_MODE_NIGHT_YES
+                  && a.findViewById(R.id.settings).isSelected()
+                  && activePage(a) != null);
+      activity.recreate();
+      await(activity, a -> activePage(a) != null);
+      activity.onActivity(
+          a -> {
+            assertEquals(android.content.res.Configuration.UI_MODE_NIGHT_YES, night(a));
+            assertNull(a.findViewById(R.id.albums));
+            assertEquals(2, pager(a).getCurrentItem());
+            assertTrue(a.findViewById(R.id.settings).isSelected());
+            ((View) described(activePage(a), "Theme").getParent()).performClick();
+          });
+      tapText("Light");
+      assertPreference(prefs, "theme", 0);
+      await(
+          activity,
+          a ->
+              night(a) == android.content.res.Configuration.UI_MODE_NIGHT_NO
+                  && a.findViewById(R.id.settings).isSelected()
+                  && activePage(a) != null);
+      activity.onActivity(a -> swipeAcross(pager(a), .17f, .82f));
+      await(
+          activity,
+          a ->
+              a.findViewById(R.id.photos).isSelected()
+                  && pager(a).getScrollState() == ViewPager2.SCROLL_STATE_IDLE);
+      activity.onActivity(a -> swipeAcross(pager(a), .17f, .82f));
+      await(activity, a -> a.findViewById(R.id.favorites).isSelected());
+    } finally {
+      var restore = prefs.edit();
+      for (String key : keys) {
+        Object value = prior.get(key);
+        if (value instanceof Integer number) restore.putInt(key, number);
+        else if (value instanceof String string) restore.putString(key, string);
+        else if (value instanceof Boolean checked) restore.putBoolean(key, checked);
+        else restore.remove(key);
+      }
+      restore.commit();
+    }
+  }
+
+  private static void assertPreference(
+      android.content.SharedPreferences prefs, String key, int value) throws Exception {
+    for (int i = 0; i < 50 && prefs.getInt(key, -1) != value; i++) Thread.sleep(100);
+    assertEquals(key, value, prefs.getInt(key, -1));
+  }
+
+  private static void tapText(String text) throws Exception {
+    var node =
+        accessible(
+            n -> n.isVisibleToUser() && text.contentEquals(n.getText() == null ? "" : n.getText()));
+    int click = android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK;
+    if (node.isClickable() && node.performAction(click)) return;
+    var parent = node.getParent();
+    if (parent != null && parent.isClickable() && parent.performAction(click)) return;
+    var bounds = new android.graphics.Rect();
+    node.getBoundsInScreen(bounds);
+    long now = android.os.SystemClock.uptimeMillis();
+    var ui = InstrumentationRegistry.getInstrumentation().getUiAutomation();
+    for (int action : new int[] {MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP}) {
+      var event =
+          MotionEvent.obtain(
+              now,
+              android.os.SystemClock.uptimeMillis(),
+              action,
+              bounds.centerX(),
+              bounds.centerY(),
+              0);
+      event.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+      assertTrue(ui.injectInputEvent(event, true));
+      event.recycle();
+    }
+  }
+
+  private static int night(MainActivity a) {
+    return a.getResources().getConfiguration().uiMode
+        & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
+  }
+
+  private static ZoomImage photo(MainActivity a) {
+    return (ZoomImage) described(a.getWindow().getDecorView(), "Photo");
+  }
+
+  private static void singleTap(View view) {
+    float x = view.getWidth() / 2f, y = view.getHeight() / 2f;
+    long now = android.os.SystemClock.uptimeMillis();
+    motion(view, now, now, MotionEvent.ACTION_DOWN, x, y);
+    motion(view, now, now + 20, MotionEvent.ACTION_UP, x, y);
+  }
+
+  @Test
+  public void searchAndMediaTypeFilterTheSameGrid() throws Exception {
+    String prefix = "RosperFind" + System.nanoTime();
+    var photoUri = addSearchFixture(prefix + ".jpg", "original.jpg", false);
+    var videoUri = addSearchFixture(prefix + "-clip.mp4", "clip.mp4", true);
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      await(activity, a -> described(a.getWindow().getDecorView(), prefix + ".jpg ") != null);
+      activity.onActivity(
+          a -> {
+            var field = searchField(a);
+            assertNotNull(field);
+            field.setText(prefix.toUpperCase(java.util.Locale.ROOT));
+          });
+      await(activity, a -> described(a.getWindow().getDecorView(), "2 items") != null);
+      activity.onActivity(
+          a -> described(a.getWindow().getDecorView(), "Media type, All").performClick());
+      tapText("Videos");
+      await(
+          activity,
+          a ->
+              described(a.getWindow().getDecorView(), "Media type, Videos") != null
+                  && described(a.getWindow().getDecorView(), "1 item") != null);
+      activity.onActivity(
+          a -> {
+            assertNull(described(a.getWindow().getDecorView(), prefix + ".jpg "));
+            searchField(a).setText(prefix + "missing");
+          });
+      await(activity, a -> described(a.getWindow().getDecorView(), "No matching items") != null);
+      activity.onActivity(
+          a -> {
+            View root = a.getWindow().getDecorView();
+            var heading = (android.widget.TextView) described(root, "No matching items");
+            var message =
+                (android.widget.TextView) described(root, "Try a different search or media type.");
+            assertEquals(
+                android.view.Gravity.CENTER, heading.getGravity() & android.view.Gravity.CENTER);
+            assertEquals(heading.getWidth(), message.getWidth());
+            assertEquals(heading.getLeft(), message.getLeft());
+            described(root, "Clear search").performClick();
+            assertEquals("", searchField(a).getText().toString());
+          });
+    } finally {
+      context.getContentResolver().delete(photoUri, null, null);
+      context.getContentResolver().delete(videoUri, null, null);
+    }
+  }
+
+  private static android.widget.EditText searchField(MainActivity a) {
+    return findSearchField(a.getWindow().getDecorView());
+  }
+
+  private static android.widget.EditText findSearchField(View view) {
+    if (view instanceof android.widget.EditText field) return field;
+    if (view instanceof ViewGroup group) {
+      for (int i = 0; i < group.getChildCount(); i++) {
+        var field = findSearchField(group.getChildAt(i));
+        if (field != null) return field;
+      }
+    }
+    return null;
+  }
+
+  private Uri addSearchFixture(String name, String fixture, boolean video) throws Exception {
+    var resolver = context.getContentResolver();
+    var values = new android.content.ContentValues();
+    values.put("_display_name", name);
+    values.put("mime_type", video ? "video/mp4" : "image/jpeg");
+    values.put("relative_path", video ? "Movies/RosperTest/" : "Pictures/RosperTest/");
+    values.put("is_pending", 1);
+    var collection =
+        video
+            ? android.provider.MediaStore.Video.Media.getContentUri("external_primary")
+            : android.provider.MediaStore.Images.Media.getContentUri("external_primary");
+    Uri uri = resolver.insert(collection, values);
+    assertNotNull(uri);
+    try (var out = resolver.openOutputStream(uri);
+        var in =
+            InstrumentationRegistry.getInstrumentation().getContext().getAssets().open(fixture)) {
+      in.transferTo(out);
+    } catch (Exception error) {
+      resolver.delete(uri, null, null);
+      throw error;
+    }
+    values.clear();
+    values.put("is_pending", 0);
+    resolver.update(uri, values, null, null);
+    return uri;
+  }
+
+  @Test
+  public void backReversesTheMovingThumbnailBeforeTheViewerAppears() throws Exception {
+    var item = asset("original.jpg");
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      await(
+          activity,
+          a ->
+              activePage(a) != null
+                  && described(a.getWindow().getDecorView(), "Reading library…") == null);
+      activity.onActivity(
+          a -> galleryTimeline(a).show(List.of(new Library.Stack(List.of(item), null)), false));
+      await(activity, a -> galleryTimeline(a).visibleTile(item) != null);
+      var intercepted = new AtomicBoolean();
+      activity.onActivity(
+          a -> {
+            var tile = galleryTimeline(a).visibleTile(item);
+            ((View) tile.getParent().getParent()).performClick();
+            var decor = a.getWindow().getDecorView();
+            var bar = described(decor, "Back to library");
+            var viewer = (ViewGroup) bar.getParent().getParent();
+            var stage = findSwipeStage(viewer);
+            viewer.postDelayed(
+                () -> {
+                  assertEquals(0f, viewer.getAlpha(), .001f);
+                  assertEquals(View.INVISIBLE, tile.getVisibility());
+                  a.getOnBackPressedDispatcher().onBackPressed();
+                  assertTrue(viewer.isAttachedToWindow());
+                  assertEquals(View.INVISIBLE, stage.getVisibility());
+                  intercepted.set(true);
+                },
+                95);
+          });
+      await(
+          activity,
+          a ->
+              intercepted.get()
+                  && described(a.getWindow().getDecorView(), "Back to library") == null);
+    }
+  }
+
+  @Test
+  public void aSecondSwipeCanContinueOrReverseBeforeTheFirstSettles() throws Exception {
+    var items = List.of(asset("original.jpg"), asset("alpha.jxl"), asset("bands.jxl"));
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      activity.onActivity(a -> a.open(new Library.Stack(items, null)));
+      await(activity, a -> photo(a) != null && photo(a).getWidth() > 0);
+      activity.onActivity(
+          a -> {
+            SwipeStage stage = (SwipeStage) photo(a).getParent().getParent();
+            swipeAcross(stage, .7f, .23f);
+            assertTrue(stage.moving());
+            swipeAcross(stage, .93f, .08f);
+          });
+      await(activity, a -> described(a.getWindow().getDecorView(), "Burst · 3 of 3") != null);
+      activity.onActivity(
+          a -> {
+            SwipeStage stage = (SwipeStage) photo(a).getParent().getParent();
+            swipeAcross(stage, .25f, .72f);
+            assertTrue(stage.moving());
+            swipeAcross(stage, .9f, .10f);
+          });
+      await(activity, a -> described(a.getWindow().getDecorView(), "Burst · 3 of 3") != null);
+    }
+  }
+
+  private static void swipeAcross(View stage, float start, float end) {
+    long now = android.os.SystemClock.uptimeMillis();
+    float y = stage.getHeight() * .40f;
+    for (int i = 0; i <= 6; i++) {
+      float progress = Math.min(i, 5) / 5f;
+      motion(
+          stage,
+          now,
+          now + i * 26,
+          i == 0
+              ? MotionEvent.ACTION_DOWN
+              : i == 6 ? MotionEvent.ACTION_UP : MotionEvent.ACTION_MOVE,
+          stage.getWidth() * (start + (end - start) * progress),
+          y);
+    }
+  }
+
+  private static SwipeStage findSwipeStage(View view) {
+    if (view instanceof SwipeStage stage) return stage;
+    if (view instanceof ViewGroup g)
+      for (int i = 0; i < g.getChildCount(); i++) {
+        var stage = findSwipeStage(g.getChildAt(i));
+        if (stage != null) return stage;
+      }
+    return null;
+  }
+
+  private static void drag(MainActivity a, String label, float dx, float dy) {
+    View media = described(a.getWindow().getDecorView(), label);
+    assertNotNull(media);
+    SwipeStage stage = (SwipeStage) media.getParent().getParent();
+    dragStage(stage, dx, dy);
+  }
+
+  private static void dragStage(View stage, float dx, float dy) {
+    long now = android.os.SystemClock.uptimeMillis();
+    for (int i = 0; i <= 6; i++) {
+      float t = Math.min(i, 5) / 5f;
+      var event =
+          android.view.MotionEvent.obtain(
+              now,
+              now + i * 80,
+              i == 0 ? 0 : i == 6 ? 1 : 2,
+              stage.getWidth() * (.5f + t * dx),
+              stage.getHeight() * (.35f + t * dy),
+              0);
+      stage.dispatchTouchEvent(event);
+      event.recycle();
+    }
+  }
+
+  @Test
+  public void gesturesPagePhotosAndVideoAndDismissBoth() throws Exception {
+    var stack = new Library.Stack(List.of(asset("original.jpg"), asset("clip.mp4")), null);
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      activity.onActivity(a -> a.open(stack));
+      await(
+          activity,
+          a ->
+              described(a.getWindow().getDecorView(), "Photo") instanceof ZoomImage z
+                  && z.getWidth() > 0);
+      activity.onActivity(
+          a -> {
+            assertNotNull(described(a.getWindow().getDecorView(), "Burst frame 1 of 2"));
+            drag(a, "Photo", -.44f, 0);
+          });
+      await(activity, a -> described(a.getWindow().getDecorView(), "Video player") != null);
+      activity.onActivity(a -> drag(a, "Video player", .44f, 0));
+      await(activity, a -> described(a.getWindow().getDecorView(), "Photo") != null);
+      activity.onActivity(a -> drag(a, "Photo", 0, .54f));
+      await(activity, a -> described(a.getWindow().getDecorView(), "Back to library") == null);
+      activity.onActivity(a -> a.open(new Library.Stack(List.of(stack.members().get(1)), null)));
+      await(
+          activity,
+          a ->
+              described(a.getWindow().getDecorView(), "Video player")
+                      instanceof androidx.media3.ui.PlayerView v
+                  && v.getWidth() > 0);
+      activity.onActivity(a -> drag(a, "Video player", 0, .54f));
+      await(activity, a -> described(a.getWindow().getDecorView(), "Back to library") == null);
+    }
+  }
+}

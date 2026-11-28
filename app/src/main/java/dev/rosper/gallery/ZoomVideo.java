@@ -1,0 +1,94 @@
+package dev.rosper.gallery;
+
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import androidx.media3.common.util.UnstableApi;
+import androidx.media3.ui.PlayerView;
+
+/** Transforms the video surface while the playback controls stay at their original size. */
+@androidx.annotation.OptIn(markerClass = UnstableApi.class)
+final class ZoomVideo extends View implements MediaGestures.Viewport {
+  private final MediaGestures gestures;
+  private final View surface;
+  private final ViewGroup content;
+  private float zoom = 1f, offsetX, offsetY;
+
+  ZoomVideo(MainActivity a, PlayerView playerView, Runnable tap) {
+    super(a);
+    content = playerView.findViewById(androidx.media3.ui.R.id.exo_content_frame);
+    content.setClipChildren(false);
+    surface = playerView.getVideoSurfaceView();
+    surface.setPivotX(0);
+    surface.setPivotY(0);
+    surface.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> apply());
+    gestures = new MediaGestures(a, this, this);
+    setContentDescription("Video");
+    setOnClickListener(v -> tap.run());
+    playerView.getOverlayFrameLayout().addView(this, -1, -1);
+  }
+
+  boolean isZoomed() {
+    return gestures.isZoomed();
+  }
+
+  @Override
+  public float zoom() {
+    return zoom;
+  }
+
+  @Override
+  public void scale(float target, float x, float y) {
+    if (surface.getWidth() == 0 || surface.getHeight() == 0) return;
+    float next = Math.max(1f, Math.min(8f, target));
+    float ratio = next / zoom;
+    float px = x - content.getLeft() - surface.getLeft();
+    float py = y - content.getTop() - surface.getTop();
+    offsetX = px - (px - offsetX) * ratio;
+    offsetY = py - (py - offsetY) * ratio;
+    zoom = next;
+    apply();
+  }
+
+  @Override
+  public void pan(float dx, float dy) {
+    offsetX += dx;
+    offsetY += dy;
+    apply();
+  }
+
+  private void apply() {
+    if (getWidth() == 0 || getHeight() == 0) return;
+    offsetX =
+        constrain(
+            offsetX, content.getLeft() + surface.getLeft(), surface.getWidth() * zoom, getWidth());
+    offsetY =
+        constrain(
+            offsetY, content.getTop() + surface.getTop(), surface.getHeight() * zoom, getHeight());
+    surface.setScaleX(zoom);
+    surface.setScaleY(zoom);
+    surface.setTranslationX(offsetX);
+    surface.setTranslationY(offsetY);
+  }
+
+  private static float constrain(float offset, int origin, float size, int viewport) {
+    if (size <= viewport) return (viewport - size) / 2f - origin;
+    return Math.max(viewport - size - origin, Math.min(-origin, offset));
+  }
+
+  @Override
+  public boolean onTouchEvent(MotionEvent e) {
+    return gestures.touch(e);
+  }
+
+  @Override
+  public boolean performClick() {
+    return super.performClick();
+  }
+
+  @Override
+  protected void onDetachedFromWindow() {
+    gestures.cancel();
+    super.onDetachedFromWindow();
+  }
+}

@@ -1,0 +1,254 @@
+package dev.rosper.gallery;
+
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
+import android.graphics.Bitmap;
+import android.graphics.Rect;
+import android.view.*;
+import android.view.animation.DecelerateInterpolator;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import java.util.function.BooleanSupplier;
+import java.util.function.IntConsumer;
+import java.util.function.IntPredicate;
+
+/** Routes taps and pinch gestures to the media until a single-finger browse or dismiss drag. */
+final class SwipeStage extends FrameLayout {
+  final FrameLayout content;
+
+  interface NeighborPreview {
+    Bitmap get(int direction);
+  }
+
+  NeighborPreview neighborPreview;
+  private final ImageView behind;
+  private final Rect controlBounds = new Rect();
+  private final BooleanSupplier zoomed;
+  private final IntPredicate available;
+  private final IntConsumer page;
+  private final Runnable dismiss;
+  private final int slop, flingVelocity;
+  private final GallerySettings settings;
+  private final DecelerateInterpolator easing = new DecelerateInterpolator(1.5f);
+  private ValueAnimator animator;
+  private VelocityTracker velocity;
+  private Bitmap preview;
+  private float startX, startY, offsetX, offsetY;
+  private int axis, targetPage;
+  private boolean blocked, hasPrevious, hasNext;
+
+  SwipeStage(
+      MainActivity c,
+      BooleanSupplier zoomed,
+      IntPredicate available,
+      IntConsumer page,
+      Runnable dismiss) {
+    super(c);
+    settings = c.settings;
+    this.zoomed = zoomed;
+    this.available = available;
+    this.page = page;
+    this.dismiss = dismiss;
+    var config = ViewConfiguration.get(c);
+    slop = config.getScaledTouchSlop();
+    flingVelocity = Math.max(config.getScaledMinimumFlingVelocity(), Ui.dp(c, 420));
+    behind = new ImageView(c);
+    behind.setScaleType(ImageView.ScaleType.FIT_CENTER);
+    behind.setVisibility(INVISIBLE);
+    addView(behind, -1, -1);
+    content = new FrameLayout(c);
+    addView(content, -1, -1);
+    androidx.core.view.ViewCompat.addAccessibilityAction(
+        this, "Previous item", (v, args) -> access(-1));
+    androidx.core.view.ViewCompat.addAccessibilityAction(this, "Next item", (v, args) -> access(1));
+  }
+
+  private boolean access(int direction) {
+    if (!available.test(direction)) return false;
+    page.accept(direction);
+    return true;
+  }
+
+  boolean moving() {
+    return axis != 0 || animator != null;
+  }
+
+  void reset() {
+    stopSettle();
+    releaseVelocity();
+    axis = 0;
+    move(0, 0);
+  }
+
+  private void stopSettle() {
+    if (animator != null) {
+      animator.removeAllListeners();
+      animator.cancel();
+      animator = null;
+    }
+    targetPage = 0;
+  }
+
+  private void releaseVelocity() {
+    if (velocity == null) return;
+    velocity.recycle();
+    velocity = null;
+  }
+
+  private int direction(float x) {
+    return x < 0 ? 1 : -1;
+  }
+
+  private boolean canPage(int direction) {
+    return direction < 0 ? hasPrevious : hasNext;
+  }
+
+  private void move(float x, float y) {
+    content.setTranslationX(x);
+    content.setTranslationY(y);
+    int direction = direction(x);
+    boolean show = x != 0 && canPage(direction) && neighborPreview != null;
+    Bitmap bitmap = show ? neighborPreview.get(direction) : null;
+    if (bitmap != preview) {
+      behind.setImageBitmap(bitmap);
+      preview = bitmap;
+    }
+    behind.setTranslationX(x + direction * getWidth());
+    behind.setVisibility(show ? VISIBLE : INVISIBLE);
+  }
+
+  private void begin(MotionEvent e) {
+    float x = content.getTranslationX(), y = content.getTranslationY();
+    int target = targetPage;
+    stopSettle();
+    if (target != 0 && access(target)) {
+      // The arriving item becomes the active item at its current on-screen position.
+      x += target * getWidth();
+      y = 0;
+    }
+    axis = 0;
+    startX = e.getX();
+    startY = e.getY();
+    offsetX = x;
+    offsetY = y;
+    hasPrevious = available.test(-1);
+    hasNext = available.test(1);
+    move(x, y);
+    releaseVelocity();
+    velocity = VelocityTracker.obtain();
+    blocked = zoomed.getAsBoolean();
+    View seek = findViewById(androidx.media3.ui.R.id.exo_progress);
+    if (seek != null
+        && seek.isShown()
+        && seek.getGlobalVisibleRect(controlBounds)
+        && controlBounds.contains((int) e.getRawX(), (int) e.getRawY())) blocked = true;
+  }
+
+  @Override
+  public boolean dispatchTouchEvent(MotionEvent e) {
+    int action = e.getActionMasked();
+    if (action == MotionEvent.ACTION_DOWN) begin(e);
+    if (velocity != null) velocity.addMovement(e);
+    if (action == MotionEvent.ACTION_POINTER_DOWN) {
+      blocked = true;
+      if (axis != 0) {
+        settle(0, false);
+        return true;
+      }
+    }
+    float dx = e.getX() - startX, dy = e.getY() - startY;
+    if (!blocked && axis == 0 && action == MotionEvent.ACTION_MOVE) {
+      if (Math.abs(dx) > slop && Math.abs(dx) > Math.abs(dy) * 1.25f) axis = 1;
+      else if (dy > slop && dy > Math.abs(dx) * 1.25f) axis = 2;
+      if (axis != 0) {
+        MotionEvent cancel = MotionEvent.obtain(e);
+        cancel.setAction(MotionEvent.ACTION_CANCEL);
+        super.dispatchTouchEvent(cancel);
+        cancel.recycle();
+      }
+    }
+    if (axis == 0) {
+      super.dispatchTouchEvent(e);
+      if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+        if (content.getTranslationX() != 0 || content.getTranslationY() != 0) settle(0, false);
+        else releaseVelocity();
+      }
+      return true;
+    }
+    if (action == MotionEvent.ACTION_MOVE) {
+      if (axis == 1) {
+        float x = Math.max(-getWidth(), Math.min(getWidth(), offsetX + dx));
+        move(canPage(direction(x)) ? x : x * .24f, 0);
+      } else move(0, Math.min(getHeight(), Math.max(0, offsetY + dy)));
+    }
+    if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+      int next = 0;
+      boolean close = false;
+      if (action == MotionEvent.ACTION_UP) {
+        if (axis == 1) {
+          float travel = content.getTranslationX();
+          int direction = direction(travel);
+          if (canPage(direction)
+              && Math.abs(travel) > Math.min(getWidth() * .22f, Ui.dp(getContext(), 72))) {
+            next = direction;
+          }
+          if (velocity != null && Math.abs(dx) > slop * 2) {
+            velocity.computeCurrentVelocity(1000);
+            float speed = velocity.getXVelocity();
+            if (Math.abs(speed) > flingVelocity
+                && Math.abs(speed) > Math.abs(velocity.getYVelocity())
+                && canPage(direction(speed))) next = direction(speed);
+          }
+        } else
+          close = content.getTranslationY() > Math.min(getHeight() * .22f, Ui.dp(getContext(), 88));
+      }
+      settle(next, close);
+    }
+    return true;
+  }
+
+  private void settle(int next, boolean close) {
+    stopSettle();
+    releaseVelocity();
+    axis = 0;
+    float fromX = content.getTranslationX(), fromY = content.getTranslationY();
+    float toX = -next * getWidth(), toY = close ? getHeight() : 0;
+    int duration = settings.duration(next != 0 || close ? 155 : 175);
+    if (duration == 0 || (fromX == toX && fromY == toY)) {
+      finish(next, close);
+      return;
+    }
+    targetPage = next;
+    animator = ValueAnimator.ofFloat(0f, 1f);
+    animator.setDuration(duration);
+    animator.setInterpolator(easing);
+    animator.addUpdateListener(
+        animation -> {
+          float t = (float) animation.getAnimatedValue();
+          move(fromX + (toX - fromX) * t, fromY + (toY - fromY) * t);
+        });
+    animator.addListener(
+        new AnimatorListenerAdapter() {
+          @Override
+          public void onAnimationEnd(Animator animation) {
+            animator = null;
+            targetPage = 0;
+            finish(next, close);
+          }
+        });
+    animator.start();
+  }
+
+  private void finish(int next, boolean close) {
+    if (next != 0 && access(next)) return;
+    if (close) dismiss.run();
+    else move(0, 0);
+  }
+
+  @Override
+  protected void onDetachedFromWindow() {
+    reset();
+    super.onDetachedFromWindow();
+  }
+}

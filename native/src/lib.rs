@@ -1,0 +1,187 @@
+#[cfg(target_os = "android")]
+mod bitmap;
+mod catalog;
+pub mod decoder;
+mod gainmap;
+
+use decoder::{Photo, Result};
+use jni::{
+    JNIEnv,
+    objects::{JClass, JString},
+    sys::{jint, jlong, jstring},
+};
+use std::{
+    collections::HashMap,
+    fs::File,
+    os::fd::FromRawFd,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
+};
+
+static PHOTOS: LazyLock<Mutex<HashMap<i64, Arc<Photo>>>> = LazyLock::new(Default::default);
+static NEXT: AtomicI64 = AtomicI64::new(1);
+
+fn photo(id: i64) -> Result<Arc<Photo>> {
+    PHOTOS
+        .lock()
+        .unwrap()
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| "Image session is closed".into())
+}
+
+// Convert both decode errors and unwinds into recoverable UI errors at the JNI boundary.
+fn call<'j, T: Default>(mut env: JNIEnv<'j>, f: impl FnOnce(&mut JNIEnv<'j>) -> Result<T>) -> T {
+    let result = catch_unwind(AssertUnwindSafe(|| f(&mut env)));
+    let error = match result {
+        Ok(Ok(v)) => return v,
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => "Image decoder failed".into(),
+    };
+    let _ = env.throw_new("java/io/IOException", error);
+    T::default()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rosper_gallery_Native_open(
+    env: JNIEnv,
+    _: JClass,
+    fd: jint,
+    name: JString,
+    edge: jint,
+    display: jint,
+) -> jlong {
+    call(env, |env| {
+        // The caller transfers ownership with ParcelFileDescriptor.detachFd().
+        let file = unsafe { File::from_raw_fd(fd) };
+        let name: String = env.get_string(&name)?.into();
+        let p = Photo::open(file, &name, edge.max(1) as u32, display)?;
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        PHOTOS.lock().unwrap().insert(id, Arc::new(p));
+        Ok(id)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rosper_gallery_Native_info(
+    env: JNIEnv,
+    _: JClass,
+    id: jlong,
+) -> jstring {
+    call(env, |env| {
+        Ok(env
+            .new_string(serde_json::to_string(&photo(id)?.info)?)?
+            .into_raw())
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rosper_gallery_Native_frame<'j>(
+    env: JNIEnv<'j>,
+    _: JClass,
+    id: jlong,
+    index: jint,
+    channel: jint,
+    bitmap: jni::objects::JObject<'j>,
+) -> jlong {
+    let p = photo(id);
+    call(env, |env| {
+        bitmap::draw(env, &bitmap, &*p?, index as usize, channel)
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rosper_gallery_Native_region<'j>(
+    env: JNIEnv<'j>,
+    _: JClass,
+    id: jlong,
+    left: jint,
+    top: jint,
+    width: jint,
+    height: jint,
+    w: jint,
+    h: jint,
+    bitmap: jni::objects::JObject<'j>,
+) {
+    call(env, |env| {
+        let p = photo(id)?;
+        let crop = jxl_oxide::CropInfo {
+            left: left as u32,
+            top: top as u32,
+            width: width as u32,
+            height: height as u32,
+        };
+        bitmap::with_pixels(
+            env,
+            &bitmap,
+            w as u32,
+            h as u32,
+            p.info.half_float,
+            |out, pitch| p.render_region(crop, [w as usize, h as usize], out, pitch),
+        )
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rosper_gallery_Native_gainmap<'j>(
+    env: JNIEnv<'j>,
+    _: JClass,
+    id: jlong,
+    bitmap: jni::objects::JObject<'j>,
+) {
+    call(env, |env| {
+        let p = photo(id)?;
+        let map = p.gainmap.as_ref().ok_or("Gain map unavailable")?;
+        bitmap::draw(env, &bitmap, map, 0, -1)?;
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rosper_gallery_Native_thumbnailJpeg(
+    env: JNIEnv,
+    _: JClass,
+    id: jlong,
+) -> jni::sys::jbyteArray {
+    call(env, |env| match photo(id)?.thumbnail_jpeg() {
+        Some(bytes) => Ok(env.byte_array_from_slice(&bytes)?.into_raw()),
+        None => Ok(std::ptr::null_mut()),
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rosper_gallery_Native_exportJpeg(
+    env: JNIEnv,
+    _: JClass,
+    id: jlong,
+    fd: jint,
+) {
+    call(env, |_| {
+        let file = unsafe { File::from_raw_fd(fd) };
+        photo(id)?.export(file)
+    })
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rosper_gallery_Native_close(_: JNIEnv, _: JClass, id: jlong) {
+    PHOTOS.lock().unwrap().remove(&id);
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rosper_gallery_Native_group(
+    env: JNIEnv,
+    _: JClass,
+    rows: JString,
+) -> jstring {
+    call(env, |env| {
+        let input: String = env.get_string(&rows)?.into();
+        let items: Vec<catalog::Item> = serde_json::from_str(&input)?;
+        Ok(env
+            .new_string(serde_json::to_string(&catalog::stacks(&items))?)?
+            .into_raw())
+    })
+}
