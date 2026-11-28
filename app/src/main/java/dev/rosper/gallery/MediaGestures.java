@@ -13,6 +13,11 @@ final class MediaGestures {
 
     float maxZoom();
 
+    /** Zoom that fills the viewport, or 0 when the media does not need to grow. */
+    default float coverZoom() {
+      return 0f;
+    }
+
     void scale(float zoom, float x, float y, float dx, float dy);
 
     boolean pan(float dx, float dy);
@@ -67,7 +72,13 @@ final class MediaGestures {
 
               @Override
               public boolean onDoubleTap(MotionEvent e) {
-                animateZoom(isZoomed() ? 1f : settings.zoom(), e.getX(), e.getY());
+                float target = 1f;
+                if (!isZoomed()) {
+                  // Double tap should always fill the screen. A fixed 2.5x leaves
+                  // letterboxing on panoramas and unusually shaped photos.
+                  target = Math.max(settings.zoom(), viewport.coverZoom());
+                }
+                animateZoom(target, e.getX(), e.getY());
                 return true;
               }
 

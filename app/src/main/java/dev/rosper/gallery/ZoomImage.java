@@ -223,6 +223,18 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     return Math.max(4f, 1.5f / fitScale(sourceWidth, sourceHeight));
   }
 
+  @Override
+  public float coverZoom() {
+    Drawable d = getDrawable();
+    if (d == null || getWidth() <= 0 || getHeight() <= 0) return 0f;
+    int width = d.getIntrinsicWidth(), height = d.getIntrinsicHeight();
+    if (width <= 0 || height <= 0) return 0f;
+    float fit = fitScale(width, height);
+    if (fit <= 0f) return 0f;
+    // At fit, one axis already fills the viewport; scale by the other axis' ratio.
+    return Math.max(1f, Math.max(getWidth() / (width * fit), getHeight() / (height * fit)));
+  }
+
   float sourceScale() {
     return zoom * fitScale(sourceWidth, sourceHeight);
   }
