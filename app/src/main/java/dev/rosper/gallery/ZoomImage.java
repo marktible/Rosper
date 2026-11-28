@@ -42,9 +42,24 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView {
               }
 
               @Override
-              public void pan(float dx, float dy) {
-                transform.postTranslate(dx, dy);
-                constrain();
+              public boolean pan(float dx, float dy) {
+                Drawable photo = getDrawable();
+                if (photo == null) return false;
+                drawBounds.set(0, 0, photo.getIntrinsicWidth(), photo.getIntrinsicHeight());
+                transform.mapRect(drawBounds);
+                float x =
+                    drawBounds.width() <= getWidth()
+                        ? 0
+                        : Math.max(getWidth() - drawBounds.right, Math.min(-drawBounds.left, dx));
+                float y =
+                    drawBounds.height() <= getHeight()
+                        ? 0
+                        : Math.max(getHeight() - drawBounds.bottom, Math.min(-drawBounds.top, dy));
+                if (Math.abs(x) < .05f && Math.abs(y) < .05f) return false;
+                transform.postTranslate(x, y);
+                setImageMatrix(transform);
+                if (onViewportChanged != null) onViewportChanged.run();
+                return true;
               }
             });
   }

@@ -7,6 +7,8 @@ import android.media.MediaMetadataRetriever;
 import android.os.*;
 import android.util.*;
 import java.io.*;
+import java.util.ArrayDeque;
+import java.util.List;
 import java.util.concurrent.*;
 import java.util.function.Consumer;
 import org.json.*;
@@ -16,6 +18,26 @@ final class Images {
   private final Handler main = new Handler(Looper.getMainLooper());
   private final ThreadPoolExecutor pool =
       new ThreadPoolExecutor(2, 2, 0L, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
+  private final ThreadPoolExecutor diskWriter =
+      new ThreadPoolExecutor(
+          1,
+          1,
+          5,
+          TimeUnit.SECONDS,
+          new ArrayBlockingQueue<>(8),
+          task ->
+              new Thread(
+                  () -> {
+                    android.os.Process.setThreadPriority(
+                        android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                    task.run();
+                  },
+                  "rosper-tile-cache"),
+          new ThreadPoolExecutor.DiscardPolicy());
+  private final ArrayDeque<Library.Item> waiting = new ArrayDeque<>();
+  private final Runnable warmNext = this::warmNext;
+  private int warmEdge;
+  private boolean warming, closed;
   private final LruCache<String, Bitmap> cache =
       new LruCache<>(Math.min(48 * 1024, (int) (Runtime.getRuntime().maxMemory() / 8192))) {
         @Override
@@ -26,10 +48,15 @@ final class Images {
 
   Images(Context c) {
     ctx = c.getApplicationContext();
+    diskWriter.allowCoreThreadTimeOut(true);
   }
 
   void close() {
+    closed = true;
+    main.removeCallbacks(warmNext);
+    waiting.clear();
     pool.shutdownNow();
+    diskWriter.shutdown();
     cache.evictAll();
   }
 
@@ -66,7 +93,7 @@ final class Images {
     try {
       temp = File.createTempFile("tile", ".tmp", directory);
       try (FileOutputStream stream = new FileOutputStream(temp)) {
-        if (!image.compress(Bitmap.CompressFormat.WEBP, 94, stream)) return;
+        if (!image.compress(Bitmap.CompressFormat.WEBP, 90, stream)) return;
       }
       if (!temp.renameTo(path)) return;
       if (++writes % 24 != 1) return;
@@ -90,6 +117,36 @@ final class Images {
 
   private int writes;
 
+  void prefetchJxl(List<Library.Item> items, int edge) {
+    if (closed) return;
+    waiting.clear();
+    waiting.addAll(items);
+    warmEdge = edge;
+    main.removeCallbacks(warmNext);
+    if (!warming && !waiting.isEmpty()) main.postDelayed(warmNext, 350);
+  }
+
+  private void warmNext() {
+    if (closed || waiting.isEmpty()) return;
+    if (pool.getActiveCount() >= 2 || !pool.getQueue().isEmpty()) {
+      main.postDelayed(warmNext, 350);
+      return;
+    }
+    Library.Item candidate = waiting.removeFirst();
+    if (cached(candidate, warmEdge) != null) {
+      main.post(warmNext);
+      return;
+    }
+    warming = true;
+    thumbnail(
+        candidate,
+        warmEdge,
+        result -> {
+          warming = false;
+          if (!closed && !waiting.isEmpty()) main.postDelayed(warmNext, 100);
+        });
+  }
+
   Future<?> thumbnail(Library.Item i, int edge, Consumer<Bitmap> done) {
     String key = key(i, edge);
     Bitmap cached = cache.get(key);
@@ -99,7 +156,12 @@ final class Images {
     }
     return pool.submit(
         () -> {
-          Bitmap b = null;
+          Bitmap b = cache.get(key);
+          if (b != null) {
+            Bitmap hit = b;
+            main.post(() -> done.accept(hit));
+            return;
+          }
           File path = i.jxl() ? diskFile(key) : null;
           if (path != null && path.isFile()) {
             b = BitmapFactory.decodeFile(path.getPath());
@@ -153,10 +215,14 @@ final class Images {
             } catch (Exception | OutOfMemoryError ignored) {
             }
           }
-          if (b != null) cache.put(key, b);
+          if (b != null) {
+            b.prepareToDraw();
+            cache.put(key, b);
+          }
           Bitmap result = b;
           main.post(() -> done.accept(result));
-          if (path != null && !fromDisk && b != null) saveTile(path, b);
+          if (path != null && !fromDisk && result != null)
+            diskWriter.execute(() -> saveTile(path, result));
         });
   }
 
@@ -204,6 +270,18 @@ final class Images {
       decoder.setTargetSize(
           Math.max(1, Math.round(s.getWidth() * (float) edge / longest)),
           Math.max(1, Math.round(s.getHeight() * (float) edge / longest)));
+  }
+
+  static void scaleForViewer(ImageDecoder decoder, Size size, int width, int height) {
+    float fit = Math.min((float) width / size.getWidth(), (float) height / size.getHeight());
+    int sourceEdge = Math.max(size.getWidth(), size.getHeight());
+    float ratio = Math.min(fit * 1.35f, 4096f / sourceEdge);
+    if (ratio <= .25f) {
+      int sample = Integer.highestOneBit(Math.max(1, (int) (1f / ratio)));
+      decoder.setTargetSampleSize(sample);
+      return;
+    }
+    scale(decoder, size, Math.max(1, Math.round(sourceEdge * ratio)));
   }
 
   static final class Session implements AutoCloseable {

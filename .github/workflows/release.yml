@@ -1,0 +1,36 @@
+name: Publish Android release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Publish the tested APK and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git init -q
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          git fetch --depth=1 origin "refs/heads/release-assets/$TAG"
+          test "$(git show FETCH_HEAD:source-commit)" = "$GITHUB_SHA"
+
+          apk="rosper-$TAG.apk"
+          git show "FETCH_HEAD:$apk" > "$apk"
+          git show FETCH_HEAD:SHA256SUMS > SHA256SUMS
+          git show FETCH_HEAD:release-notes.md > release-notes.md
+          sha256sum --check SHA256SUMS
+          gh release create "$TAG" "$apk" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "Rosper ${TAG#v}" \
+            --notes-file release-notes.md

@@ -70,6 +70,10 @@ public final class MainActivity extends AppCompatActivity {
   private ImageButton libraryBack;
   private BottomNavigationView nav;
   private Viewer viewer;
+  private boolean refreshFavorites;
+  private LibraryPage albumFolder;
+  private android.animation.ValueAnimator albumMotion;
+  private float albumProgress;
   private List<Library.Stack> stacks = List.of();
   private Set<String> favorites;
   private String pendingExport;
@@ -253,6 +257,11 @@ public final class MainActivity extends AppCompatActivity {
     coordinator.addView(pager, scrollParams);
     for (HomeTab destination : HomeTab.values())
       pages.put(destination, new LibraryPage(destination));
+    albumFolder = new LibraryPage(HomeTab.ALBUMS, true);
+    var albums = pages.get(HomeTab.ALBUMS);
+    albumFolder.view.setBackgroundColor(color(R.color.surface));
+    albums.view.addView(albumFolder.view, -1, -1);
+    finishAlbum(folder != null);
     scrollHandle = new ScrollHandle(this, header, pager);
     var handleParams =
         new androidx.coordinatorlayout.widget.CoordinatorLayout.LayoutParams(dp(48), -1);
@@ -333,7 +342,7 @@ public final class MainActivity extends AppCompatActivity {
 
   private void selectTab(HomeTab destination) {
     if (tab != destination) {
-      Timeline previous = pages.get(tab).timeline;
+      Timeline previous = activePage().timeline;
       if (selecting()) {
         selection.clear();
         if (previous != null) previous.notifyDataSetChanged();
@@ -350,7 +359,7 @@ public final class MainActivity extends AppCompatActivity {
 
   private void updateHeader() {
     headerTab = tab;
-    var page = pages.get(tab);
+    var page = activePage();
     boolean preferences = tab == HomeTab.SETTINGS;
     header.setExpanded(true, false);
     scrollHandle.attach(page.timeline);
@@ -364,6 +373,12 @@ public final class MainActivity extends AppCompatActivity {
     search.view.setVisibility(preferences ? View.GONE : View.VISIBLE);
     updateCount(page);
     updateSelectionBar();
+    prefetchTiles(page.timeline);
+  }
+
+  void prefetchTiles(Timeline grid) {
+    if (grid == null || grid != activePage().timeline || isDestroyed()) return;
+    images.prefetchJxl(grid.upcomingJxl(), grid.tileEdge());
   }
 
   private void updateCount(LibraryPage page) {
@@ -379,25 +394,87 @@ public final class MainActivity extends AppCompatActivity {
                         : (total == 1 ? " item" : " items")));
   }
 
+  private LibraryPage activePage() {
+    return tab == HomeTab.ALBUMS && folder != null ? albumFolder : pages.get(tab);
+  }
+
   void openAlbum(String group) {
+    albumFolder.timeline.view.stopScroll();
     folder = group;
-    var page = pages.get(HomeTab.ALBUMS);
-    page.render();
+    albumFolder.render();
+    albumFolder.timeline.view.scrollToPosition(0);
     updateHeader();
-    page.timeline.view.scrollToPosition(0);
+    animateAlbum(true);
+  }
+
+  private void animateAlbum(boolean entering) {
+    if (albumMotion != null) {
+      albumMotion.removeAllListeners();
+      albumMotion.cancel();
+    }
+    var albums = pages.get(HomeTab.ALBUMS);
+    albums.timeline.view.stopScroll();
+    albums.content.setVisibility(View.VISIBLE);
+    albumFolder.view.setVisibility(View.VISIBLE);
+    albums.content.setImportantForAccessibility(
+        entering
+            ? View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            : View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+    albumFolder.view.setImportantForAccessibility(
+        entering
+            ? View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+            : View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+    float target = entering ? 1f : 0f;
+    int duration = settings.duration(Math.round(260 * Math.abs(target - albumProgress)));
+    if (duration == 0) {
+      finishAlbum(entering);
+      return;
+    }
+    albumMotion = android.animation.ValueAnimator.ofFloat(albumProgress, target);
+    albumMotion.setDuration(duration);
+    albumMotion.setInterpolator(new android.view.animation.PathInterpolator(.22f, 0f, .20f, 1f));
+    albumMotion.addUpdateListener(frame -> setAlbumProgress((float) frame.getAnimatedValue()));
+    albumMotion.addListener(
+        new android.animation.AnimatorListenerAdapter() {
+          @Override
+          public void onAnimationEnd(android.animation.Animator animation) {
+            finishAlbum(entering);
+          }
+        });
+    albumMotion.start();
+  }
+
+  private void finishAlbum(boolean inside) {
+    setAlbumProgress(inside ? 1f : 0f);
+    pages.get(HomeTab.ALBUMS).content.setVisibility(inside ? View.INVISIBLE : View.VISIBLE);
+    albumFolder.view.setVisibility(inside ? View.VISIBLE : View.INVISIBLE);
+    albumMotion = null;
+  }
+
+  private void setAlbumProgress(float progress) {
+    albumProgress = progress;
+    float direction = root.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL ? -1f : 1f;
+    var index = pages.get(HomeTab.ALBUMS).content;
+    index.setTranslationX(-direction * dp(16) * progress);
+    albumFolder.view.setAlpha(progress);
+    albumFolder.view.setTranslationX(direction * dp(28) * (1 - progress));
   }
 
   void refreshLibrary() {
     for (var page : pages.values()) page.render();
-    var active = pages.get(tab);
+    if (folder != null) albumFolder.render();
+    var active = activePage();
     updateCount(active);
     scrollHandle.attach(active.timeline);
     updateSelectionBar();
+    prefetchTiles(active.timeline);
   }
 
   private final class LibraryPage {
     final HomeTab destination;
     final FrameLayout view = new FrameLayout(MainActivity.this);
+    final FrameLayout content = new FrameLayout(MainActivity.this);
+    final boolean albumContents;
     final Timeline timeline;
     final LinearLayout empty;
     final Map<Uri, Integer> positions = new HashMap<>();
@@ -405,23 +482,29 @@ public final class MainActivity extends AppCompatActivity {
     int total;
 
     LibraryPage(HomeTab destination) {
+      this(destination, false);
+    }
+
+    LibraryPage(HomeTab destination, boolean albumContents) {
       this.destination = destination;
+      this.albumContents = albumContents;
+      view.addView(content, -1, -1);
       if (destination == HomeTab.SETTINGS) {
         timeline = null;
         empty = null;
-        view.addView(settings.create(), -1, -1);
+        content.addView(settings.create(), -1, -1);
         return;
       }
       timeline = new Timeline(MainActivity.this, images);
-      view.addView(timeline.view, -1, -1);
+      content.addView(timeline.view, -1, -1);
       empty = Ui.column(MainActivity.this);
       empty.setGravity(Gravity.CENTER);
       Ui.pad(empty, 32, 0, 32, 0);
-      view.addView(empty, -1, -1);
+      content.addView(empty, -1, -1);
     }
 
     boolean albums() {
-      return destination == HomeTab.ALBUMS && folder == null;
+      return destination == HomeTab.ALBUMS && !albumContents;
     }
 
     void render() {
@@ -430,9 +513,7 @@ public final class MainActivity extends AppCompatActivity {
       List<Library.Stack> shown = new ArrayList<>();
       positions.clear();
       for (var stack : stacks) {
-        if (destination == HomeTab.ALBUMS
-            && folder != null
-            && !folder.equals(stack.cover().folder())) continue;
+        if (albumContents && !Objects.equals(folder, stack.cover().folder())) continue;
         if (destination == HomeTab.FAVORITES) {
           List<Library.Item> members = new ArrayList<>();
           for (var i : stack.members()) if (isFavorite(i)) members.add(i);
@@ -462,6 +543,7 @@ public final class MainActivity extends AppCompatActivity {
     for (var page : pages.values()) {
       if (page.timeline != null) page.timeline.view.scrollToPosition(0);
     }
+    if (folder != null) albumFolder.timeline.view.scrollToPosition(0);
     refreshLibrary();
   }
 
@@ -744,6 +826,8 @@ public final class MainActivity extends AppCompatActivity {
   void toggleFavorite(Library.Item i) {
     String id = i.uri().toString();
     if (!favorites.remove(id)) favorites.add(id);
+    if (viewer == null) pages.get(HomeTab.FAVORITES).render();
+    else refreshFavorites = true;
     getSharedPreferences("library", 0)
         .edit()
         .putStringSet("favorites", new HashSet<>(favorites))
@@ -756,7 +840,7 @@ public final class MainActivity extends AppCompatActivity {
   }
 
   int tileEdge() {
-    Timeline grid = pages.get(tab).timeline;
+    Timeline grid = activePage().timeline;
     return (grid == null ? pages.get(HomeTab.PHOTOS).timeline : grid).tileEdge();
   }
 
@@ -771,7 +855,7 @@ public final class MainActivity extends AppCompatActivity {
   void toggleSelection(Library.Item item) {
     if (selection.remove(item.uri()) == null) selection.put(item.uri(), item);
     updateSelectionBar();
-    pages.get(tab).timeline.notifyDataSetChanged();
+    activePage().timeline.notifyDataSetChanged();
   }
 
   private void updateSelectionBar() {
@@ -1023,12 +1107,15 @@ public final class MainActivity extends AppCompatActivity {
               opened.finishOpening();
               viewerChrome(true);
             }
+          },
+          () -> {
+            if (viewer == opened) closeViewer();
           });
     }
   }
 
   Library.Stack neighbor(Library.Stack stack, int delta) {
-    var page = pages.get(tab);
+    var page = activePage();
     Integer current = page.positions.get(stack.cover().uri());
     if (current == null) return null;
     int next = current + delta;
@@ -1039,7 +1126,7 @@ public final class MainActivity extends AppCompatActivity {
     if (viewer == null) return;
     library.setVisibility(View.VISIBLE);
     Viewer opened = viewer;
-    Timeline timeline = pages.get(tab).timeline;
+    Timeline timeline = activePage().timeline;
     if (!opened.closeTo(
         timeline == null ? null : timeline.visibleTile(opened.item()),
         () -> {
@@ -1057,7 +1144,12 @@ public final class MainActivity extends AppCompatActivity {
     library.setVisibility(View.VISIBLE);
     library.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
     bars(false);
-    refreshLibrary();
+    if (refreshFavorites) {
+      refreshFavorites = false;
+      var page = pages.get(HomeTab.FAVORITES);
+      page.render();
+      if (tab == HomeTab.FAVORITES) updateCount(page);
+    }
   }
 
   private void back() {
@@ -1068,9 +1160,8 @@ public final class MainActivity extends AppCompatActivity {
       applySearch();
     } else if (tab == HomeTab.ALBUMS && folder != null) {
       folder = null;
-      pages.get(tab).render();
       updateHeader();
-      pages.get(tab).timeline.view.scrollToPosition(0);
+      animateAlbum(false);
     } else if (tab != HomeTab.PHOTOS) nav.setSelectedItemId(R.id.photos);
     else finish();
   }
@@ -1110,6 +1201,7 @@ public final class MainActivity extends AppCompatActivity {
     getContentResolver().unregisterContentObserver(observer);
     main.removeCallbacksAndMessages(null);
     if (viewer != null) viewer.close();
+    if (albumMotion != null) albumMotion.cancel();
     indexer.shutdownNow();
     images.close();
     super.onDestroy();

@@ -51,10 +51,12 @@ final class ZoomVideo extends View implements MediaGestures.Viewport {
   }
 
   @Override
-  public void pan(float dx, float dy) {
+  public boolean pan(float dx, float dy) {
+    float x = offsetX, y = offsetY;
     offsetX += dx;
     offsetY += dy;
     apply();
+    return Math.abs(x - offsetX) >= .05f || Math.abs(y - offsetY) >= .05f;
   }
 
   private void apply() {

@@ -86,8 +86,8 @@ final class Viewer {
     view =
         new FrameLayout(a) {
           @Override
-          public boolean onInterceptTouchEvent(MotionEvent event) {
-            return transition != null || super.onInterceptTouchEvent(event);
+          public boolean dispatchTouchEvent(MotionEvent event) {
+            return transition != null ? transition.touch(event) : super.dispatchTouchEvent(event);
           }
         };
     backdrop = new ColorDrawable(a.color(R.color.surface));
@@ -363,7 +363,7 @@ final class Viewer {
             }));
   }
 
-  void openFrom(ImageView tile, Runnable finished) {
+  void openFrom(ImageView tile, Runnable finished, Runnable canceled) {
     int duration = a.settings.duration(325);
     if (duration == 0 || !(tile.getDrawable() instanceof BitmapDrawable source)) {
       finished.run();
@@ -386,6 +386,7 @@ final class Viewer {
               transition = null;
               if (arrived) finished.run();
               else if (interruptedClose != null) interruptedClose.run();
+              else canceled.run();
             });
     transition.start();
   }
@@ -512,8 +513,9 @@ final class Viewer {
     if (cached == null)
       stage.addView(spinner, new FrameLayout.LayoutParams(a.dp(38), a.dp(38), Gravity.CENTER));
     var metrics = a.getResources().getDisplayMetrics();
-    int edge =
-        Math.min(4096, Math.round(1.5f * Math.max(metrics.widthPixels, metrics.heightPixels)));
+    int viewportWidth = swipe.getWidth() > 0 ? swipe.getWidth() : metrics.widthPixels;
+    int viewportHeight = swipe.getHeight() > 0 ? swipe.getHeight() : metrics.heightPixels;
+    int edge = Math.min(4096, Math.round(1.35f * Math.max(viewportWidth, viewportHeight)));
     boolean wide = a.getResources().getConfiguration().isScreenWideColorGamut();
     boolean hdr = a.getWindowManager().getDefaultDisplay().isHdr() && Build.VERSION.SDK_INT >= 34;
     int display = hdr ? 2 : wide ? 1 : 3;
@@ -522,7 +524,7 @@ final class Viewer {
           if (token != generation) return;
           Images.Session decoder = null;
           try {
-            if (cached == null && item.jxl() && item.size() > 512 * 1024) {
+            if (cached == null && item.jxl() && item.size() > 2 * 1024 * 1024) {
               Bitmap preview = Images.preview(a, item, 384);
               if (preview != null)
                 main.post(
@@ -544,7 +546,7 @@ final class Viewer {
                         (dec, im, source) -> {
                           dimensions[0] = im.getSize().getWidth();
                           dimensions[1] = im.getSize().getHeight();
-                          Images.scale(dec, im.getSize(), edge);
+                          Images.scaleForViewer(dec, im.getSize(), viewportWidth, viewportHeight);
                         });
               } catch (IOException | IllegalArgumentException ignored) {
               }

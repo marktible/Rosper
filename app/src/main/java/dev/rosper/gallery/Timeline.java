@@ -45,6 +45,13 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     view.setItemAnimator(null);
     Ui.pad(view, 10, 0, 10, 12);
     view.setClipToPadding(false);
+    view.addOnScrollListener(
+        new RecyclerView.OnScrollListener() {
+          @Override
+          public void onScrollStateChanged(RecyclerView recycler, int state) {
+            if (state == RecyclerView.SCROLL_STATE_IDLE) a.prefetchTiles(Timeline.this);
+          }
+        });
   }
 
   int show(List<Library.Stack> stacks, boolean albums) {
@@ -164,7 +171,8 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     ImageView image;
     TextView badge, caption, fallback, check;
     Future<?> job;
-    int token;
+    Library.Item item;
+    int token, edge;
 
     Holder(View v) {
       super(v);
@@ -174,6 +182,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
       token++;
       images.cancel(job);
       job = null;
+      item = null;
     }
   }
 
@@ -235,12 +244,19 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
       ((TextView) h.itemView).setText(row.title);
       return;
     }
-    h.release();
     var stack = row.stack;
     var item = stack.cover();
     int width =
         view.getWidth() > 0 ? view.getWidth() : a.getResources().getDisplayMetrics().widthPixels;
     int edge = Math.max(48, (width - Ui.dp(a, 20)) / columns);
+    boolean reuse = item.equals(h.item) && edge == h.edge;
+    if (!reuse) {
+      h.release();
+      h.item = item;
+      h.edge = edge;
+      h.image.setImageDrawable(null);
+      h.fallback.setText("");
+    }
     h.itemView.getLayoutParams().height = row.album ? (int) (edge * 1.12f) : edge;
     h.itemView.requestLayout();
     String badge =
@@ -255,8 +271,6 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     h.badge.setVisibility(!row.album && !badge.isEmpty() ? View.VISIBLE : View.GONE);
     h.caption.setText(row.title + "\n" + row.subtitle);
     h.caption.setVisibility(row.album ? View.VISIBLE : View.GONE);
-    h.image.setImageDrawable(null);
-    h.fallback.setText("");
     h.itemView.setContentDescription(
         row.album ? row.title + ", " + row.subtitle : item.name() + " " + badge);
     boolean selected = !row.album && a.selected(item);
@@ -277,6 +291,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
               return true;
             });
     h.itemView.setLongClickable(!row.album);
+    if (reuse) return;
     int token = h.token;
     h.job =
         images.thumbnail(
@@ -301,6 +316,21 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
           && holder.image.getDrawable() != null) return holder.image;
     }
     return null;
+  }
+
+  List<Library.Item> upcomingJxl() {
+    int first = Math.max(0, layout.findFirstVisibleItemPosition());
+    int from = Math.max(first, layout.findLastVisibleItemPosition() + 1);
+    var candidates = new LinkedHashSet<Library.Item>();
+    for (int i = from; i < Math.min(rows.size(), from + 160) && candidates.size() < 24; i++)
+      collectJxl(candidates, rows.get(i));
+    for (int i = first - 1; i >= Math.max(0, first - 60) && candidates.size() < 32; i--)
+      collectJxl(candidates, rows.get(i));
+    return new ArrayList<>(candidates);
+  }
+
+  private void collectJxl(Set<Library.Item> candidates, Row row) {
+    if (row.stack != null && row.stack.cover().jxl()) candidates.add(row.stack.cover());
   }
 
   int tileEdge() {

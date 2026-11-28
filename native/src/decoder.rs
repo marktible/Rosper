@@ -283,7 +283,9 @@ impl Photo {
                 ),
             ));
         }
-        if let Ok(AuxBoxData::Data(raw)) = image.aux_boxes().first_exif() {
+        if display >= 0
+            && let Ok(AuxBoxData::Data(raw)) = image.aux_boxes().first_exif()
+        {
             let tiff = &raw.payload()[raw.tiff_header_offset() as usize..];
             if let Ok(exif) = exif::Reader::new().read_raw(tiff.to_vec()) {
                 for f in exif.fields().take(100) {
@@ -299,7 +301,9 @@ impl Photo {
                 }
             }
         }
-        if let AuxBoxData::Data(xml) = image.aux_boxes().first_xml() {
+        if display >= 0
+            && let AuxBoxData::Data(xml) = image.aux_boxes().first_xml()
+        {
             details.push((
                 "XMP".into(),
                 String::from_utf8_lossy(&xml[..xml.len().min(16384)]).into_owned(),
@@ -414,7 +418,7 @@ impl Photo {
         // A tile-sized output alone doesn't reduce the full-resolution
         // decoder buffers. Limit working memory for large composite frames.
         let band_rows =
-            ((2_000_000u64 * h as u64) / (sw as u64 * sh as u64)).clamp(1, h as u64) as usize;
+            ((4_000_000u64 * h as u64) / (sw as u64 * sh as u64)).clamp(1, h as u64) as usize;
         let use_bands = preview.is_none() && channel < 0 && band_rows < h;
         let full_region = jxl_oxide::CropInfo {
             left: 0,

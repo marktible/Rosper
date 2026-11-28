@@ -25,7 +25,10 @@ final class TileTransition extends View {
   private final Matrix transform = new Matrix();
   private final Rect tileClip = new Rect();
   private final RectF start = new RectF(), end = new RectF(), bounds = new RectF();
-  private final ValueAnimator animator = ValueAnimator.ofFloat(0f, 1f);
+  private ValueAnimator animator;
+  private float downX, downY, heldProgress;
+  private boolean tracking, dragging;
+  private final int slop;
   private OneShotPreDrawListener pending;
   private boolean finished;
   private float progress;
@@ -54,6 +57,7 @@ final class TileTransition extends View {
     shader = new BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
     paint.setShader(shader);
     radius = Ui.dp(getContext(), 9);
+    slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
   }
 
   void start() {
@@ -94,19 +98,7 @@ final class TileTransition extends View {
               float halfW = bitmap.getWidth() * scale / 2f;
               float halfH = bitmap.getHeight() * scale / 2f;
               end.set(cx - halfW, cy - halfH, cx + halfW, cy + halfH);
-              animator.setDuration(duration);
-              animator.setInterpolator(
-                  new android.view.animation.PathInterpolator(.24f, 0f, .18f, 1f));
-              animator.addUpdateListener(animation -> update((float) animation.getAnimatedValue()));
-              animator.addListener(
-                  new AnimatorListenerAdapter() {
-                    @Override
-                    public void onAnimationEnd(Animator animation) {
-                      finish();
-                    }
-                  });
-              if (towardViewer) animator.start();
-              else animator.reverse();
+              if (!tracking) settle(towardViewer, duration);
             });
   }
 
@@ -150,18 +142,91 @@ final class TileTransition extends View {
     return a + (b - a) * t;
   }
 
+  boolean touch(MotionEvent event) {
+    if (!towardViewer || finished) return true;
+    switch (event.getActionMasked()) {
+      case MotionEvent.ACTION_DOWN:
+        tracking = true;
+        dragging = false;
+        downX = event.getX();
+        downY = event.getY();
+        heldProgress = progress;
+        stopAnimator();
+        break;
+      case MotionEvent.ACTION_MOVE:
+        if (!tracking) break;
+        float dy = event.getY() - downY;
+        if (dy > slop && dy > Math.abs(event.getX() - downX) * 1.2f) dragging = true;
+        if (dragging) {
+          float travel = Math.max(Ui.dp(getContext(), 96), getHeight() * .30f);
+          update(Math.min(heldProgress, Math.max(0f, heldProgress - (dy - slop) / travel)));
+          if (progress == 0f) returnToTile();
+        }
+        break;
+      case MotionEvent.ACTION_UP:
+      case MotionEvent.ACTION_CANCEL:
+      case MotionEvent.ACTION_POINTER_DOWN:
+        if (!tracking) break;
+        tracking = false;
+        boolean dismiss =
+            event.getActionMasked() == MotionEvent.ACTION_UP
+                && dragging
+                && event.getY() - downY > Ui.dp(getContext(), 36);
+        dragging = false;
+        if (dismiss) returnToTile();
+        else settle(true, remainingDuration(true));
+        break;
+      default:
+        break;
+    }
+    return true;
+  }
+
+  private int remainingDuration(boolean opening) {
+    float distance = Math.abs((opening ? 1f : 0f) - progress);
+    return Math.round(Math.min(duration, 120 + 120 * distance));
+  }
+
+  private void settle(boolean opening, int millis) {
+    stopAnimator();
+    float target = opening ? 1f : 0f;
+    if (Math.abs(progress - target) < .001f) {
+      finish();
+      return;
+    }
+    animator = ValueAnimator.ofFloat(progress, target);
+    animator.setDuration(millis);
+    animator.setInterpolator(new android.view.animation.PathInterpolator(.24f, 0f, .18f, 1f));
+    animator.addUpdateListener(animation -> update((float) animation.getAnimatedValue()));
+    animator.addListener(
+        new AnimatorListenerAdapter() {
+          @Override
+          public void onAnimationEnd(Animator animation) {
+            animator = null;
+            finish();
+          }
+        });
+    animator.start();
+  }
+
+  private void stopAnimator() {
+    if (animator == null) return;
+    animator.removeAllListeners();
+    animator.cancel();
+    animator = null;
+  }
+
   void returnToTile() {
     if (!towardViewer || finished) return;
     towardViewer = false;
-    if (animator.isStarted()) animator.reverse();
-    else finish();
+    if (pending != null) finish();
+    else settle(false, remainingDuration(false));
   }
 
   void cancel() {
     if (finished) return;
+    stopAnimator();
     cleanup();
-    animator.removeAllListeners();
-    animator.cancel();
   }
 
   private void finish() {

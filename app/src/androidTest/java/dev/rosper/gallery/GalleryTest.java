@@ -571,7 +571,8 @@ public class GalleryTest {
   }
 
   private static Timeline galleryTimeline(MainActivity a) {
-    return (Timeline) ((RecyclerView) activePage(a).getChildAt(0)).getAdapter();
+    return (Timeline)
+        ((RecyclerView) ((ViewGroup) activePage(a).getChildAt(0)).getChildAt(0)).getAdapter();
   }
 
   @Test
@@ -1213,6 +1214,121 @@ public class GalleryTest {
           a ->
               intercepted.get()
                   && described(a.getWindow().getDecorView(), "Back to library") == null);
+    }
+  }
+
+  @Test
+  public void swipeDownTakesOverTheOpeningPhotoAndLeavesItsTileBound() throws Exception {
+    var item = asset("original.jpg");
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      await(
+          activity,
+          a ->
+              activePage(a) != null
+                  && described(a.getWindow().getDecorView(), "Reading library…") == null);
+      activity.onActivity(
+          a -> galleryTimeline(a).show(List.of(new Library.Stack(List.of(item), null)), false));
+      await(activity, a -> galleryTimeline(a).visibleTile(item) != null);
+      var sent = new AtomicBoolean();
+      var original = new android.graphics.drawable.Drawable[1];
+      activity.onActivity(
+          a -> {
+            var tile = galleryTimeline(a).visibleTile(item);
+            original[0] = tile.getDrawable();
+            ((View) tile.getParent().getParent()).performClick();
+            var toolbar = described(a.getWindow().getDecorView(), "Back to library");
+            var viewer = (ViewGroup) toolbar.getParent().getParent();
+            var bg = (android.graphics.drawable.ColorDrawable) viewer.getBackground();
+            viewer.postDelayed(
+                () -> {
+                  int before = bg.getAlpha();
+                  assertTrue(before > 0 && before < 255);
+                  float x = viewer.getWidth() * .5f, y = viewer.getHeight() * .35f;
+                  long now = android.os.SystemClock.uptimeMillis();
+                  motion(viewer, now, now, MotionEvent.ACTION_DOWN, x, y);
+                  motion(viewer, now, now + 20, MotionEvent.ACTION_MOVE, x, y + a.dp(24));
+                  assertTrue(bg.getAlpha() < before);
+                  motion(
+                      viewer,
+                      now,
+                      now + 40,
+                      MotionEvent.ACTION_MOVE,
+                      x,
+                      y + viewer.getHeight() * .36f);
+                  assertFalse(viewer.isAttachedToWindow());
+                  sent.set(true);
+                },
+                105);
+          });
+      await(activity, a -> sent.get() && galleryTimeline(a).visibleTile(item) != null);
+      activity.onActivity(
+          a -> assertSame(original[0], galleryTimeline(a).visibleTile(item).getDrawable()));
+    }
+  }
+
+  @Test
+  public void albumsAnimateInBothDirectionsWithoutRebindingTheCover() throws Exception {
+    String file = "RosperAlbum-" + System.nanoTime() + ".jpg";
+    Uri uri = addSearchFixture(file, "original.jpg", false);
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      activity.onActivity(a -> a.findViewById(R.id.albums).performClick());
+      await(
+          activity,
+          a ->
+              a.findViewById(R.id.albums).isSelected()
+                  && activePage(a) != null
+                  && pager(a).getScrollState() == ViewPager2.SCROLL_STATE_IDLE);
+      var folder = new View[1];
+      var index = new View[1];
+      var cover = new android.graphics.drawable.Drawable[1];
+      var coverView = new android.widget.ImageView[1];
+      await(activity, a -> described(activePage(a), "RosperTest, 1 item") != null);
+      activity.onActivity(
+          a -> {
+            ViewGroup page = activePage(a);
+            index[0] = page.getChildAt(0);
+            folder[0] = page.getChildAt(1);
+            var album = (ViewGroup) described(page, "RosperTest, 1 item");
+            coverView[0] =
+                (android.widget.ImageView) ((ViewGroup) album.getChildAt(0)).getChildAt(0);
+          });
+      await(activity, a -> coverView[0].getDrawable() != null);
+      activity.onActivity(
+          a -> {
+            cover[0] = coverView[0].getDrawable();
+            assertTrue(described(activePage(a), "RosperTest, 1 item").performClick());
+          });
+      await(activity, a -> folder[0].getAlpha() > 0 && folder[0].getAlpha() < 1);
+      await(activity, a -> folder[0].getAlpha() == 1 && index[0].getVisibility() == View.INVISIBLE);
+      activity.onActivity(a -> a.getOnBackPressedDispatcher().onBackPressed());
+      await(activity, a -> folder[0].getAlpha() > 0 && folder[0].getAlpha() < 1);
+      await(activity, a -> folder[0].getVisibility() == View.INVISIBLE);
+      activity.onActivity(a -> assertSame(cover[0], coverView[0].getDrawable()));
+    } finally {
+      context.getContentResolver().delete(uri, null, null);
+    }
+  }
+
+  @Test
+  public void jpegXlPrefetchPreparesAnImageBeforeAViewRequestsIt() throws Exception {
+    var item = asset("bands.jxl");
+    var images = new Images(context);
+    var instrumentation = InstrumentationRegistry.getInstrumentation();
+    try {
+      int edge = 173;
+      instrumentation.runOnMainSync(() -> images.prefetchJxl(List.of(item), edge));
+      long deadline = android.os.SystemClock.uptimeMillis() + 10_000;
+      while (images.cached(item, edge) == null
+          && android.os.SystemClock.uptimeMillis() < deadline) {
+        Thread.sleep(50);
+      }
+      assertNotNull(images.cached(item, edge));
+      var result = new Bitmap[1];
+      instrumentation.runOnMainSync(
+          () -> assertNull(images.thumbnail(item, edge, bitmap -> result[0] = bitmap)));
+      assertSame(images.cached(item, edge), result[0]);
+    } finally {
+      instrumentation.runOnMainSync(images::close);
     }
   }
 
