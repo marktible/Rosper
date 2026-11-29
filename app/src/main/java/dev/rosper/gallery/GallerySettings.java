@@ -58,16 +58,16 @@ final class GallerySettings {
     return NIGHT_MODES[choice("theme")];
   }
 
-  List<HomeTab> tabs() {
-    var order = new LinkedHashSet<HomeTab>();
+  List<Destination> tabs() {
+    var order = new LinkedHashSet<Destination>();
     for (String name : prefs.getString("tabOrder", "").split(",")) {
-      for (var tab : HomeTab.values()) if (tab.name().equals(name)) order.add(tab);
+      for (var tab : Destination.HOME) if (tab.name().equals(name)) order.add(tab);
     }
-    Collections.addAll(order, HomeTab.values());
+    order.addAll(Destination.HOME);
     return new ArrayList<>(order);
   }
 
-  boolean shown(HomeTab tab) {
+  boolean shown(Destination tab) {
     return !tab.optional || prefs.getBoolean("show" + tab.name(), true);
   }
 
@@ -99,7 +99,7 @@ final class GallerySettings {
     var order = tabs();
     for (int i = 0; i < order.size(); i++) {
       int position = i;
-      HomeTab tab = order.get(i);
+      Destination tab = order.get(i);
       var row = Ui.row(a);
       Ui.pad(row, 16, 0, 4, 0);
       row.setMinimumHeight(a.dp(56));

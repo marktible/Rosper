@@ -3,4 +3,5 @@
     <item type="id" name="albums"/>
     <item type="id" name="favorites"/>
     <item type="id" name="settings"/>
+    <item type="id" name="trash"/>
 </resources>

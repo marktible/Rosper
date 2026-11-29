@@ -3,6 +3,8 @@ package dev.rosper.gallery;
 import android.content.*;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
 import android.provider.*;
 import java.io.IOException;
 import java.util.*;
@@ -35,7 +37,27 @@ final class Library {
     }
   }
 
-  static List<Stack> load(Context c) throws Exception {
+  static boolean isPhotoOrVideoUri(Uri uri) {
+    List<String> path = uri.getPathSegments();
+    return MediaStore.AUTHORITY.equals(uri.getAuthority())
+        && path.size() == 4
+        && ("images".equals(path.get(1)) || "video".equals(path.get(1)))
+        && "media".equals(path.get(2));
+  }
+
+  private static final Comparator<Item> NEWEST_FIRST =
+      Comparator.comparingLong(Item::time).reversed().thenComparing(Item::name);
+
+  static List<Stack> trashed(Context c) {
+    if (Build.VERSION.SDK_INT < 30) return List.of();
+    var items = readMedia(c, true);
+    items.sort(NEWEST_FIRST);
+    return items.stream()
+        .map(item -> new Stack(List.of(item), null))
+        .collect(java.util.stream.Collectors.toList());
+  }
+
+  private static List<Item> readMedia(Context c, boolean trashed) {
     ContentResolver resolver = c.getContentResolver();
     List<Item> items = new ArrayList<>();
     String[] columns = {
@@ -49,14 +71,19 @@ final class Library {
       "media_type",
       "volume_name"
     };
+    var args = new Bundle();
+    args.putString(
+        ContentResolver.QUERY_ARG_SQL_SELECTION,
+        trashed
+            ? "media_type IN (1,3) AND is_pending=0"
+            : "(media_type IN (1,3) OR _display_name LIKE '%.jxl' OR _display_name LIKE '%.jpxl')"
+                + " AND is_pending=0");
+    if (Build.VERSION.SDK_INT >= 30)
+      args.putInt(
+          MediaStore.QUERY_ARG_MATCH_TRASHED,
+          trashed ? MediaStore.MATCH_ONLY : MediaStore.MATCH_EXCLUDE);
     try (Cursor cur =
-        resolver.query(
-            MediaStore.Files.getContentUri("external"),
-            columns,
-            "(media_type IN (1,3) OR _display_name LIKE '%.jxl' OR _display_name LIKE '%.jpxl') AND"
-                + " is_pending=0",
-            null,
-            null)) {
+        resolver.query(MediaStore.Files.getContentUri("external"), columns, args, null)) {
       while (cur != null && cur.moveToNext()) {
         boolean video = cur.getInt(7) == 3;
         String volume = cur.getString(8);
@@ -83,6 +110,11 @@ final class Library {
     } catch (SecurityException ignored) {
       /* Individually granted documents remain accessible. */
     }
+    return items;
+  }
+
+  static List<Stack> load(Context c) throws Exception {
+    List<Item> items = readMedia(c, false);
     for (String value :
         c.getSharedPreferences("library", 0).getStringSet("imports", Collections.emptySet())) {
       try {
@@ -100,7 +132,7 @@ final class Library {
     }
     Set<String> seen = new HashSet<>();
     items.removeIf(i -> !seen.add(i.folder() + "\u0000" + i.name()));
-    items.sort(Comparator.comparingLong(Item::time).reversed().thenComparing(Item::name));
+    items.sort(NEWEST_FIRST);
     JSONArray input = new JSONArray();
     for (Item i : items)
       input.put(
@@ -131,6 +163,7 @@ final class Library {
       if (s >= 0) size = cur.getLong(s);
       if (m >= 0) modified = cur.getLong(m);
     }
+    if (isTrashedDocument(uri, name)) throw new IOException("This file is in Trash.");
     String folder = uri.getAuthority() + "/Opened files/";
     if (DocumentsContract.isDocumentUri(c, uri)) {
       String path = DocumentsContract.getDocumentId(uri);
@@ -197,6 +230,15 @@ final class Library {
           "mov", "mp4", "m4v", "mkv", "webm", "avi", "3gp", "3g2", "ts", "m2ts", "mpeg", "mpg",
           "ogv", "flv", "wmv");
 
+  private static final java.util.regex.Pattern TRASHED_NAME =
+      java.util.regex.Pattern.compile("\\.trashed-[0-9]+-.+");
+
+  private static boolean isTrashedDocument(Uri uri, String name) {
+    return Build.VERSION.SDK_INT >= 30
+        && "com.android.externalstorage.documents".equals(uri.getAuthority())
+        && TRASHED_NAME.matcher(name).matches();
+  }
+
   private static void readTree(Context c, Uri tree, List<Item> items) {
     ArrayDeque<String> dirs = new ArrayDeque<>();
     Set<String> visited = new HashSet<>();
@@ -215,6 +257,7 @@ final class Library {
             dirs.addLast(id);
             continue;
           }
+          if (isTrashedDocument(tree, name)) continue;
           String ext = name.substring(name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT);
           boolean video = mime.startsWith("video/") || videoExtensions.contains(ext);
           if (!video

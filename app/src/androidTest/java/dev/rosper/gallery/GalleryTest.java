@@ -290,92 +290,169 @@ public class GalleryTest {
   }
 
   @Test
-  public void longPressShareAndConfirmDeletion() throws Exception {
+  public void longPressSharesAndTrashRestoresBeforePermanentDeletion() throws Exception {
+    org.junit.Assume.assumeTrue(android.os.Build.VERSION.SDK_INT >= 30);
     var resolver = context.getContentResolver();
     String name = "Rosper-test-" + java.util.UUID.randomUUID() + ".jpg";
-    var values = new android.content.ContentValues();
-    values.put("_display_name", name);
-    values.put("mime_type", "image/jpeg");
-    values.put("relative_path", "Pictures/RosperTest/");
-    values.put("is_pending", 1);
-    Uri collection = android.provider.MediaStore.Images.Media.getContentUri("external_primary");
-    Uri uri = resolver.insert(collection, values);
-    assertNotNull(uri);
-    try {
-      try (var out = resolver.openOutputStream(uri);
-          var in =
-              InstrumentationRegistry.getInstrumentation()
-                  .getContext()
-                  .getAssets()
-                  .open("original.jpg")) {
-        byte[] buffer = new byte[8192];
-        int n;
-        while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
-      }
-      values.clear();
-      values.put("is_pending", 0);
-      resolver.update(uri, values, null, null);
-      try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
-        await(activity, a -> described(a.getWindow().getDecorView(), name + " ") != null);
-        activity.onActivity(
-            a ->
-                assertTrue(described(a.getWindow().getDecorView(), name + " ").performLongClick()));
-        var instrumentation = InstrumentationRegistry.getInstrumentation();
-        var shareMonitor =
-            instrumentation.addMonitor(
-                new android.content.IntentFilter(android.content.Intent.ACTION_CHOOSER),
-                null,
-                true);
-        try {
-          activity.onActivity(
-              a -> {
-                assertNotNull(described(a.getWindow().getDecorView(), "1 selected"));
-                assertTrue(described(a.getWindow().getDecorView(), "Share").performClick());
-              });
-          assertEquals("Share launched Android's chooser", 1, shareMonitor.getHits());
-        } finally {
-          instrumentation.removeMonitor(shareMonitor);
-        }
-        var ui = instrumentation.getUiAutomation();
+    var uri = addSearchFixture(name, "original.jpg", false);
+    String label = name + " ";
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      await(activity, a -> described(a.getWindow().getDecorView(), label) != null);
+      activity.onActivity(
+          a -> assertTrue(described(a.getWindow().getDecorView(), label).performLongClick()));
+      var instrumentation = InstrumentationRegistry.getInstrumentation();
+      var shareMonitor =
+          instrumentation.addMonitor(
+              new android.content.IntentFilter(android.content.Intent.ACTION_CHOOSER), null, true);
+      try {
         activity.onActivity(
             a -> {
-              described(a.getWindow().getDecorView(), "Clear selection").performClick();
-              described(a.getWindow().getDecorView(), name + " ").performClick();
+              assertNotNull(described(a.getWindow().getDecorView(), "1 selected"));
+              click(a, "Share");
+              click(a, "Favorite selected items");
             });
-        var service = ui.getServiceInfo();
-        service.flags |= android.accessibilityservice.AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
-        ui.setServiceInfo(service);
-        for (String button : List.of("button2", "button1")) {
-          activity.onActivity(
-              a -> assertTrue(described(a.getWindow().getDecorView(), "Delete").performClick()));
-          tapAccessible(
-              accessible(n -> ("android:id/" + button).equals(n.getViewIdResourceName())));
-          await(activity, a -> a.hasWindowFocus());
-          if (button.equals("button2")) {
-            try (var file = resolver.openFileDescriptor(uri, "r")) {
-              assertNotNull(file);
-            }
-          }
-        }
-        await(
-            activity,
-            a ->
-                described(a.getWindow().getDecorView(), "Back to library") == null
-                    && described(a.getWindow().getDecorView(), name + " ") == null);
-        try (var cursor =
-            resolver.query(
-                collection,
-                new String[] {"_id"},
-                "_id=?",
-                new String[] {uri.getLastPathSegment()},
-                null)) {
-          assertNotNull(cursor);
-          assertFalse(cursor.moveToFirst());
-        }
+        assertEquals("Share launched Android's chooser", 1, shareMonitor.getHits());
+      } finally {
+        instrumentation.removeMonitor(shareMonitor);
       }
+      activity.onActivity(a -> click(a, label));
+      await(activity, a -> photo(a) != null);
+      activity.onActivity(a -> click(a, "Move to Trash"));
+      confirmMediaOperation(false);
+      await(activity, MainActivity::hasWindowFocus);
+      assertEquals(0, trashState(uri));
+      activity.onActivity(a -> click(a, "Move to Trash"));
+      confirmMediaOperation(true);
+      await(
+          activity,
+          a -> photo(a) == null && described(a.getWindow().getDecorView(), label) == null);
+      assertEquals(1, trashState(uri));
+
+      openFromOptions(activity, "Trash");
+      await(activity, a -> described(a.getWindow().getDecorView(), label) != null);
+      activity.recreate();
+      await(activity, a -> a.inTrash() && described(a.getWindow().getDecorView(), label) != null);
+      activity.onActivity(a -> click(a, label));
+      await(activity, a -> photo(a) != null && photo(a).getDrawable() != null);
+      activity.onActivity(a -> click(a, "Restore"));
+      confirmMediaOperation(true);
+      await(
+          activity,
+          a -> photo(a) == null && described(a.getWindow().getDecorView(), label) == null);
+      assertEquals(0, trashState(uri));
+
+      activity.onActivity(a -> click(a, "Back to library"));
+      await(activity, a -> described(a.getWindow().getDecorView(), label) != null);
+      activity.onActivity(a -> a.findViewById(R.id.favorites).performClick());
+      await(activity, a -> a.findViewById(R.id.favorites).isSelected() && activePage(a) != null);
+      activity.onActivity(a -> click(a, label));
+      await(activity, a -> photo(a) != null);
+      activity.onActivity(a -> click(a, "Move to Trash"));
+      confirmMediaOperation(true);
+      await(
+          activity,
+          a -> photo(a) == null && described(a.getWindow().getDecorView(), label) == null);
+      openFromOptions(activity, "Trash");
+      await(activity, a -> described(a.getWindow().getDecorView(), label) != null);
+      activity.onActivity(a -> click(a, label));
+      await(activity, a -> photo(a) != null);
+      activity.onActivity(a -> click(a, "Delete permanently"));
+      confirmMediaOperation(true);
+      await(
+          activity,
+          a -> photo(a) == null && described(a.getWindow().getDecorView(), label) == null);
+      assertEquals(-1, trashState(uri));
     } finally {
-      resolver.delete(
-          collection, "_id=? AND _display_name=?", new String[] {uri.getLastPathSegment(), name});
+      if (trashState(uri) != -1) resolver.delete(uri, null, null);
+    }
+  }
+
+  @Test
+  public void trashAndRestoreMultipleMediaFromTheGrid() throws Exception {
+    org.junit.Assume.assumeTrue(android.os.Build.VERSION.SDK_INT >= 30);
+    String prefix = "Rosper-trash-" + System.nanoTime();
+    var photo = addSearchFixture(prefix + ".jpg", "original.jpg", false);
+    var video = addSearchFixture(prefix + "-video.mp4", "clip.mp4", true);
+    String photoLabel = prefix + ".jpg ", videoLabel = prefix + "-video.mp4 ▶  Video";
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      selectItems(activity, photoLabel, videoLabel);
+      activity.onActivity(a -> click(a, "Move to Trash"));
+      confirmMediaOperation(true);
+      await(
+          activity,
+          a -> !a.selecting() && described(a.getWindow().getDecorView(), photoLabel) == null);
+      assertEquals(1, trashState(photo));
+      assertEquals(1, trashState(video));
+      openFromOptions(activity, "Trash");
+      await(activity, a -> described(a.getWindow().getDecorView(), videoLabel) != null);
+      activity.onActivity(a -> click(a, videoLabel));
+      await(
+          activity,
+          a ->
+              described(a.getWindow().getDecorView(), "Video player")
+                      instanceof androidx.media3.ui.PlayerView player
+                  && player.getPlayer() != null
+                  && player.getPlayer().isPlaying());
+      activity.onActivity(a -> a.getOnBackPressedDispatcher().onBackPressed());
+      await(activity, a -> described(a.getWindow().getDecorView(), "Restore") == null);
+      selectItems(activity, photoLabel, videoLabel);
+      activity.onActivity(a -> click(a, "Restore"));
+      confirmMediaOperation(true);
+      await(
+          activity,
+          a -> !a.selecting() && described(a.getWindow().getDecorView(), photoLabel) == null);
+      assertEquals(0, trashState(photo));
+      assertEquals(0, trashState(video));
+    } finally {
+      context.getContentResolver().delete(photo, null, null);
+      context.getContentResolver().delete(video, null, null);
+    }
+  }
+
+  private static void click(MainActivity a, String label) {
+    View view = described(a.getWindow().getDecorView(), label);
+    assertNotNull(label, view);
+    assertTrue(label, view.performClick());
+  }
+
+  private static void openFromOptions(ActivityScenario<MainActivity> activity, String page)
+      throws Exception {
+    activity.onActivity(a -> click(a, "Library options"));
+    tapText(page);
+  }
+
+  private static void selectItems(
+      ActivityScenario<MainActivity> activity, String first, String second) throws Exception {
+    await(
+        activity,
+        a ->
+            described(a.getWindow().getDecorView(), first) != null
+                && described(a.getWindow().getDecorView(), second) != null);
+    activity.onActivity(
+        a -> {
+          assertTrue(described(a.getWindow().getDecorView(), first).performLongClick());
+          click(a, second);
+          assertNotNull(described(a.getWindow().getDecorView(), "2 selected"));
+        });
+  }
+
+  private static void confirmMediaOperation(boolean confirm) throws Exception {
+    var ui = InstrumentationRegistry.getInstrumentation().getUiAutomation();
+    var service = ui.getServiceInfo();
+    service.flags |= android.accessibilityservice.AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
+    ui.setServiceInfo(service);
+    String button = confirm ? "android:id/button1" : "android:id/button2";
+    tapAccessible(accessible(node -> button.equals(node.getViewIdResourceName())));
+  }
+
+  private int trashState(Uri uri) {
+    var args = new android.os.Bundle();
+    args.putInt(
+        android.provider.MediaStore.QUERY_ARG_MATCH_TRASHED,
+        android.provider.MediaStore.MATCH_INCLUDE);
+    try (var cursor =
+        context.getContentResolver().query(uri, new String[] {"is_trashed"}, args, null)) {
+      return cursor != null && cursor.moveToFirst() ? cursor.getInt(0) : -1;
     }
   }
 
@@ -410,10 +487,7 @@ public class GalleryTest {
   @Test
   public void gridSwipesSwitchTabs() throws Exception {
     try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
-      for (int tabId :
-          new int[] {
-            R.id.albums, R.id.favorites, R.id.settings, R.id.favorites, R.id.albums, R.id.photos
-          }) {
+      for (int tabId : new int[] {R.id.albums, R.id.favorites, R.id.albums, R.id.photos}) {
         await(
             activity,
             a ->
@@ -422,8 +496,7 @@ public class GalleryTest {
             a -> {
               ViewPager2 stage = pager(a);
               boolean forward =
-                  tabId == R.id.settings
-                      || tabId == R.id.favorites && a.findViewById(R.id.albums).isSelected()
+                  tabId == R.id.favorites && a.findViewById(R.id.albums).isSelected()
                       || a.findViewById(R.id.photos).isSelected();
               long now = android.os.SystemClock.uptimeMillis();
               motion(
@@ -762,16 +835,11 @@ public class GalleryTest {
     if (prefs.contains("motion")) saved.putBoolean("motion", prefs.getBoolean("motion", true));
     prefs.edit().remove("zoom").remove("pinnedScrollbar").remove("motion").commit();
     try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
-      activity.onActivity(a -> assertTrue(a.findViewById(R.id.settings).performClick()));
-      await(
-          activity,
-          a ->
-              activePage(a) != null
-                  && a.findViewById(R.id.settings).isSelected()
-                  && pager(a).getScrollState() == ViewPager2.SCROLL_STATE_IDLE);
+      openFromOptions(activity, "Settings");
+      await(activity, GalleryTest::settingsOpen);
       activity.onActivity(
           a -> {
-            View root = activePage(a);
+            View root = a.getWindow().getDecorView();
             var scrollbar =
                 (android.widget.CompoundButton) described(root, "Keep scrollbar visible");
             var animations = (android.widget.CompoundButton) described(root, "Animate transitions");
@@ -784,10 +852,11 @@ public class GalleryTest {
       tapText("4×");
       await(activity, a -> a.settings.zoom() == 4f);
       activity.recreate();
-      await(activity, a -> activePage(a) != null);
+      await(activity, GalleryTest::settingsOpen);
       activity.onActivity(
           a -> {
-            assertTrue(a.findViewById(R.id.settings).isSelected());
+            assertFalse(pager(a).isShown());
+            assertNull(a.findViewById(R.id.settings));
             View root = a.getWindow().getDecorView();
             assertNotNull(described(root, "4×"));
             assertEquals(4f, a.settings.zoom(), .0001f);
@@ -997,16 +1066,11 @@ public class GalleryTest {
     for (String key : keys) clean.remove(key);
     clean.commit();
     try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
-      activity.onActivity(a -> a.findViewById(R.id.settings).performClick());
-      await(
-          activity,
-          a ->
-              a.findViewById(R.id.settings).isSelected()
-                  && pager(a).getScrollState() == ViewPager2.SCROLL_STATE_IDLE
-                  && activePage(a) != null);
+      openFromOptions(activity, "Settings");
+      await(activity, GalleryTest::settingsOpen);
       activity.onActivity(
           a -> {
-            var page = activePage(a);
+            var page = a.getWindow().getDecorView();
             described(page, "Move Favorites up").performClick();
             described(page, "Move Favorites up").performClick();
             ((android.widget.CompoundButton) described(page, "Albums")).performClick();
@@ -1015,43 +1079,40 @@ public class GalleryTest {
       await(
           activity,
           a ->
-              activePage(a) != null
+              settingsOpen(a)
                   && a.findViewById(R.id.albums) == null
                   && a.findViewById(R.id.favorites) == null);
       activity.onActivity(
           a ->
-              ((android.widget.CompoundButton) described(activePage(a), "Favorites"))
+              ((android.widget.CompoundButton) described(a.getWindow().getDecorView(), "Favorites"))
                   .performClick());
-      await(activity, a -> activePage(a) != null && a.findViewById(R.id.favorites) != null);
+      await(activity, a -> settingsOpen(a) && a.findViewById(R.id.favorites) != null);
       activity.onActivity(
-          a -> assertTrue(((View) described(activePage(a), "Theme").getParent()).performClick()));
+          a ->
+              assertTrue(
+                  ((View) described(a.getWindow().getDecorView(), "Theme").getParent())
+                      .performClick()));
       tapText("Dark");
       assertPreference(prefs, "theme", 2);
       await(
           activity,
-          a ->
-              night(a) == android.content.res.Configuration.UI_MODE_NIGHT_YES
-                  && a.findViewById(R.id.settings).isSelected()
-                  && activePage(a) != null);
+          a -> night(a) == android.content.res.Configuration.UI_MODE_NIGHT_YES && settingsOpen(a));
       activity.recreate();
-      await(activity, a -> activePage(a) != null);
+      await(activity, GalleryTest::settingsOpen);
       activity.onActivity(
           a -> {
             assertEquals(android.content.res.Configuration.UI_MODE_NIGHT_YES, night(a));
             assertNull(a.findViewById(R.id.albums));
-            assertEquals(2, pager(a).getCurrentItem());
-            assertTrue(a.findViewById(R.id.settings).isSelected());
-            ((View) described(activePage(a), "Theme").getParent()).performClick();
+            assertEquals(1, pager(a).getCurrentItem());
+            assertNull(a.findViewById(R.id.settings));
+            ((View) described(a.getWindow().getDecorView(), "Theme").getParent()).performClick();
           });
       tapText("Light");
       assertPreference(prefs, "theme", 0);
       await(
           activity,
-          a ->
-              night(a) == android.content.res.Configuration.UI_MODE_NIGHT_NO
-                  && a.findViewById(R.id.settings).isSelected()
-                  && activePage(a) != null);
-      activity.onActivity(a -> swipeAcross(pager(a), .17f, .82f));
+          a -> night(a) == android.content.res.Configuration.UI_MODE_NIGHT_NO && settingsOpen(a));
+      activity.onActivity(a -> click(a, "Back to library"));
       await(
           activity,
           a ->
@@ -1070,6 +1131,10 @@ public class GalleryTest {
       }
       restore.commit();
     }
+  }
+
+  private static boolean settingsOpen(MainActivity a) {
+    return described(a.getWindow().getDecorView(), "Keep scrollbar visible") != null;
   }
 
   private static void assertPreference(

@@ -889,6 +889,11 @@ final class Viewer {
 
   private void controls() {
     actions.removeAllViews();
+    if (a.inTrash()) {
+      actions.addView(Ui.button(a, "Restore", () -> a.restore(item())));
+      actions.addView(Ui.button(a, "Delete permanently", () -> a.delete(item())));
+      return;
+    }
     boolean fav = a.isFavorite(item());
     actions.addView(
         Ui.icon(
@@ -920,7 +925,12 @@ final class Viewer {
         a.dp(48),
         a.dp(48));
     actions.addView(
-        Ui.icon(a, R.drawable.ic_delete, "Delete", a.color(R.color.ink), () -> a.delete(item())),
+        Ui.icon(
+            a,
+            R.drawable.ic_delete,
+            a.canMoveToTrash(item()) ? "Move to Trash" : "Delete permanently",
+            a.color(R.color.ink),
+            () -> a.delete(item())),
         a.dp(48),
         a.dp(48));
   }
