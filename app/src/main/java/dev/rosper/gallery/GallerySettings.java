@@ -6,6 +6,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.widget.*;
 import androidx.appcompat.app.AppCompatDelegate;
+import androidx.core.widget.NestedScrollView;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.materialswitch.MaterialSwitch;
 import java.util.*;
@@ -18,6 +19,8 @@ final class GallerySettings {
   private static final int[] PHOTO_DP = {88, 116, 160}, ALBUM_DP = {140, 180, 240};
   private static final String[] ZOOM_LABELS = {"2×", "2.5×", "4×"};
   private static final float[] ZOOMS = {2f, 2.5f, 4f};
+  private static final String[] TRASH_LABELS = {"Never", "1 day", "7 days", "14 days", "30 days"};
+  private static final int[] TRASH_DAYS = {0, 1, 7, 14, 30};
   private static final int[] NIGHT_MODES = {
     AppCompatDelegate.MODE_NIGHT_NO,
     AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM,
@@ -30,7 +33,11 @@ final class GallerySettings {
   }
 
   private int choice(String key) {
-    return Math.max(0, Math.min(2, prefs.getInt(key, 1)));
+    return choice(key, 3, 1);
+  }
+
+  private int choice(String key, int count, int fallback) {
+    return Math.max(0, Math.min(count - 1, prefs.getInt(key, fallback)));
   }
 
   int columns(int widthDp, boolean albums) {
@@ -58,6 +65,10 @@ final class GallerySettings {
     return NIGHT_MODES[choice("theme")];
   }
 
+  int trashDays() {
+    return TRASH_DAYS[choice("trashAutoDelete", TRASH_DAYS.length, 0)];
+  }
+
   List<Destination> tabs() {
     var order = new LinkedHashSet<Destination>();
     for (String name : prefs.getString("tabOrder", "").split(",")) {
@@ -72,10 +83,12 @@ final class GallerySettings {
   }
 
   View create() {
-    var scroll = new ScrollView(a);
+    // A NestedScrollView is a nested scrolling child, so scrolling here collapses the
+    // AppBarLayout instead of leaving the last rows clipped below the screen.
+    var scroll = new NestedScrollView(a);
     var list = Ui.column(a);
     Ui.pad(list, 16, 0, 16, 24);
-    scroll.addView(list);
+    scroll.addView(list, new FrameLayout.LayoutParams(-1, -2));
     LinearLayout appearance = section(list, "Appearance");
     choiceRow(
         appearance,
@@ -89,6 +102,20 @@ final class GallerySettings {
     LinearLayout viewer = section(list, "Motion and gestures");
     choiceRow(viewer, "Double-tap zoom", "zoom", ZOOM_LABELS, index -> {});
     switchRow(viewer, "Animate transitions", "motion", true);
+    if (android.os.Build.VERSION.SDK_INT >= 30) {
+      LinearLayout trash = section(list, "Trash");
+      choiceRow(
+          trash,
+          "Auto-delete after",
+          "trashAutoDelete",
+          TRASH_LABELS,
+          0,
+          index -> a.trashSettingsChanged());
+      note(
+          trash,
+          "When Trash is open, Rosper asks before permanently deleting items older than this."
+              + " Android may also empty its system Trash automatically.");
+    }
     LinearLayout home = section(list, "Home tabs");
     tabRows(home);
     return scroll;
@@ -161,11 +188,22 @@ final class GallerySettings {
 
   private void choiceRow(
       LinearLayout group, String name, String key, String[] labels, IntConsumer changed) {
+    choiceRow(group, name, key, labels, 1, changed);
+  }
+
+  private void choiceRow(
+      LinearLayout group,
+      String name,
+      String key,
+      String[] labels,
+      int fallback,
+      IntConsumer changed) {
     var row = Ui.row(a);
     Ui.pad(row, 16, 12, 16, 12);
     row.setMinimumHeight(a.dp(58));
     row.addView(Ui.label(a, name, 16, a.color(R.color.ink)), Ui.weight());
-    var value = Ui.label(a, labels[choice(key)], 14, a.color(R.color.primary));
+    int initial = choice(key, labels.length, fallback);
+    var value = Ui.label(a, labels[initial], 14, a.color(R.color.primary));
     row.addView(value);
     var attr = new android.util.TypedValue();
     a.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, attr, true);
@@ -177,7 +215,7 @@ final class GallerySettings {
                 .setTitle(name)
                 .setSingleChoiceItems(
                     labels,
-                    choice(key),
+                    choice(key, labels.length, fallback),
                     (dialog, index) -> {
                       prefs.edit().putInt(key, index).apply();
                       value.setText(labels[index]);
@@ -186,6 +224,12 @@ final class GallerySettings {
                     })
                 .show());
     group.addView(row, -1, -2);
+  }
+
+  private void note(LinearLayout group, String text) {
+    var label = Ui.label(a, text, 13, a.color(R.color.muted));
+    Ui.pad(label, 16, 2, 16, 16);
+    group.addView(label, -1, -2);
   }
 
   private void switchRow(LinearLayout group, String name, String key, boolean initial) {

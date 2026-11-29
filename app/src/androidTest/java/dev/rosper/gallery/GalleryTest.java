@@ -410,6 +410,124 @@ public class GalleryTest {
   }
 
   @Test
+  public void trashDeleteAllPermanentlyRemovesEverything() throws Exception {
+    org.junit.Assume.assumeTrue(android.os.Build.VERSION.SDK_INT >= 30);
+    String prefix = "Rosper-delete-all-" + System.nanoTime();
+    var photo = addSearchFixture(prefix + ".jpg", "original.jpg", false);
+    var video = addSearchFixture(prefix + "-video.mp4", "clip.mp4", true);
+    String photoLabel = prefix + ".jpg ", videoLabel = prefix + "-video.mp4 ▶  Video";
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      selectItems(activity, photoLabel, videoLabel);
+      activity.onActivity(a -> click(a, "Move to Trash"));
+      confirmMediaOperation(true);
+      await(activity, a -> !a.selecting());
+      assertEquals(1, trashState(photo));
+      assertEquals(1, trashState(video));
+
+      openFromOptions(activity, "Trash");
+      await(activity, a -> described(a.getWindow().getDecorView(), photoLabel) != null);
+      activity.onActivity(a -> click(a, "Delete all from Trash"));
+      await(
+          activity,
+          a -> described(a.getWindow().getDecorView(), "Delete all from Trash?") != null);
+      activity.onActivity(a -> click(a, "Delete all"));
+      confirmMediaOperation(true);
+      await(
+          activity,
+          a ->
+              described(a.getWindow().getDecorView(), photoLabel) == null
+                  && described(a.getWindow().getDecorView(), videoLabel) == null);
+      assertEquals(-1, trashState(photo));
+      assertEquals(-1, trashState(video));
+    } finally {
+      context.getContentResolver().delete(photo, null, null);
+      context.getContentResolver().delete(video, null, null);
+    }
+  }
+
+  @Test
+  public void trashAutoDeletePreferenceAndExpiredItems() throws Exception {
+    org.junit.Assume.assumeTrue(android.os.Build.VERSION.SDK_INT >= 30);
+    var appearance = context.getSharedPreferences("appearance", 0);
+    var trashPrefs = context.getSharedPreferences("trash", 0);
+    int priorDays = appearance.getInt("trashAutoDelete", -1);
+    String priorSeen = trashPrefs.getString("seen", null);
+    String prefix = "Rosper-expired-trash-" + System.nanoTime();
+    var photo = addSearchFixture(prefix + ".jpg", "original.jpg", false);
+    String label = prefix + ".jpg ";
+    appearance.edit().putInt("trashAutoDelete", 1).commit();
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      openFromOptions(activity, "Settings");
+      await(activity, GalleryTest::settingsOpen);
+      activity.onActivity(
+          a -> {
+            assertEquals(1, a.settings.trashDays());
+            var scroll = findScrollView(a.getWindow().getDecorView());
+            assertNotNull(scroll);
+            scroll.scrollTo(0, scroll.getChildAt(0).getHeight());
+          });
+      Thread.sleep(300);
+      tapText("Auto-delete after");
+      tapText("7 days");
+      await(activity, a -> a.settings.trashDays() == 7);
+      activity.recreate();
+      await(activity, GalleryTest::settingsOpen);
+      activity.onActivity(a -> assertEquals(7, a.settings.trashDays()));
+      appearance.edit().putInt("trashAutoDelete", 1).commit();
+
+      activity.onActivity(a -> a.getOnBackPressedDispatcher().onBackPressed());
+      await(activity, a -> !settingsOpen(a));
+      await(activity, a -> described(a.getWindow().getDecorView(), label) != null);
+      activity.onActivity(
+          a -> {
+            assertTrue(described(a.getWindow().getDecorView(), label).performLongClick());
+            click(a, "Move to Trash");
+          });
+      confirmMediaOperation(true);
+      await(activity, a -> !a.selecting() && described(a.getWindow().getDecorView(), label) == null);
+      assertEquals(1, trashState(photo));
+
+      var seen = new org.json.JSONObject();
+      if (priorSeen != null) {
+        try {
+          seen = new org.json.JSONObject(priorSeen);
+        } catch (org.json.JSONException ignored) {
+          /* Replace a damaged test value. */
+        }
+      }
+      seen.put(photo.toString(), System.currentTimeMillis() - 2 * 24L * 60 * 60 * 1000);
+      trashPrefs.edit().putString("seen", seen.toString()).commit();
+
+      openFromOptions(activity, "Trash");
+      await(
+          activity,
+          a -> described(a.getWindow().getDecorView(), "Delete expired items?") != null);
+      activity.onActivity(a -> click(a, "Delete"));
+      confirmMediaOperation(true);
+      await(activity, a -> described(a.getWindow().getDecorView(), label) == null);
+      assertEquals(-1, trashState(photo));
+    } finally {
+      var edit = appearance.edit().remove("trashAutoDelete");
+      if (priorDays >= 0) edit.putInt("trashAutoDelete", priorDays);
+      edit.commit();
+      if (priorSeen == null) trashPrefs.edit().remove("seen").commit();
+      else trashPrefs.edit().putString("seen", priorSeen).commit();
+      context.getContentResolver().delete(photo, null, null);
+    }
+  }
+
+  private static androidx.core.widget.NestedScrollView findScrollView(View view) {
+    if (view instanceof androidx.core.widget.NestedScrollView scroll) return scroll;
+    if (view instanceof ViewGroup group) {
+      for (int i = 0; i < group.getChildCount(); i++) {
+        var found = findScrollView(group.getChildAt(i));
+        if (found != null) return found;
+      }
+    }
+    return null;
+  }
+
+  @Test
   public void selectingKeepsTheGridPositionAndExistingThumbnails() throws Exception {
     String prefix = "Rosper-stable-selection-" + System.nanoTime();
     var first = addSearchFixture(prefix + "-first.jpg", "original.jpg", false);
