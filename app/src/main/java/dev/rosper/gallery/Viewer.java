@@ -7,6 +7,7 @@ import android.content.pm.ActivityInfo;
 import android.graphics.*;
 import android.graphics.drawable.*;
 import android.media.MediaMetadataRetriever;
+import android.net.Uri;
 import android.os.*;
 import android.text.TextUtils;
 import android.text.format.Formatter;
@@ -307,6 +308,10 @@ final class Viewer {
 
   Library.Item item() {
     return stack.members().get(member);
+  }
+
+  boolean containsAny(Set<Uri> removed) {
+    return stack.members().stream().anyMatch(item -> removed.contains(item.uri()));
   }
 
   private Bitmap previewFor(Library.Item item) {
@@ -891,7 +896,7 @@ final class Viewer {
     actions.removeAllViews();
     if (a.inTrash()) {
       actions.addView(Ui.button(a, "Restore", () -> a.restore(item())));
-      actions.addView(Ui.button(a, "Delete permanently", () -> a.delete(item())));
+      actions.addView(Ui.button(a, "Delete permanently", () -> a.delete(stack, item())));
       return;
     }
     boolean fav = a.isFavorite(item());
@@ -930,7 +935,7 @@ final class Viewer {
             R.drawable.ic_delete,
             a.canMoveToTrash(item()) ? "Move to Trash" : "Delete permanently",
             a.color(R.color.ink),
-            () -> a.delete(item())),
+            () -> a.delete(stack, item())),
         a.dp(48),
         a.dp(48));
   }

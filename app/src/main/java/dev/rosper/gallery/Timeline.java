@@ -273,10 +273,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     h.caption.setVisibility(row.album ? View.VISIBLE : View.GONE);
     h.itemView.setContentDescription(
         row.album ? row.title + ", " + row.subtitle : item.name() + " " + badge);
-    boolean selected = !row.album && a.selected(item);
-    h.itemView.setSelected(selected);
-    h.check.setVisibility(selected ? View.VISIBLE : View.GONE);
-    h.image.setAlpha(selected ? .65f : 1f);
+    bindSelection(h, row);
     h.itemView.setOnClickListener(
         v -> {
           if (row.album) a.openAlbum(item.folder());
@@ -302,6 +299,30 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
               if (bitmap != null) h.image.setImageBitmap(bitmap);
               else h.fallback.setText(item.name());
             });
+  }
+
+  void updateSelection() {
+    for (int i = 0; i < view.getChildCount(); i++)
+      updateSelection((Holder) view.getChildViewHolder(view.getChildAt(i)));
+  }
+
+  @Override
+  public void onViewAttachedToWindow(Holder holder) {
+    super.onViewAttachedToWindow(holder);
+    updateSelection(holder);
+  }
+
+  private void updateSelection(Holder holder) {
+    int position = holder.getBindingAdapterPosition();
+    if (position != RecyclerView.NO_POSITION && rows.get(position).stack != null)
+      bindSelection(holder, rows.get(position));
+  }
+
+  private void bindSelection(Holder holder, Row row) {
+    boolean selected = !row.album && a.selected(row.stack.cover());
+    holder.itemView.setSelected(selected);
+    holder.check.setVisibility(selected ? View.VISIBLE : View.INVISIBLE);
+    holder.image.setAlpha(selected ? .65f : 1f);
   }
 
   ImageView visibleTile(Library.Item item) {

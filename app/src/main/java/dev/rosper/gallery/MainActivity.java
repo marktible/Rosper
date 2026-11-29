@@ -11,11 +11,13 @@ import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.view.*;
 import android.widget.*;
+import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.graphics.Insets;
 import androidx.core.view.*;
 import androidx.recyclerview.widget.RecyclerView;
 import androidx.viewpager2.widget.ViewPager2;
+import com.google.android.material.appbar.AppBarLayout;
 import com.google.android.material.bottomnavigation.BottomNavigationView;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import java.util.*;
@@ -54,11 +56,11 @@ public final class MainActivity extends AppCompatActivity {
   private View openButton, optionsButton;
   private final LinkedHashMap<Uri, Library.Item> selection = new LinkedHashMap<>();
   private Set<String> restoreSelection = new HashSet<>();
-  private LinearLayout selectionBar;
+  private LinearLayout libraryBar, selectionBar;
   private TextView selectionCount;
   private View selectionFavorite, selectionShare, selectionRestore;
   private ImageButton selectionDelete;
-  private com.google.android.material.appbar.AppBarLayout header;
+  private AppBarLayout header;
   private final ArrayList<Uri> pendingBatch = new ArrayList<>();
   private final ArrayDeque<Uri> remainingDeletes = new ArrayDeque<>();
   private boolean resolvingTrash;
@@ -179,6 +181,8 @@ public final class MainActivity extends AppCompatActivity {
     library.setBackgroundColor(color(R.color.surface));
     root.addView(library, -1, -1);
     selectionBar = Ui.row(this);
+    selectionBar.setBackgroundColor(color(R.color.surface));
+    selectionBar.setClickable(true);
     selectionBar.addView(
         Ui.icon(
             this, R.drawable.ic_back, "Clear selection", color(R.color.ink), this::clearSelection),
@@ -213,37 +217,36 @@ public final class MainActivity extends AppCompatActivity {
     selectionDelete =
         Ui.icon(this, R.drawable.ic_delete, "Delete", color(R.color.ink), this::deleteSelection);
     selectionBar.addView(selectionDelete, dp(48), dp(48));
-    library.addView(selectionBar, -1, dp(48));
     var coordinator = new androidx.coordinatorlayout.widget.CoordinatorLayout(this);
     library.addView(coordinator, new LinearLayout.LayoutParams(-1, 0, 1));
-    header = new com.google.android.material.appbar.AppBarLayout(this);
+    header = new AppBarLayout(this);
     header.setBackgroundColor(color(R.color.surface));
     coordinator.addView(header, -1, -2);
-    LinearLayout headerColumn = Ui.column(this);
-    var headerParams = new com.google.android.material.appbar.AppBarLayout.LayoutParams(-1, -2);
+    var headerColumn = Ui.column(this);
+    var headerParams = new AppBarLayout.LayoutParams(-1, -2);
     headerParams.setScrollFlags(
-        com.google.android.material.appbar.AppBarLayout.LayoutParams.SCROLL_FLAG_SCROLL
-            | com.google.android.material.appbar.AppBarLayout.LayoutParams.SCROLL_FLAG_ENTER_ALWAYS
-            | com.google.android.material.appbar.AppBarLayout.LayoutParams.SCROLL_FLAG_SNAP);
+        AppBarLayout.LayoutParams.SCROLL_FLAG_SCROLL
+            | AppBarLayout.LayoutParams.SCROLL_FLAG_ENTER_ALWAYS
+            | AppBarLayout.LayoutParams.SCROLL_FLAG_SNAP);
     header.addView(headerColumn, headerParams);
-    LinearLayout bar = Ui.row(this);
-    Ui.pad(bar, 12, 0, 4, 0);
-    headerColumn.addView(bar, -1, dp(48));
+    libraryBar = Ui.row(this);
+    Ui.pad(libraryBar, 12, 0, 4, 0);
+    headerColumn.addView(libraryBar, -1, dp(48));
     libraryBack =
         Ui.icon(this, R.drawable.ic_back, "Back to albums", color(R.color.ink), this::back);
-    bar.addView(libraryBack, dp(48), dp(48));
+    libraryBar.addView(libraryBack, dp(48), dp(48));
     title = Ui.label(this, "Photos", 22, color(R.color.ink));
     title.setSingleLine();
     title.setEllipsize(android.text.TextUtils.TruncateAt.END);
-    bar.addView(title, Ui.weight());
+    libraryBar.addView(title, Ui.weight());
     count = Ui.label(this, "", 12, color(R.color.muted));
     Ui.pad(count, 4, 0, 6, 0);
-    bar.addView(count);
+    libraryBar.addView(count);
     openButton = Ui.icon(this, R.drawable.ic_add, "Open files", color(R.color.ink), this::pick);
     optionsButton =
         Ui.icon(this, R.drawable.ic_more, "Library options", color(R.color.ink), this::options);
-    bar.addView(openButton, dp(48), dp(48));
-    bar.addView(optionsButton, dp(48), dp(48));
+    libraryBar.addView(openButton, dp(48), dp(48));
+    libraryBar.addView(optionsButton, dp(48), dp(48));
     search =
         new LibrarySearch(
             this,
@@ -284,6 +287,7 @@ public final class MainActivity extends AppCompatActivity {
         new androidx.coordinatorlayout.widget.CoordinatorLayout.LayoutParams(dp(48), -1);
     handleParams.gravity = Gravity.RIGHT;
     coordinator.addView(scrollHandle, handleParams);
+    coordinator.addView(selectionBar, -1, dp(48));
     nav = new BottomNavigationView(this);
     nav.setItemHorizontalTranslationEnabled(false);
     nav.setLabelVisibilityMode(BottomNavigationView.LABEL_VISIBILITY_LABELED);
@@ -364,7 +368,7 @@ public final class MainActivity extends AppCompatActivity {
       Timeline previous = activePage().timeline;
       if (selecting()) {
         selection.clear();
-        if (previous != null) previous.notifyDataSetChanged();
+        if (previous != null) previous.updateSelection();
       }
       if (previous != null) previous.view.stopScroll();
       search.finishEditing();
@@ -903,12 +907,16 @@ public final class MainActivity extends AppCompatActivity {
   void toggleSelection(Library.Item item) {
     if (selection.remove(item.uri()) == null) selection.put(item.uri(), item);
     updateSelectionBar();
-    activePage().timeline.notifyDataSetChanged();
+    activePage().timeline.updateSelection();
   }
 
   private void updateSelectionBar() {
-    selectionBar.setVisibility(selecting() ? View.VISIBLE : View.GONE);
-    header.setVisibility(selecting() ? View.GONE : View.VISIBLE);
+    boolean selecting = selecting();
+    boolean entering = selecting && selectionBar.getVisibility() != View.VISIBLE;
+    selectionBar.setVisibility(selecting ? View.VISIBLE : View.INVISIBLE);
+    libraryBar.setVisibility(selecting ? View.INVISIBLE : View.VISIBLE);
+    if (entering) search.finishEditing();
+    search.setEnabled(!selecting);
     selectionCount.setText(selection.size() + " selected");
     boolean trash = inTrash();
     selectionFavorite.setVisibility(trash ? View.GONE : View.VISIBLE);
@@ -920,13 +928,14 @@ public final class MainActivity extends AppCompatActivity {
             : "Move to Trash";
     selectionDelete.setContentDescription(action);
     selectionDelete.setTooltipText(action);
-    pager.setUserInputEnabled(!selecting());
+    pager.setUserInputEnabled(!selecting);
   }
 
   private void clearSelection() {
     selection.clear();
-    header.setExpanded(true, false);
-    refreshLibrary();
+    updateSelectionBar();
+    Timeline timeline = activePage().timeline;
+    if (timeline != null) timeline.updateSelection();
   }
 
   private void favoriteSelection() {
@@ -940,6 +949,13 @@ public final class MainActivity extends AppCompatActivity {
         .putStringSet("favorites", new HashSet<>(favorites))
         .apply();
     clearSelection();
+    LibraryPage page = pages.get(Destination.FAVORITES);
+    page.render();
+    if (tab == Destination.FAVORITES) {
+      updateCount(page);
+      scrollHandle.attach(page.timeline);
+      prefetchTiles(page.timeline);
+    }
   }
 
   static Intent shareIntent(List<Library.Item> items) {
@@ -979,7 +995,67 @@ public final class MainActivity extends AppCompatActivity {
   }
 
   private void deleteSelection() {
-    if (selecting()) removeItems(List.copyOf(selection.values()));
+    if (!selecting()) return;
+    var choices = new LinkedHashMap<Uri, Library.Item>();
+    for (var item : selection.values()) {
+      Library.Stack stack = visibleStack(item);
+      for (var frame : stack == null ? List.of(item) : stack.members())
+        choices.putIfAbsent(frame.uri(), frame);
+    }
+    var items = List.copyOf(choices.values());
+    if (items.size() > selection.size()) chooseBurstFrames(items, selection.keySet());
+    else removeItems(items);
+  }
+
+  private Library.Stack visibleStack(Library.Item item) {
+    var page = activePage();
+    Integer index = page.positions.get(item.uri());
+    return index == null ? null : page.visible.get(index);
+  }
+
+  private void chooseBurstFrames(List<Library.Item> items, Set<Uri> preselected) {
+    String[] labels = items.stream().map(Library.Item::name).toArray(String[]::new);
+    var dialog =
+        new MaterialAlertDialogBuilder(this)
+            .setTitle("Choose frames to remove")
+            .setMultiChoiceItems(
+                labels, null, (d, index, selected) -> updateBurstChoices((AlertDialog) d))
+            .setNegativeButton("Cancel", null)
+            .setNeutralButton("Select all", null)
+            .setPositiveButton(
+                "Continue",
+                (d, w) -> {
+                  var chosen = new ArrayList<Library.Item>();
+                  var list = ((AlertDialog) d).getListView();
+                  for (int i = 0; i < items.size(); i++)
+                    if (list.isItemChecked(i)) chosen.add(items.get(i));
+                  if (!chosen.isEmpty()) removeItems(chosen);
+                })
+            .create();
+    dialog.setOnShowListener(
+        d -> {
+          var list = dialog.getListView();
+          for (int i = 0; i < items.size(); i++)
+            if (preselected.contains(items.get(i).uri())) list.setItemChecked(i, true);
+          var all = dialog.getButton(DialogInterface.BUTTON_NEUTRAL);
+          all.setOnClickListener(
+              v -> {
+                boolean selectAll = list.getCheckedItemCount() != items.size();
+                for (int i = 0; i < items.size(); i++) list.setItemChecked(i, selectAll);
+                updateBurstChoices(dialog);
+              });
+          updateBurstChoices(dialog);
+        });
+    dialog.show();
+  }
+
+  private static void updateBurstChoices(AlertDialog dialog) {
+    var list = dialog.getListView();
+    int count = list.getCheckedItemCount();
+    dialog.getButton(DialogInterface.BUTTON_POSITIVE).setEnabled(count > 0);
+    dialog
+        .getButton(DialogInterface.BUTTON_NEUTRAL)
+        .setText(count == list.getCount() ? "Clear all" : "Select all");
   }
 
   boolean inTrash() {
@@ -1107,8 +1183,10 @@ public final class MainActivity extends AppCompatActivity {
     trashRequest(List.of(item.uri()), RESTORE_TRASH);
   }
 
-  void delete(Library.Item item) {
-    removeItems(List.of(item));
+  void delete(Library.Stack stack, Library.Item item) {
+    if (stack.members().size() > 1 && !inTrash())
+      chooseBurstFrames(stack.members(), Set.of(item.uri()));
+    else removeItems(List.of(item));
   }
 
   private void nextDelete() {
@@ -1128,12 +1206,21 @@ public final class MainActivity extends AppCompatActivity {
   }
 
   private void removeFromCurrentPage(List<Uri> uris) {
-    for (Uri uri : uris) {
-      selection.remove(uri);
-      if (uri.toString().equals(restoreUri)) restoreUri = null;
-    }
-    if (viewer != null && uris.contains(viewer.item().uri())) closeViewer();
+    Set<Uri> removed = new HashSet<>(uris);
+    selection
+        .values()
+        .removeIf(
+            item -> {
+              if (removed.contains(item.uri())) return true;
+              Library.Stack stack = visibleStack(item);
+              return stack != null
+                  && stack.members().stream().anyMatch(frame -> removed.contains(frame.uri()));
+            });
+    if (restoreUri != null && removed.contains(Uri.parse(restoreUri))) restoreUri = null;
+    if (viewer != null && viewer.containsAny(removed)) closeViewer();
     updateSelectionBar();
+    Timeline timeline = activePage().timeline;
+    if (timeline != null) timeline.updateSelection();
     reload();
   }
 

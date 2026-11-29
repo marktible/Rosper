@@ -23,6 +23,7 @@ final class LibrarySearch {
   final LinearLayout view;
   private final MainActivity a;
   private final EditText field;
+  private final View clear;
   private final MaterialButton mediaType;
   private int filter;
 
@@ -66,7 +67,7 @@ final class LibrarySearch {
           return true;
         });
     search.addView(field, new LinearLayout.LayoutParams(0, -1, 1));
-    var clear = Ui.icon(a, R.drawable.ic_clear, "Clear search", muted, this::clear);
+    clear = Ui.icon(a, R.drawable.ic_clear, "Clear search", muted, this::clear);
     clear.setVisibility(query.isEmpty() ? View.GONE : View.VISIBLE);
     search.addView(clear, a.dp(48), -1);
     field.addTextChangedListener(
@@ -127,6 +128,13 @@ final class LibrarySearch {
 
   void clear() {
     field.setText("");
+  }
+
+  void setEnabled(boolean enabled) {
+    field.setEnabled(enabled);
+    clear.setEnabled(enabled);
+    mediaType.setEnabled(enabled);
+    view.setAlpha(enabled ? 1f : .55f);
   }
 
   void finishEditing() {

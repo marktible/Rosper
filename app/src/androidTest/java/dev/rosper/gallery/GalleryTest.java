@@ -409,6 +409,111 @@ public class GalleryTest {
     }
   }
 
+  @Test
+  public void selectingKeepsTheGridPositionAndExistingThumbnails() throws Exception {
+    String prefix = "Rosper-stable-selection-" + System.nanoTime();
+    var first = addSearchFixture(prefix + "-first.jpg", "original.jpg", false);
+    var second = addSearchFixture(prefix + "-second.jpg", "original.jpg", false);
+    String one = prefix + "-first.jpg ", two = prefix + "-second.jpg ";
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      await(
+          activity,
+          a -> {
+            var firstTile = described(a.getWindow().getDecorView(), one);
+            var secondTile = described(a.getWindow().getDecorView(), two);
+            return firstTile != null
+                && secondTile != null
+                && tileImage(firstTile).getDrawable() != null
+                && tileImage(secondTile).getDrawable() != null;
+          });
+      var y = new int[2];
+      var thumb = new android.graphics.drawable.Drawable[1];
+      var tile = new View[1];
+      activity.onActivity(
+          a -> {
+            tile[0] = described(a.getWindow().getDecorView(), one);
+            tile[0].getLocationInWindow(y);
+            thumb[0] = tileImage(tile[0]).getDrawable();
+            assertTrue(tile[0].performLongClick());
+            click(a, two);
+          });
+      await(activity, a -> described(a.getWindow().getDecorView(), "2 selected") != null);
+      activity.onActivity(
+          a -> {
+            var selected = described(a.getWindow().getDecorView(), one);
+            assertSame(tile[0], selected);
+            assertSame(thumb[0], tileImage(selected).getDrawable());
+            var position = new int[2];
+            selected.getLocationInWindow(position);
+            assertArrayEquals(y, position);
+            assertTrue(selected.isSelected());
+            click(a, "Clear selection");
+            assertFalse(selected.isSelected());
+            assertSame(thumb[0], tileImage(selected).getDrawable());
+          });
+    } finally {
+      context.getContentResolver().delete(first, null, null);
+      context.getContentResolver().delete(second, null, null);
+    }
+  }
+
+  private static android.widget.ImageView tileImage(View tile) {
+    return (android.widget.ImageView) ((ViewGroup) ((ViewGroup) tile).getChildAt(0)).getChildAt(0);
+  }
+
+  @Test
+  public void burstRemovalSupportsChoosingFramesAndSelectingTheWholeBurst() throws Exception {
+    org.junit.Assume.assumeTrue(android.os.Build.VERSION.SDK_INT >= 30);
+    String prefix = "Rosper-frame-choice-" + System.nanoTime() + "_BURST";
+    String cover = prefix + "001_COVER.jpg", two = prefix + "002.jpg";
+    String three = prefix + "003.jpg", four = prefix + "004.jpg";
+    var uris = new java.util.ArrayList<Uri>();
+    try {
+      for (String name : List.of(cover, two, three, four))
+        uris.add(addSearchFixture(name, "original.jpg", false));
+      try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+        String fourFrames = cover + " Burst · 4", twoFrames = cover + " Burst · 2";
+        await(activity, a -> described(a.getWindow().getDecorView(), fourFrames) != null);
+        activity.onActivity(
+            a -> {
+              assertTrue(described(a.getWindow().getDecorView(), fourFrames).performLongClick());
+              click(a, "Move to Trash");
+            });
+        tapText("Select all");
+        tapText("Clear all");
+        tapText(two);
+        tapText(three);
+        tapText("Continue");
+        confirmMediaOperation(true);
+        await(activity, a -> described(a.getWindow().getDecorView(), twoFrames) != null);
+        assertEquals(0, trashState(uris.get(0)));
+        assertEquals(1, trashState(uris.get(1)));
+        assertEquals(1, trashState(uris.get(2)));
+        assertEquals(0, trashState(uris.get(3)));
+        activity.onActivity(a -> click(a, twoFrames));
+        await(activity, a -> photo(a) != null);
+        activity.onActivity(
+            a -> {
+              click(a, "Burst frame 2 of 2");
+              click(a, "Move to Trash");
+            });
+        var current =
+            accessible(
+                n -> n.isCheckable() && four.contentEquals(n.getText() == null ? "" : n.getText()));
+        assertTrue(current.isChecked());
+        tapText("Select all");
+        tapText("Continue");
+        confirmMediaOperation(true);
+        await(
+            activity,
+            a -> photo(a) == null && described(a.getWindow().getDecorView(), twoFrames) == null);
+        for (Uri uri : uris) assertEquals(1, trashState(uri));
+      }
+    } finally {
+      for (Uri uri : uris) context.getContentResolver().delete(uri, null, null);
+    }
+  }
+
   private static void click(MainActivity a, String label) {
     View view = described(a.getWindow().getDecorView(), label);
     assertNotNull(label, view);
