@@ -9,7 +9,7 @@ import android.widget.ImageView;
 import androidx.core.view.OneShotPreDrawListener;
 import java.util.function.Consumer;
 
-/** Draws the moving photo and its backdrop between the media and viewer controls. */
+/** Draws moving media and its backdrop between a gallery tile and the viewer controls. */
 final class TileTransition extends View {
   private final FrameLayout viewer;
   private final SwipeStage media;
@@ -25,9 +25,9 @@ final class TileTransition extends View {
   private final Matrix transform = new Matrix();
   private final Rect tileClip = new Rect();
   private final RectF start = new RectF(), end = new RectF(), bounds = new RectF();
-  private final RectF photoBounds = new RectF(), endClip = new RectF();
+  private final RectF mediaBounds = new RectF(), endClip = new RectF();
   private final Path outline = new Path();
-  private ZoomImage photo;
+  private View exitMedia;
   private float initialBackdrop = 1f, initialChrome = 1f, releaseVelocity, drift;
   private ValueAnimator animator;
   private float downX, downY, heldProgress;
@@ -67,8 +67,10 @@ final class TileTransition extends View {
     slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
   }
 
-  void startFrom(ZoomImage photo, float background, float chromeAlpha, float velocity) {
-    this.photo = photo;
+  void startFrom(
+      View exitMedia, RectF mediaBounds, float background, float chromeAlpha, float velocity) {
+    this.exitMedia = exitMedia;
+    this.mediaBounds.set(mediaBounds);
     initialBackdrop = background;
     initialChrome = chromeAlpha;
     releaseVelocity = velocity;
@@ -111,7 +113,7 @@ final class TileTransition extends View {
   }
 
   private void setMediaBounds(float x, float y) {
-    if (photo == null) {
+    if (exitMedia == null) {
       float scale =
           Math.min(
               (float) media.getWidth() / bitmap.getWidth(),
@@ -126,11 +128,10 @@ final class TileTransition extends View {
     float scale = content.getScaleX();
     x += content.getTranslationX() + content.getPivotX() * (1f - scale);
     y += content.getTranslationY() + content.getPivotY() * (1f - scale);
-    photo.imageBounds(photoBounds);
     end.set(
-        x + photoBounds.left * scale, y + photoBounds.top * scale,
-        x + photoBounds.right * scale, y + photoBounds.bottom * scale);
-    endClip.set(x, y, x + photo.getWidth() * scale, y + photo.getHeight() * scale);
+        x + mediaBounds.left * scale, y + mediaBounds.top * scale,
+        x + mediaBounds.right * scale, y + mediaBounds.bottom * scale);
+    endClip.set(x, y, x + exitMedia.getWidth() * scale, y + exitMedia.getHeight() * scale);
     if (!endClip.intersect(end)) endClip.set(end);
   }
 
@@ -159,29 +160,37 @@ final class TileTransition extends View {
         mix(start.left + tileClip.right, endClip.right, t),
         mix(start.top + tileClip.bottom, endClip.bottom, t) + drift);
     float corner = (1 - t) * radius;
-    if (photo != null) {
+    if (exitMedia != null) {
       outline.rewind();
       outline.addRoundRect(bounds, corner, corner, Path.Direction.CW);
       canvas.clipPath(outline);
+      int mediaSave = canvas.save();
       float scale =
-          Math.max(bounds.width() / photoBounds.width(), bounds.height() / photoBounds.height());
+          Math.max(bounds.width() / mediaBounds.width(), bounds.height() / mediaBounds.height());
       canvas.translate(
-          bounds.centerX() - photoBounds.centerX() * scale,
-          bounds.centerY() - photoBounds.centerY() * scale);
+          bounds.centerX() - mediaBounds.centerX() * scale,
+          bounds.centerY() - mediaBounds.centerY() * scale);
       canvas.scale(scale, scale);
-      photo.draw(canvas);
-      canvas.restoreToCount(saved);
-      return;
+      exitMedia.draw(canvas);
+      canvas.restoreToCount(mediaSave);
     }
-    float scale =
-        Math.max(bounds.width() / bitmap.getWidth(), bounds.height() / bitmap.getHeight());
-    transform.setScale(scale, scale);
-    transform.postTranslate(
-        bounds.centerX() - bitmap.getWidth() * scale / 2f,
-        bounds.centerY() - bitmap.getHeight() * scale / 2f);
-    shader.setLocalMatrix(transform);
-
-    canvas.drawRoundRect(bounds, corner, corner, paint);
+    if (shader != null) {
+      float scale =
+          Math.max(bounds.width() / bitmap.getWidth(), bounds.height() / bitmap.getHeight());
+      transform.setScale(scale, scale);
+      transform.postTranslate(
+          bounds.centerX() - bitmap.getWidth() * scale / 2f,
+          bounds.centerY() - bitmap.getHeight() * scale / 2f);
+      shader.setLocalMatrix(transform);
+      if (exitMedia != null) {
+        // A video's current frame may look different from its thumbnail.
+        float blend = Math.max(0f, 1f - t / .65f);
+        paint.setAlpha(Math.round(255 * blend * blend * (3f - 2f * blend)));
+        canvas.drawRect(bounds, paint);
+      } else {
+        canvas.drawRoundRect(bounds, corner, corner, paint);
+      }
+    }
     canvas.restoreToCount(saved);
   }
 

@@ -32,6 +32,8 @@ import org.json.*;
 @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
 final class Viewer {
   private static final float[] VIDEO_SPEEDS = {.25f, .5f, .75f, 1f, 1.25f, 1.5f, 1.75f, 2f};
+  private static final int VIDEO_FRAME_TIMEOUT_MS = 48;
+  private static final int VIDEO_FRAME_MAX_EDGE = 1440;
   final FrameLayout view;
   private final MainActivity a;
   private Library.Stack stack;
@@ -408,7 +410,8 @@ final class Viewer {
       transition.returnToTile();
       return;
     }
-    int duration = a.settings.duration(image.isZoomed() ? 330 : 285);
+    boolean zoomed = videoZoom != null ? videoZoom.isZoomed() : image.isZoomed();
+    int duration = a.settings.duration(zoomed ? 330 : 285);
     if (duration == 0) {
       finished.run();
       return;
@@ -422,18 +425,134 @@ final class Viewer {
     bottom.animate().cancel();
     float background = backdrop.getAlpha() / 255f;
     float chrome = bar.getVisibility() == View.VISIBLE ? bar.getAlpha() : 0f;
+    if (video != null && video.getVideoSurfaceView() instanceof SurfaceView surface) {
+      closeVideo(surface, tile, duration, background, chrome, velocity, finished);
+    } else if (image.getParent() == stage && image.getDrawable() != null) {
+      RectF bounds = new RectF();
+      image.imageBounds(bounds);
+      closeMedia(tile, image, bounds, null, duration, background, chrome, velocity, finished);
+    } else {
+      fadeOut(background, chrome, velocity, finished);
+    }
+  }
+
+  private void closeVideo(
+      SurfaceView surface,
+      ImageView tile,
+      int duration,
+      float background,
+      float chrome,
+      float velocity,
+      Runnable finished) {
+    Runnable fallback = () -> fadeOut(background, chrome, velocity, finished);
+    if (!firstVideoFrame || !surface.getHolder().getSurface().isValid()) {
+      if (poster != null && poster.getDrawable() != null) {
+        RectF bounds = new RectF(poster.getDrawable().getBounds());
+        poster.getImageMatrix().mapRect(bounds);
+        closeVideoFrame(tile, poster, bounds, duration, background, chrome, velocity, finished);
+      } else {
+        fallback.run();
+      }
+      return;
+    }
+
+    Matrix surfaceToStage = new Matrix(), stageToWindow = new Matrix();
+    surface.transformMatrixToGlobal(surfaceToStage);
+    stage.transformMatrixToGlobal(stageToWindow);
+    if (!stageToWindow.invert(stageToWindow)) {
+      fallback.run();
+      return;
+    }
+    surfaceToStage.postConcat(stageToWindow);
+    RectF bounds = new RectF(0, 0, surface.getWidth(), surface.getHeight());
+    surfaceToStage.mapRect(bounds);
+    Rect frameSize = surface.getHolder().getSurfaceFrame();
+    if (frameSize.isEmpty() || bounds.isEmpty()) {
+      fallback.run();
+      return;
+    }
+    float scale =
+        Math.min(
+            1f, (float) VIDEO_FRAME_MAX_EDGE / Math.max(frameSize.width(), frameSize.height()));
+    int width = Math.max(1, Math.round(frameSize.width() * scale));
+    int height = Math.max(1, Math.round(frameSize.height() * scale));
+    Format format = player.getVideoFormat();
+    boolean hdr = format != null && ColorInfo.isTransferHdr(format.colorInfo);
+    try {
+      Bitmap frame =
+          Bitmap.createBitmap(
+              width,
+              height,
+              hdr ? Bitmap.Config.RGBA_F16 : Bitmap.Config.ARGB_8888,
+              false,
+              ColorSpace.get(hdr ? ColorSpace.Named.EXTENDED_SRGB : ColorSpace.Named.SRGB));
+      // Keep the playback surface visible until its replacement is ready to draw.
+      main.postDelayed(fallback, VIDEO_FRAME_TIMEOUT_MS);
+      PixelCopy.request(
+          surface,
+          frame,
+          result -> {
+            if (closed || !main.hasCallbacks(fallback)) return;
+            main.removeCallbacks(fallback);
+            if (result != PixelCopy.SUCCESS) {
+              fallback.run();
+              return;
+            }
+            ImageView still = new ImageView(a);
+            Matrix transform = new Matrix();
+            transform.setRectToRect(new RectF(0, 0, width, height), bounds, Matrix.ScaleToFit.FILL);
+            still.setScaleType(ImageView.ScaleType.MATRIX);
+            still.setImageBitmap(frame);
+            still.setImageMatrix(transform);
+            still.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            stage.addView(still, -1, -1);
+            closeVideoFrame(tile, still, bounds, duration, background, chrome, velocity, finished);
+          },
+          main);
+    } catch (IllegalArgumentException | OutOfMemoryError ignored) {
+      main.removeCallbacks(fallback);
+      fallback.run();
+    }
+  }
+
+  private void closeVideoFrame(
+      ImageView tile,
+      ImageView still,
+      RectF bounds,
+      int duration,
+      float background,
+      float chrome,
+      float velocity,
+      Runnable finished) {
+    // Use the visible crop as the starting rectangle, including any zoom and pan.
+    if (!bounds.intersect(0, 0, stage.getWidth(), stage.getHeight())) bounds.setEmpty();
+    Bitmap thumbnail =
+        tile != null && tile.getDrawable() instanceof BitmapDrawable b ? b.getBitmap() : null;
+    video.setVisibility(View.INVISIBLE);
+    closeMedia(tile, still, bounds, thumbnail, duration, background, chrome, velocity, finished);
+  }
+
+  private void closeMedia(
+      ImageView tile,
+      View media,
+      RectF bounds,
+      Bitmap thumbnail,
+      int duration,
+      float background,
+      float chrome,
+      float velocity,
+      Runnable finished) {
     if (tile != null
         && tile.isAttachedToWindow()
         && tile.getLocalVisibleRect(new Rect())
         && stage.getTranslationX() == 0f
-        && image.getParent() == stage
-        && image.getDrawable() != null) {
+        && !bounds.isEmpty()) {
       transition =
           new TileTransition(
               view,
               swipe,
               tile,
-              null,
+              thumbnail,
               false,
               duration,
               backdrop,
@@ -442,7 +561,7 @@ final class Viewer {
                 transition = null;
                 finished.run();
               });
-      transition.startFrom(image, background, chrome, velocity);
+      transition.startFrom(media, bounds, background, chrome, velocity);
     } else {
       fadeOut(background, chrome, velocity, finished);
     }
@@ -450,7 +569,10 @@ final class Viewer {
 
   private void fadeOut(float background, float chrome, float velocity, Runnable finished) {
     int duration = a.settings.duration(230);
-    boolean videoSurface = video != null && video.getVideoSurfaceView() instanceof SurfaceView;
+    boolean videoSurface =
+        video != null
+            && video.getVisibility() == View.VISIBLE
+            && video.getVideoSurfaceView() instanceof SurfaceView;
     float travel =
         swipe.dismissFraction() > 0 ? a.dp(54) + Math.min(a.dp(46), velocity * .024f) : a.dp(18);
     float dragX = stage.getTranslationX(), dragY = stage.getTranslationY();
@@ -460,8 +582,7 @@ final class Viewer {
     exit.addUpdateListener(
         animation -> {
           float t = (float) animation.getAnimatedValue(), remaining = 1f - t;
-          // A separate video surface cannot fade with the hierarchy on every Android version.
-          // Shrink it into the backdrop while keeping its alpha and playback surface intact.
+          // Keep an uncopied video surface opaque on Android versions without surface alpha.
           float scale = videoSurface ? Math.max(.001f, remaining) : 1f - .13f * t;
           swipe.setScaleX(scale);
           swipe.setScaleY(scale);

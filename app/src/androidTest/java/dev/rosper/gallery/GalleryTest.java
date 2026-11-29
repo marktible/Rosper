@@ -1372,6 +1372,12 @@ public class GalleryTest {
 
   private static void openTimelinePhoto(ActivityScenario<MainActivity> activity, Library.Item item)
       throws Exception {
+    openTimelineItem(activity, item);
+    await(activity, a -> photo(a) != null && photo(a).getDrawable() != null);
+  }
+
+  private static void openTimelineItem(ActivityScenario<MainActivity> activity, Library.Item item)
+      throws Exception {
     await(
         activity,
         a ->
@@ -1382,7 +1388,6 @@ public class GalleryTest {
     await(activity, a -> galleryTimeline(a).visibleTile(item) != null);
     activity.onActivity(
         a -> ((View) galleryTimeline(a).visibleTile(item).getParent().getParent()).performClick());
-    await(activity, a -> photo(a) != null && photo(a).getDrawable() != null);
   }
 
   @Test
@@ -1627,8 +1632,71 @@ public class GalleryTest {
             a.getOnBackPressedDispatcher().onBackPressed();
           });
       await(activity, a -> !exitStage[0].isAttachedToWindow() || exitStage[0].getScaleX() < 1f);
-      activity.onActivity(a -> assertEquals(1f, exitStage[0].getAlpha(), .001f));
       await(activity, a -> !exitStage[0].isAttachedToWindow());
+    }
+  }
+
+  @Test
+  public void playingVideoReturnsToItsThumbnailAfterSwipeAndZoomedBack() throws Exception {
+    var item = asset("clip.mp4");
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      for (boolean zoomed : new boolean[] {false, true}) {
+        openTimelineItem(activity, item);
+        await(
+            activity,
+            a ->
+                described(a.getWindow().getDecorView(), "Video player")
+                        instanceof androidx.media3.ui.PlayerView playerView
+                    && playerView.getPlayer() != null
+                    && playerView.getPlayer().isPlaying()
+                    && playerView.findViewById(androidx.media3.ui.R.id.exo_shutter).getVisibility()
+                        != View.VISIBLE
+                    && !galleryTimeline(a).view.isShown());
+        var stage = new SwipeStage[1];
+        var tile = new android.widget.ImageView[1];
+        var thumbnail = new android.graphics.drawable.Drawable[1];
+        activity.onActivity(
+            a -> {
+              var playerView =
+                  (androidx.media3.ui.PlayerView)
+                      described(a.getWindow().getDecorView(), "Video player");
+              stage[0] = findSwipeStage(a.getWindow().getDecorView());
+              tile[0] = galleryTimeline(a).visibleTile(item);
+              assertNotNull(tile[0]);
+              thumbnail[0] = tile[0].getDrawable();
+              if (zoomed) doubleTap(playerView);
+            });
+        if (zoomed) {
+          await(
+              activity,
+              a ->
+                  ((androidx.media3.ui.PlayerView)
+                              described(a.getWindow().getDecorView(), "Video player"))
+                          .getVideoSurfaceView()
+                          .getScaleX()
+                      > 2.49f);
+          activity.onActivity(a -> a.getOnBackPressedDispatcher().onBackPressed());
+        } else {
+          activity.onActivity(
+              a -> {
+                dragStage(stage[0], 0f, .27f);
+                assertTrue(stage[0].content.getTranslationY() > 0f);
+              });
+        }
+        await(
+            activity,
+            a ->
+                stage[0].isAttachedToWindow()
+                    && stage[0].getVisibility() == View.INVISIBLE
+                    && tile[0].getVisibility() == View.INVISIBLE
+                    && described(a.getWindow().getDecorView(), "Video player") == null);
+        await(activity, a -> !stage[0].isAttachedToWindow());
+        activity.onActivity(
+            a -> {
+              assertEquals(View.VISIBLE, tile[0].getVisibility());
+              assertSame(thumbnail[0], tile[0].getDrawable());
+            });
+      }
     }
   }
 }
