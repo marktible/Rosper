@@ -295,6 +295,7 @@ final class Images {
     private Bitmap gainmapBitmap;
 
     Session(Context ctx, Library.Item i, int edge, int display) throws Exception {
+      Native.configureJxlBudget(ctx);
       try (ParcelFileDescriptor fd = ctx.getContentResolver().openFileDescriptor(i.uri(), "r")) {
         if (fd == null) throw new IOException("Cannot open file");
         handle = Native.open(fd.detachFd(), i.name(), edge, display);

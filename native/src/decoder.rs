@@ -13,8 +13,42 @@ use std::{
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const MIB: usize = 1024 * 1024;
+const BASE_JXL_BUDGET_MIB: usize = 384;
+const MAX_JXL_BUDGET_MIB: usize = 768;
 static POOL: OnceLock<JxlThreadPool> = OnceLock::new();
 static BUDGET: OnceLock<AllocTracker> = OnceLock::new();
+
+// Keep the cap shared across viewer and background decoders. A small compressed
+// lossless image can require several full-resolution sample buffers even for a tile.
+fn jxl_budget_mib(total_memory: u64, low_ram: bool, is_64_bit: bool) -> usize {
+    if low_ram || !is_64_bit {
+        return BASE_JXL_BUDGET_MIB;
+    }
+    (total_memory / (4 * MIB as u64)).clamp(
+        BASE_JXL_BUDGET_MIB as u64,
+        MAX_JXL_BUDGET_MIB as u64,
+    ) as usize
+}
+
+pub(crate) fn configure_jxl_budget(total_memory: u64, low_ram: bool) {
+    BUDGET.get_or_init(|| {
+        let mib = jxl_budget_mib(total_memory, low_ram, cfg!(target_pointer_width = "64"));
+        AllocTracker::with_limit(mib * MIB)
+    });
+}
+
+fn jxl_budget() -> &'static AllocTracker {
+    // Android configures the tracker before opening the first native session.
+    // Keep a conservative fallback there; allow the larger cap in host tests.
+    BUDGET.get_or_init(|| {
+        let mib = if cfg!(all(not(target_os = "android"), target_pointer_width = "64")) {
+            MAX_JXL_BUDGET_MIB
+        } else {
+            BASE_JXL_BUDGET_MIB
+        };
+        AllocTracker::with_limit(mib * MIB)
+    })
+}
 
 #[derive(Serialize)]
 pub struct Info {
@@ -57,7 +91,7 @@ fn read_jxl(mut input: impl Read, preview: bool, first_frame: bool) -> Result<Jx
                 .min(4),
         ))
     });
-    let budget = BUDGET.get_or_init(|| AllocTracker::with_limit(384 * MIB));
+    let budget = jxl_budget();
     let mut decoder = JxlImage::builder()
         .pool(pool.clone())
         .alloc_tracker(budget.clone())
@@ -636,6 +670,16 @@ mod tests {
             .join("tests/fixtures")
             .join(name);
         Photo::open(File::open(path).unwrap(), name, edge, mode).unwrap()
+    }
+    #[test]
+    fn jxl_budget_is_bounded_and_respects_low_memory_devices() {
+        let gib = 1024 * MIB as u64;
+        assert_eq!(jxl_budget_mib(0, false, true), 384);
+        assert_eq!(jxl_budget_mib(2 * gib, false, true), 512);
+        assert_eq!(jxl_budget_mib(3 * gib, false, true), 768);
+        assert_eq!(jxl_budget_mib(16 * gib, false, true), 768);
+        assert_eq!(jxl_budget_mib(16 * gib, true, true), 384);
+        assert_eq!(jxl_budget_mib(16 * gib, false, false), 384);
     }
     #[test]
     fn lossless_alpha_and_extra_channel() {

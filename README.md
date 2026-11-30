@@ -20,7 +20,7 @@ Search by file or album name at the top of the library, and use the adjacent dro
 | Bursts and Live Photos | Numbered `BURST` filenames in one folder form a stack. A JPEG or HEIC/HEIF still pairs with a same-stem MOV in the same folder. Supported JPEG Motion Photos use their embedded video track. |
 | Video | The video controls include a scrubber with elapsed time and duration, 10-second skip buttons, and playback speed. MP4/MOV, Matroska/WebM, transport streams, and other supported containers use the decoders available on the device. Codec, audio, and HDR capabilities vary by phone. |
 
-JPEG XL viewing is limited by available memory and the app's decode limits. Full-image decoding accepts up to 256 MiB of input and 160 megapixels, with a shared 384 MiB budget for tracked JPEG XL allocations. The viewer keeps nearby photo previews in memory and decodes the initial image up to 1.5 times the screen’s long edge, capped at 4096 pixels. When you zoom a supported still, it decodes the visible area at higher resolution, up to the source pixel density. Native JPEG XL extra-channel and gain-map views use the initial resolution. JPEG XL gain maps that require alternate-color-space processing or an HDR base use the base image. Burst and Live Photo grouping uses the filename conventions above.
+JPEG XL viewing is limited by available memory and the app's decode limits. Full-image decoding accepts up to 256 MiB of input and 160 megapixels, with a shared 384–768 MiB budget for tracked JPEG XL allocations. The budget remains 384 MiB on low-RAM or 32-bit Android devices; other 64-bit devices use one quarter of total device RAM, bounded by those limits. The viewer keeps nearby photo previews in memory and decodes the initial image up to 1.5 times the screen’s long edge, capped at 4096 pixels. When you zoom a supported still, it decodes the visible area at higher resolution, up to the source pixel density. Native JPEG XL extra-channel and gain-map views use the initial resolution. JPEG XL gain maps that require alternate-color-space processing or an HDR base use the base image. Burst and Live Photo grouping uses the filename conventions above.
 
 ## Build
 
@@ -49,6 +49,8 @@ cargo test --locked
 ```
 
 The Rust tests exercise premultiplied output, extra channels, timed animation, JPEG recovery, trailing metadata, PQ, HLG, gain maps, JPEG 2000, and file grouping. The Android tests check rendered photo pixels, JPEG XL thumbnails, photo and video gestures, favorites, sharing, deletion, embedded Motion Photo playback, immersive controls, theme changes, and tab customization.
+
+On a 64-bit test host with FFmpeg built with `libjxl`, run `bash scripts/test-large-jxl.sh` to generate and decode a synthetic 38.54-megapixel lossless Modular image.
 
 For an additional decode smoke test, set `ROSPER_JXL_CORPUS` to a directory of `.jxl` files and run `cargo test --release decode_corpus -- --ignored --nocapture`. It renders every displayed frame. Formal pixel-tolerance comparisons and physical-panel HDR measurements require separate validation. [JPEG XL conformance test corpus](https://github.com/libjxl/conformance)
 

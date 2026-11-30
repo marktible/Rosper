@@ -1,5 +1,7 @@
 package dev.rosper.gallery;
 
+import android.app.ActivityManager;
+import android.content.Context;
 import android.graphics.Bitmap;
 import java.io.IOException;
 
@@ -7,6 +9,21 @@ final class Native {
   static {
     System.loadLibrary("rosper");
   }
+
+  private static boolean jxlBudgetConfigured;
+
+  static synchronized void configureJxlBudget(Context context) {
+    if (jxlBudgetConfigured) return;
+    ActivityManager manager = context.getSystemService(ActivityManager.class);
+    if (manager != null) {
+      ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
+      manager.getMemoryInfo(memory);
+      setJxlBudget(memory.totalMem, manager.isLowRamDevice());
+    }
+    jxlBudgetConfigured = true;
+  }
+
+  private static native void setJxlBudget(long totalMemory, boolean lowRam);
 
   static native long open(int fd, String name, int edge, int display) throws IOException;
 

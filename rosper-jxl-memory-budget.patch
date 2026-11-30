@@ -1,0 +1,191 @@
+diff --git a/README.md b/README.md
+index ef6f691..e2719d7 100644
+--- a/README.md
++++ b/README.md
+@@ -20,7 +20,7 @@ Search by file or album name at the top of the library, and use the adjacent dro
+ | Bursts and Live Photos | Numbered `BURST` filenames in one folder form a stack. A JPEG or HEIC/HEIF still pairs with a same-stem MOV in the same folder. Supported JPEG Motion Photos use their embedded video track. |
+ | Video | The video controls include a scrubber with elapsed time and duration, 10-second skip buttons, and playback speed. MP4/MOV, Matroska/WebM, transport streams, and other supported containers use the decoders available on the device. Codec, audio, and HDR capabilities vary by phone. |
+ 
+-JPEG XL viewing is limited by available memory and the app's decode limits. Full-image decoding accepts up to 256 MiB of input and 160 megapixels, with a shared 384 MiB budget for tracked JPEG XL allocations. The viewer keeps nearby photo previews in memory and decodes the initial image up to 1.5 times the screen’s long edge, capped at 4096 pixels. When you zoom a supported still, it decodes the visible area at higher resolution, up to the source pixel density. Native JPEG XL extra-channel and gain-map views use the initial resolution. JPEG XL gain maps that require alternate-color-space processing or an HDR base use the base image. Burst and Live Photo grouping uses the filename conventions above.
++JPEG XL viewing is limited by available memory and the app's decode limits. Full-image decoding accepts up to 256 MiB of input and 160 megapixels, with a shared 384–768 MiB budget for tracked JPEG XL allocations. The budget remains 384 MiB on low-RAM or 32-bit Android devices; other 64-bit devices use one quarter of total device RAM, bounded by those limits. The viewer keeps nearby photo previews in memory and decodes the initial image up to 1.5 times the screen’s long edge, capped at 4096 pixels. When you zoom a supported still, it decodes the visible area at higher resolution, up to the source pixel density. Native JPEG XL extra-channel and gain-map views use the initial resolution. JPEG XL gain maps that require alternate-color-space processing or an HDR base use the base image. Burst and Live Photo grouping uses the filename conventions above.
+ 
+ ## Build
+ 
+@@ -50,6 +50,8 @@ cargo test --locked
+ 
+ The Rust tests exercise premultiplied output, extra channels, timed animation, JPEG recovery, trailing metadata, PQ, HLG, gain maps, JPEG 2000, and file grouping. The Android tests check rendered photo pixels, JPEG XL thumbnails, photo and video gestures, favorites, sharing, deletion, embedded Motion Photo playback, immersive controls, theme changes, and tab customization.
+ 
++On a 64-bit test host with FFmpeg built with `libjxl`, run `bash scripts/test-large-jxl.sh` to generate and decode a synthetic 38.54-megapixel lossless Modular image.
++
+ For an additional decode smoke test, set `ROSPER_JXL_CORPUS` to a directory of `.jxl` files and run `cargo test --release decode_corpus -- --ignored --nocapture`. It renders every displayed frame. Formal pixel-tolerance comparisons and physical-panel HDR measurements require separate validation. [JPEG XL conformance test corpus](https://github.com/libjxl/conformance)
+ 
+ The project uses the license in [LICENSE](LICENSE).
+diff --git a/app/src/main/java/dev/rosper/gallery/Images.java b/app/src/main/java/dev/rosper/gallery/Images.java
+index 02c8825..3deb850 100644
+--- a/app/src/main/java/dev/rosper/gallery/Images.java
++++ b/app/src/main/java/dev/rosper/gallery/Images.java
+@@ -295,6 +295,7 @@ final class Images {
+     private Bitmap gainmapBitmap;
+ 
+     Session(Context ctx, Library.Item i, int edge, int display) throws Exception {
++      Native.configureJxlBudget(ctx);
+       try (ParcelFileDescriptor fd = ctx.getContentResolver().openFileDescriptor(i.uri(), "r")) {
+         if (fd == null) throw new IOException("Cannot open file");
+         handle = Native.open(fd.detachFd(), i.name(), edge, display);
+diff --git a/app/src/main/java/dev/rosper/gallery/Native.java b/app/src/main/java/dev/rosper/gallery/Native.java
+index 5d3963f..6adbf48 100644
+--- a/app/src/main/java/dev/rosper/gallery/Native.java
++++ b/app/src/main/java/dev/rosper/gallery/Native.java
+@@ -1,5 +1,7 @@
+ package dev.rosper.gallery;
+ 
++import android.app.ActivityManager;
++import android.content.Context;
+ import android.graphics.Bitmap;
+ import java.io.IOException;
+ 
+@@ -8,6 +10,21 @@ final class Native {
+     System.loadLibrary("rosper");
+   }
+ 
++  private static boolean jxlBudgetConfigured;
++
++  static synchronized void configureJxlBudget(Context context) {
++    if (jxlBudgetConfigured) return;
++    ActivityManager manager = context.getSystemService(ActivityManager.class);
++    if (manager != null) {
++      ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
++      manager.getMemoryInfo(memory);
++      setJxlBudget(memory.totalMem, manager.isLowRamDevice());
++    }
++    jxlBudgetConfigured = true;
++  }
++
++  private static native void setJxlBudget(long totalMemory, boolean lowRam);
++
+   static native long open(int fd, String name, int edge, int display) throws IOException;
+ 
+   static native String info(long id) throws IOException;
+diff --git a/native/src/decoder.rs b/native/src/decoder.rs
+index 02df0c3..64d0b0a 100644
+--- a/native/src/decoder.rs
++++ b/native/src/decoder.rs
+@@ -13,9 +13,43 @@ use std::{
+ 
+ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+ const MIB: usize = 1024 * 1024;
++const BASE_JXL_BUDGET_MIB: usize = 384;
++const MAX_JXL_BUDGET_MIB: usize = 768;
+ static POOL: OnceLock<JxlThreadPool> = OnceLock::new();
+ static BUDGET: OnceLock<AllocTracker> = OnceLock::new();
+ 
++// Keep the cap shared across viewer and background decoders. A small compressed
++// lossless image can require several full-resolution sample buffers even for a tile.
++fn jxl_budget_mib(total_memory: u64, low_ram: bool, is_64_bit: bool) -> usize {
++    if low_ram || !is_64_bit {
++        return BASE_JXL_BUDGET_MIB;
++    }
++    (total_memory / (4 * MIB as u64)).clamp(
++        BASE_JXL_BUDGET_MIB as u64,
++        MAX_JXL_BUDGET_MIB as u64,
++    ) as usize
++}
++
++pub(crate) fn configure_jxl_budget(total_memory: u64, low_ram: bool) {
++    BUDGET.get_or_init(|| {
++        let mib = jxl_budget_mib(total_memory, low_ram, cfg!(target_pointer_width = "64"));
++        AllocTracker::with_limit(mib * MIB)
++    });
++}
++
++fn jxl_budget() -> &'static AllocTracker {
++    // Android configures the tracker before opening the first native session.
++    // Keep a conservative fallback there; allow the larger cap in host tests.
++    BUDGET.get_or_init(|| {
++        let mib = if cfg!(all(not(target_os = "android"), target_pointer_width = "64")) {
++            MAX_JXL_BUDGET_MIB
++        } else {
++            BASE_JXL_BUDGET_MIB
++        };
++        AllocTracker::with_limit(mib * MIB)
++    })
++}
++
+ #[derive(Serialize)]
+ pub struct Info {
+     pub width: u32,
+@@ -57,7 +91,7 @@ fn read_jxl(mut input: impl Read, preview: bool, first_frame: bool) -> Result<Jx
+                 .min(4),
+         ))
+     });
+-    let budget = BUDGET.get_or_init(|| AllocTracker::with_limit(384 * MIB));
++    let budget = jxl_budget();
+     let mut decoder = JxlImage::builder()
+         .pool(pool.clone())
+         .alloc_tracker(budget.clone())
+@@ -638,6 +672,16 @@ mod tests {
+         Photo::open(File::open(path).unwrap(), name, edge, mode).unwrap()
+     }
+     #[test]
++    fn jxl_budget_is_bounded_and_respects_low_memory_devices() {
++        let gib = 1024 * MIB as u64;
++        assert_eq!(jxl_budget_mib(0, false, true), 384);
++        assert_eq!(jxl_budget_mib(2 * gib, false, true), 512);
++        assert_eq!(jxl_budget_mib(3 * gib, false, true), 768);
++        assert_eq!(jxl_budget_mib(16 * gib, false, true), 768);
++        assert_eq!(jxl_budget_mib(16 * gib, true, true), 384);
++        assert_eq!(jxl_budget_mib(16 * gib, false, false), 384);
++    }
++    #[test]
+     fn lossless_alpha_and_extra_channel() {
+         let p = open("alpha.jxl", 200, 0);
+         assert_eq!((p.info.width, p.info.height), (10, 6));
+diff --git a/native/src/lib.rs b/native/src/lib.rs
+index 7a9d6e4..2733b73 100644
+--- a/native/src/lib.rs
++++ b/native/src/lib.rs
+@@ -8,7 +8,7 @@ use decoder::{Photo, Result};
+ use jni::{
+     JNIEnv,
+     objects::{JClass, JString},
+-    sys::{jint, jlong, jstring},
++    sys::{jboolean, jint, jlong, jstring},
+ };
+ use std::{
+     collections::HashMap,
+@@ -45,6 +45,16 @@ fn call<'j, T: Default>(mut env: JNIEnv<'j>, f: impl FnOnce(&mut JNIEnv<'j>) ->
+     T::default()
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "system" fn Java_dev_rosper_gallery_Native_setJxlBudget(
++    _: JNIEnv,
++    _: JClass,
++    total_memory: jlong,
++    low_ram: jboolean,
++) {
++    decoder::configure_jxl_budget(total_memory.max(0) as u64, low_ram != 0);
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "system" fn Java_dev_rosper_gallery_Native_open(
+     env: JNIEnv,
+diff --git a/scripts/test-large-jxl.sh b/scripts/test-large-jxl.sh
+new file mode 100644
+index 0000000..2ac6e17
+--- /dev/null
++++ b/scripts/test-large-jxl.sh
+@@ -0,0 +1,13 @@
++#!/usr/bin/env bash
++set -euo pipefail
++cd "$(dirname "$0")/.."
++
++# Generate a public, deterministic lossless Modular image instead of storing
++# a user's image. This reproduces the 77,080,030-byte allocation failure at
++# the old 384 MiB budget even when rendering only a 320-pixel preview.
++corpus=$(mktemp -d)
++trap 'rm -rf "$corpus"' EXIT
++ffmpeg -hide_banner -loglevel error -f lavfi -i 'testsrc=size=8200x4700:rate=1' \
++    -frames:v 1 -pix_fmt rgb24 -c:v libjxl -distance 0 -modular 1 -effort 3 \
++    -threads 4 "$corpus/large.jxl"
++ROSPER_JXL_CORPUS="$corpus" cargo test --locked --release decode_corpus -- --ignored --nocapture

@@ -8,7 +8,7 @@ use decoder::{Photo, Result};
 use jni::{
     JNIEnv,
     objects::{JClass, JString},
-    sys::{jint, jlong, jstring},
+    sys::{jboolean, jint, jlong, jstring},
 };
 use std::{
     collections::HashMap,
@@ -43,6 +43,16 @@ fn call<'j, T: Default>(mut env: JNIEnv<'j>, f: impl FnOnce(&mut JNIEnv<'j>) -> 
     };
     let _ = env.throw_new("java/io/IOException", error);
     T::default()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rosper_gallery_Native_setJxlBudget(
+    _: JNIEnv,
+    _: JClass,
+    total_memory: jlong,
+    low_ram: jboolean,
+) {
+    decoder::configure_jxl_budget(total_memory.max(0) as u64, low_ram != 0);
 }
 
 #[unsafe(no_mangle)]
