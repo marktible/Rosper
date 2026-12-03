@@ -1,7 +1,9 @@
 package dev.rosper.gallery;
 
+import android.animation.ValueAnimator;
 import android.graphics.*;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.view.*;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.SeekBar;
@@ -11,6 +13,7 @@ import java.util.List;
 
 /** A right-edge handle with its own touch target, independent of grid paging gestures. */
 final class ScrollHandle extends View {
+  private static final long EXCLUSION_THROTTLE_MS = 120L;
   private final MainActivity a;
   private Timeline timeline;
   private final AppBarLayout header;
@@ -18,20 +21,28 @@ final class ScrollHandle extends View {
   private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
   private final Rect hit = new Rect();
   private final Runnable fade = this::fade;
-  private boolean dragging;
-  private float grab, dragTop, fraction;
+  private final int dp1, dp3, dp4, dp8, dp12, dp16, dp24, dp56;
+  private final int primaryColor, onPrimaryColor;
+  private boolean dragging, revealed, fadingOut, hasExclusion;
+  private float grab, dragTop, fraction, dragVisual;
+  private long lastExclusionUpdateMs;
+  private ValueAnimator widthAnimator;
   private final RecyclerView.OnScrollListener listener =
       new RecyclerView.OnScrollListener() {
         @Override
         public void onScrolled(RecyclerView v, int dx, int dy) {
-          if (dy != 0 || a.settings.pinnedScrollbar()) reveal();
-          else updateThumb();
+          if (dy != 0 || a.settings.pinnedScrollbar()) reveal(false);
+          else invalidateThumb(false);
         }
 
         @Override
         public void onScrollStateChanged(RecyclerView v, int state) {
-          if (state == RecyclerView.SCROLL_STATE_IDLE) scheduleFade();
-          else reveal();
+          if (state == RecyclerView.SCROLL_STATE_IDLE) {
+            updateExclusion(true);
+            scheduleFade();
+          } else {
+            reveal(false);
+          }
         }
       };
 
@@ -40,11 +51,21 @@ final class ScrollHandle extends View {
     this.a = a;
     this.header = header;
     this.stage = stage;
+    dp1 = a.dp(1);
+    dp3 = a.dp(3);
+    dp4 = a.dp(4);
+    dp8 = a.dp(8);
+    dp12 = a.dp(12);
+    dp16 = a.dp(16);
+    dp24 = a.dp(24);
+    dp56 = a.dp(56);
+    primaryColor = a.color(R.color.primary);
+    onPrimaryColor = a.color(R.color.on_primary);
     setContentDescription("Scroll through gallery");
     setFocusable(true);
-    setAlpha(0);
+    setAlpha(0f);
     header.addOnOffsetChangedListener(
-        (AppBarLayout.OnOffsetChangedListener) (bar, offset) -> updateThumb());
+        (AppBarLayout.OnOffsetChangedListener) (bar, offset) -> invalidateThumb(false));
   }
 
   private boolean usable() {
@@ -57,27 +78,46 @@ final class ScrollHandle extends View {
   }
 
   private float trackTop() {
-    return dragging ? dragTop : Math.max(0, stage.getTop()) + a.dp(4);
+    return dragging ? dragTop : Math.max(0, stage.getTop()) + dp4;
+  }
+
+  private float thumbHeight(float topTrack) {
+    return Math.min(dp56, Math.max(0, getHeight() - dp4 - topTrack));
   }
 
   private float thumbHeight() {
-    return Math.min(a.dp(56), Math.max(0, getHeight() - a.dp(4) - trackTop()));
+    return thumbHeight(trackTop());
+  }
+
+  private float travel(float topTrack, float height) {
+    return Math.max(1, getHeight() - dp4 - topTrack - height);
   }
 
   private float travel() {
-    return Math.max(1, getHeight() - a.dp(4) - trackTop() - thumbHeight());
+    float topTrack = trackTop();
+    return travel(topTrack, thumbHeight(topTrack));
   }
 
   private float thumbTop() {
-    return trackTop() + travel() * (dragging ? fraction : timeline.scrollFraction());
+    float topTrack = trackTop();
+    float height = thumbHeight(topTrack);
+    return topTrack + travel(topTrack, height) * (dragging ? fraction : timeline.scrollFraction());
   }
 
-  private void reveal() {
+  private void reveal(boolean forceExclusion) {
     if (!usable()) return;
-    animate().cancel();
-    setAlpha(1);
-    updateThumb();
-    scheduleFade();
+    removeCallbacks(fade);
+    if (!revealed || fadingOut || getAlpha() < 1f) {
+      fadingOut = false;
+      revealed = true;
+      animate().cancel();
+      setAlpha(1f);
+      forceExclusion = true;
+    }
+    invalidateThumb(forceExclusion);
+    if (!dragging && timeline.view.getScrollState() == RecyclerView.SCROLL_STATE_IDLE) {
+      scheduleFade();
+    }
   }
 
   private void scheduleFade() {
@@ -86,14 +126,48 @@ final class ScrollHandle extends View {
         && !dragging
         && !a.settings.pinnedScrollbar()
         && !isFocused()
-        && timeline.view.getScrollState() == RecyclerView.SCROLL_STATE_IDLE)
+        && timeline.view.getScrollState() == RecyclerView.SCROLL_STATE_IDLE) {
       postDelayed(fade, 1000);
+    }
   }
 
   private void fade() {
     if (dragging || a.settings.pinnedScrollbar()) return;
-    setSystemGestureExclusionRects(List.of());
-    animate().alpha(0).setDuration(a.settings.duration(200)).start();
+    clearExclusion();
+    revealed = false;
+    int dur = a.settings.duration(200);
+    if (dur == 0) {
+      fadingOut = false;
+      setAlpha(0f);
+    } else {
+      fadingOut = true;
+      animate()
+          .alpha(0f)
+          .setDuration(dur)
+          .withEndAction(() -> fadingOut = false)
+          .start();
+    }
+  }
+
+  private void animateWidth(float target) {
+    if (widthAnimator != null) {
+      widthAnimator.cancel();
+      widthAnimator = null;
+    }
+    int dur = a.settings.duration(110);
+    if (dur == 0 || Math.abs(dragVisual - target) < .001f) {
+      dragVisual = target;
+      invalidate();
+      return;
+    }
+    widthAnimator = ValueAnimator.ofFloat(dragVisual, target);
+    widthAnimator.setDuration(dur);
+    widthAnimator.addUpdateListener(
+        animation -> {
+          dragVisual = (float) animation.getAnimatedValue();
+          invalidate();
+        });
+    widthAnimator.start();
   }
 
   void attach(Timeline next) {
@@ -104,46 +178,105 @@ final class ScrollHandle extends View {
       if (timeline != null) timeline.view.addOnScrollListener(listener);
     }
     boolean enabled = next != null;
-    setVisibility(enabled ? VISIBLE : GONE);
+    int vis = enabled ? VISIBLE : GONE;
+    if (getVisibility() != vis) setVisibility(vis);
     animate().cancel();
+    if (widthAnimator != null) {
+      widthAnimator.cancel();
+      widthAnimator = null;
+    }
+    dragVisual = 0f;
     removeCallbacks(fade);
-    setAlpha(enabled && a.settings.pinnedScrollbar() ? 1 : 0);
-    updateThumb();
+    boolean pinned = enabled && a.settings.pinnedScrollbar();
+    revealed = pinned;
+    fadingOut = false;
+    setAlpha(pinned ? 1f : 0f);
+    invalidateThumb(true);
   }
 
   @Override
   protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
     super.onLayout(changed, left, top, right, bottom);
-    updateThumb();
+    invalidateThumb(true);
   }
 
-  private void updateThumb() {
+  @Override
+  protected void onDetachedFromWindow() {
+    removeCallbacks(fade);
+    animate().cancel();
+    if (widthAnimator != null) {
+      widthAnimator.cancel();
+      widthAnimator = null;
+    }
+    super.onDetachedFromWindow();
+  }
+
+  private void invalidateThumb(boolean forceExclusion) {
     invalidate();
-    if (getAlpha() < 1 || !usable()) {
-      if (!getSystemGestureExclusionRects().isEmpty()) setSystemGestureExclusionRects(List.of());
+    if (getAlpha() < 1f || !usable()) {
+      clearExclusion();
       return;
     }
-    float top = thumbTop();
-    int hitTop = Math.max(0, (int) top - a.dp(4));
-    int hitBottom = Math.min(getHeight(), (int) Math.ceil(top + thumbHeight()) + a.dp(4));
-    if (hit.top == hitTop
-        && hit.bottom == hitBottom
+    if (forceExclusion) {
+      updateExclusion(true);
+    } else if (!dragging) {
+      long now = SystemClock.uptimeMillis();
+      if (!hasExclusion || now - lastExclusionUpdateMs >= EXCLUSION_THROTTLE_MS) {
+        updateExclusion(false);
+      }
+    }
+  }
+
+  private void updateExclusion(boolean exact) {
+    if (getAlpha() < 1f || !usable()) {
+      clearExclusion();
+      return;
+    }
+    float topTrack = trackTop();
+    float height = thumbHeight(topTrack);
+    float top = topTrack + travel(topTrack, height) * (dragging ? fraction : timeline.scrollFraction());
+    int hitTop = Math.max(0, (int) top - dp4);
+    int hitBottom = Math.min(getHeight(), (int) Math.ceil(top + height) + dp4);
+    if (hasExclusion
         && hit.right == getWidth()
-        && !getSystemGestureExclusionRects().isEmpty()) return;
+        && (exact
+            ? (hit.top == hitTop && hit.bottom == hitBottom)
+            : Math.abs(hit.top - hitTop) < dp24)) {
+      return;
+    }
     hit.set(0, hitTop, getWidth(), hitBottom);
+    hasExclusion = true;
+    lastExclusionUpdateMs = SystemClock.uptimeMillis();
     setSystemGestureExclusionRects(List.of(new Rect(hit)));
+  }
+
+  private void clearExclusion() {
+    if (hasExclusion) {
+      hasExclusion = false;
+      hit.setEmpty();
+      setSystemGestureExclusionRects(List.of());
+    }
   }
 
   @Override
   protected void onDraw(Canvas c) {
     if (!usable()) return;
-    float top = thumbTop(), bottom = top + thumbHeight();
-    float right = getWidth() - a.dp(3), left = right - a.dp(dragging ? 16 : 12);
-    paint.setColor(a.color(R.color.primary));
-    c.drawRoundRect(left, top, right, bottom, a.dp(8), a.dp(8), paint);
-    paint.setColor(a.color(R.color.on_primary));
-    float midX = (left + right) / 2, midY = (top + bottom) / 2;
-    for (int n = -1; n <= 1; n++) c.drawCircle(midX, midY + n * a.dp(4), a.dp(1), paint);
+    float topTrack = trackTop();
+    float height = thumbHeight(topTrack);
+    float top =
+        topTrack + travel(topTrack, height) * (dragging ? fraction : timeline.scrollFraction());
+    float bottom = top + height;
+    float width = dp12 + (dp16 - dp12) * dragVisual;
+    float right = getWidth() - dp3;
+    float left = right - width;
+    paint.setColor(primaryColor);
+    c.drawRoundRect(left, top, right, bottom, dp8, dp8, paint);
+    paint.setColor(onPrimaryColor);
+    float midX = (left + right) * .5f;
+    float midY = (top + bottom) * .5f;
+    c.drawCircle(midX, midY - dp4, dp1, paint);
+    c.drawCircle(midX, midY, dp1, paint);
+    c.drawCircle(midX, midY + dp4, dp1, paint);
   }
 
   @Override
@@ -153,17 +286,18 @@ final class ScrollHandle extends View {
       case MotionEvent.ACTION_DOWN:
         if (!usable() || y < trackTop()) return false;
         float top = thumbTop();
-        boolean onThumb =
-            getAlpha() > .05f && y >= top - a.dp(8) && y <= top + thumbHeight() + a.dp(8);
-        if (!onThumb && event.getX() < getWidth() - a.dp(12)) return false;
+        float height = thumbHeight();
+        boolean onThumb = getAlpha() > .05f && y >= top - dp8 && y <= top + height + dp8;
+        if (!onThumb && event.getX() < getWidth() - dp12) return false;
         timeline.view.stopScroll();
         dragTop = trackTop();
         fraction = timeline.scrollFraction();
-        grab = onThumb ? y - top : thumbHeight() * .5f;
+        grab = onThumb ? y - top : height * .5f;
         dragging = true;
         getParent().requestDisallowInterceptTouchEvent(true);
         header.setExpanded(false, false);
-        reveal();
+        animateWidth(1f);
+        reveal(false);
         if (!onThumb) move(y);
         return true;
       case MotionEvent.ACTION_MOVE:
@@ -186,13 +320,14 @@ final class ScrollHandle extends View {
   private void move(float y) {
     fraction = Math.max(0, Math.min(1, (y - trackTop() - grab) / travel()));
     timeline.scrollToFraction(fraction);
-    updateThumb();
+    invalidate();
   }
 
   private void endDrag() {
     dragging = false;
     if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
-    updateThumb();
+    animateWidth(0f);
+    invalidateThumb(true);
     scheduleFade();
   }
 
@@ -205,7 +340,7 @@ final class ScrollHandle extends View {
   @Override
   protected void onFocusChanged(boolean focused, int direction, Rect prior) {
     super.onFocusChanged(focused, direction, prior);
-    if (focused) reveal();
+    if (focused) reveal(true);
     else scheduleFade();
   }
 
@@ -238,7 +373,7 @@ final class ScrollHandle extends View {
       else return super.performAccessibilityAction(action, args);
       header.setExpanded(false, false);
       timeline.scrollToFraction(Math.max(0, Math.min(1, current)));
-      reveal();
+      reveal(true);
       return true;
     }
     return super.performAccessibilityAction(action, args);

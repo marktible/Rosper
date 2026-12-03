@@ -26,6 +26,7 @@ final class LibrarySearch {
   private final View clear;
   private final MaterialButton mediaType;
   private int filter;
+  private String lastQuery;
 
   LibrarySearch(
       MainActivity a,
@@ -59,7 +60,8 @@ final class LibrarySearch {
     field.setImeOptions(EditorInfo.IME_ACTION_SEARCH | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
     field.setBackground(null);
     field.setPaddingRelative(0, 0, a.dp(8), 0);
-    field.setText(query);
+    lastQuery = query == null ? "" : query;
+    field.setText(lastQuery);
     field.setOnEditorActionListener(
         (text, action, event) -> {
           if (action != EditorInfo.IME_ACTION_SEARCH) return false;
@@ -68,7 +70,7 @@ final class LibrarySearch {
         });
     search.addView(field, new LinearLayout.LayoutParams(0, -1, 1));
     clear = Ui.icon(a, R.drawable.ic_clear, "Clear search", muted, this::clear);
-    clear.setVisibility(query.isEmpty() ? View.GONE : View.VISIBLE);
+    clear.setVisibility(lastQuery.isEmpty() ? View.GONE : View.VISIBLE);
     search.addView(clear, a.dp(48), -1);
     field.addTextChangedListener(
         new TextWatcher() {
@@ -77,8 +79,11 @@ final class LibrarySearch {
 
           @Override
           public void onTextChanged(CharSequence text, int start, int before, int count) {
-            clear.setVisibility(text.length() == 0 ? View.GONE : View.VISIBLE);
-            searchChanged.accept(text.toString());
+            int visibility = text.length() == 0 ? View.GONE : View.VISIBLE;
+            if (clear.getVisibility() != visibility) clear.setVisibility(visibility);
+            if (text.length() == lastQuery.length() && TextUtils.equals(text, lastQuery)) return;
+            lastQuery = text.toString();
+            searchChanged.accept(lastQuery);
           }
 
           @Override
@@ -127,7 +132,7 @@ final class LibrarySearch {
   }
 
   void clear() {
-    field.setText("");
+    if (field.length() > 0) field.setText("");
   }
 
   void setEnabled(boolean enabled) {

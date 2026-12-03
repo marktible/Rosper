@@ -17,21 +17,30 @@ final class BurstStrip extends RecyclerView.Adapter<BurstStrip.Frame> {
   final RecyclerView view;
   final MainActivity activity;
   final Choose choose;
+  private final int thumbEdge, pad, selectedColor, tileColor;
   List<Library.Item> frames = List.of();
   int selected;
 
   BurstStrip(MainActivity a, Choose choose) {
     this.activity = a;
     this.choose = choose;
+    thumbEdge = a.dp(58);
+    pad = a.dp(3);
+    selectedColor = a.color(R.color.primary);
+    tileColor = a.color(R.color.tile);
     view = new RecyclerView(a);
     view.setLayoutManager(new LinearLayoutManager(a, RecyclerView.HORIZONTAL, false));
     view.setAdapter(this);
+    view.setHasFixedSize(true);
+    view.setItemViewCacheSize(8);
     view.setItemAnimator(null);
     Ui.pad(view, 6, 2, 6, 2);
+    view.setClipToPadding(false);
   }
 
   void show(List<Library.Item> items, int index) {
-    if (frames != items) {
+    boolean sameBurst = frames == items;
+    if (!sameBurst) {
       frames = items;
       selected = index;
       notifyDataSetChanged();
@@ -43,14 +52,20 @@ final class BurstStrip extends RecyclerView.Adapter<BurstStrip.Frame> {
         notifyItemChanged(index, SELECTION);
       }
     }
-    view.setVisibility(items.size() > 1 ? View.VISIBLE : View.GONE);
-    if (items.size() > 1) view.scrollToPosition(index);
+    int vis = items.size() > 1 ? View.VISIBLE : View.GONE;
+    if (view.getVisibility() != vis) view.setVisibility(vis);
+    if (items.size() > 1) {
+      if (sameBurst && activity.settings.duration(1) > 0) view.smoothScrollToPosition(index);
+      else view.scrollToPosition(index);
+    }
   }
 
   static class Frame extends RecyclerView.ViewHolder {
     final ImageView image;
     Future<?> job;
     Library.Item item;
+    int token;
+    boolean selectedState;
 
     Frame(ImageView image) {
       super(image);
@@ -60,9 +75,19 @@ final class BurstStrip extends RecyclerView.Adapter<BurstStrip.Frame> {
 
   public Frame onCreateViewHolder(ViewGroup parent, int type) {
     ImageView image = new ImageView(activity);
-    image.setLayoutParams(new RecyclerView.LayoutParams(activity.dp(58), -1));
+    image.setLayoutParams(new RecyclerView.LayoutParams(thumbEdge, -1));
     image.setScaleType(ImageView.ScaleType.CENTER_CROP);
-    return new Frame(image);
+    image.setPadding(pad, pad, pad, pad);
+    image.setBackgroundColor(tileColor);
+    Frame h = new Frame(image);
+    image.setOnClickListener(
+        v -> {
+          int p = h.getBindingAdapterPosition();
+          if (p != RecyclerView.NO_POSITION)
+            choose.frame(
+                p, h.image.getDrawable() instanceof BitmapDrawable tile ? tile.getBitmap() : null);
+        });
+    return h;
   }
 
   public int getItemCount() {
@@ -76,38 +101,45 @@ final class BurstStrip extends RecyclerView.Adapter<BurstStrip.Frame> {
   }
 
   private void markSelected(Frame h, int index) {
-    h.image.setBackgroundColor(
-        index == selected ? activity.color(R.color.primary) : activity.color(R.color.tile));
-    h.image.setSelected(index == selected);
+    boolean isSelected = index == selected;
+    if (h.selectedState != isSelected) {
+      h.selectedState = isSelected;
+      h.image.setBackgroundColor(isSelected ? selectedColor : tileColor);
+      h.image.setSelected(isSelected);
+    }
   }
 
   public void onBindViewHolder(Frame h, int index) {
-    activity.images.cancel(h.job);
     var item = frames.get(index);
-    h.item = item;
-    h.image.setImageDrawable(null);
-    Ui.pad(h.image, 3, 3, 3, 3);
+    boolean reuse = item.equals(h.item) && h.image.getDrawable() != null;
     markSelected(h, index);
     h.image.setContentDescription("Burst frame " + (index + 1) + " of " + frames.size());
-    h.image.setOnClickListener(
-        v -> {
-          int p = h.getBindingAdapterPosition();
-          if (p != RecyclerView.NO_POSITION)
-            choose.frame(
-                p, h.image.getDrawable() instanceof BitmapDrawable tile ? tile.getBitmap() : null);
-        });
+    if (reuse) return;
+    h.token++;
+    activity.images.cancel(h.job);
+    h.job = null;
+    h.item = item;
+    h.image.setImageDrawable(null);
+    int token = h.token;
     h.job =
         activity.images.thumbnail(
             item,
-            activity.dp(58),
+            thumbEdge,
             b -> {
-              if (item.equals(h.item)) h.image.setImageBitmap(b);
+              if (h.token == token) h.image.setImageBitmap(b);
             });
   }
 
   public void onViewRecycled(Frame h) {
+    h.token++;
     h.item = null;
     activity.images.cancel(h.job);
+    h.job = null;
     h.image.setImageDrawable(null);
+    if (h.selectedState) {
+      h.selectedState = false;
+      h.image.setBackgroundColor(tileColor);
+      h.image.setSelected(false);
+    }
   }
 }

@@ -10,17 +10,20 @@ final class Native {
     System.loadLibrary("rosper");
   }
 
-  private static boolean jxlBudgetConfigured;
+  private static volatile boolean jxlBudgetConfigured;
 
-  static synchronized void configureJxlBudget(Context context) {
+  static void configureJxlBudget(Context context) {
     if (jxlBudgetConfigured) return;
-    ActivityManager manager = context.getSystemService(ActivityManager.class);
-    if (manager != null) {
-      ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
-      manager.getMemoryInfo(memory);
-      setJxlBudget(memory.totalMem, manager.isLowRamDevice());
+    synchronized (Native.class) {
+      if (jxlBudgetConfigured) return;
+      ActivityManager manager = context.getSystemService(ActivityManager.class);
+      if (manager != null) {
+        ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
+        manager.getMemoryInfo(memory);
+        setJxlBudget(memory.totalMem, manager.isLowRamDevice());
+      }
+      jxlBudgetConfigured = true;
     }
-    jxlBudgetConfigured = true;
   }
 
   private static native void setJxlBudget(long totalMemory, boolean lowRam);

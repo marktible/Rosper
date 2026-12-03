@@ -1,30 +1,72 @@
 package dev.rosper.gallery;
 
 import android.content.*;
+import android.content.res.Configuration;
 import android.graphics.*;
-import android.graphics.drawable.*;
 import android.media.MediaMetadataRetriever;
+import android.net.Uri;
 import android.os.*;
 import android.util.*;
 import java.io.*;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import org.json.*;
 
 final class Images {
+  private static final int PRIORITY_PREFETCH = 0;
+  private static final int PRIORITY_VISIBLE = 1;
+  private static final int POOL_SIZE =
+      Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() - 1));
+  private static final long DISK_TOUCH_INTERVAL_MS = 60L * 60 * 1000;
+
+  private record CacheKey(Uri uri, long modified, long size, int edge) {
+    String diskKey() {
+      return uri + "@" + modified + ":" + size + ":" + edge;
+    }
+  }
+
+  private record DiskEntry(File file, long modified, long size) {}
+
   private final Context ctx;
+  private final File diskDir;
   private final Handler main = new Handler(Looper.getMainLooper());
+  private final AtomicInteger threadId = new AtomicInteger();
+  private final AtomicLong sequence = new AtomicLong();
   private final ThreadPoolExecutor pool =
-      new ThreadPoolExecutor(2, 2, 0L, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
+      new ThreadPoolExecutor(
+          POOL_SIZE,
+          POOL_SIZE,
+          0L,
+          TimeUnit.SECONDS,
+          new PriorityBlockingQueue<>(),
+          task ->
+              new Thread(
+                  () -> {
+                    android.os.Process.setThreadPriority(
+                        android.os.Process.THREAD_PRIORITY_BACKGROUND
+                            + android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE);
+                    task.run();
+                  },
+                  "rosper-thumb-" + threadId.incrementAndGet()));
+  private final Semaphore jxlPermits = new Semaphore(1);
+  private final ConcurrentHashMap<CacheKey, DecodeJob> inFlight = new ConcurrentHashMap<>();
   private final ThreadPoolExecutor diskWriter =
       new ThreadPoolExecutor(
           1,
           1,
           5,
           TimeUnit.SECONDS,
-          new ArrayBlockingQueue<>(8),
+          new ArrayBlockingQueue<>(32),
           task ->
               new Thread(
                   () -> {
@@ -36,76 +78,109 @@ final class Images {
           new ThreadPoolExecutor.DiscardPolicy());
   private final ArrayDeque<Library.Item> waiting = new ArrayDeque<>();
   private final Runnable warmNext = this::warmNext;
+  private Future<?> warmJob;
   private int warmEdge;
-  private boolean warming, closed;
-  private final LruCache<String, Bitmap> cache =
+  private boolean warming;
+  private volatile boolean closed;
+  private final LruCache<CacheKey, Bitmap> cache =
       new LruCache<>(Math.min(48 * 1024, (int) (Runtime.getRuntime().maxMemory() / 8192))) {
         @Override
-        protected int sizeOf(String k, Bitmap b) {
+        protected int sizeOf(CacheKey k, Bitmap b) {
           return Math.max(1, b.getAllocationByteCount() / 1024);
+        }
+      };
+  private final ComponentCallbacks2 memoryCallbacks =
+      new ComponentCallbacks2() {
+        @Override
+        public void onTrimMemory(int level) {
+          if (level >= TRIM_MEMORY_BACKGROUND) cache.evictAll();
+          else if (level >= TRIM_MEMORY_UI_HIDDEN) cache.trimToSize(cache.maxSize() / 2);
+        }
+
+        @Override
+        public void onConfigurationChanged(Configuration newConfig) {}
+
+        @Override
+        public void onLowMemory() {
+          cache.evictAll();
         }
       };
 
   Images(Context c) {
     ctx = c.getApplicationContext();
+    diskDir = new File(ctx.getCacheDir(), "jxl-tiles-v2");
     diskWriter.allowCoreThreadTimeOut(true);
+    ctx.registerComponentCallbacks(memoryCallbacks);
   }
 
   void close() {
+    if (closed) return;
     closed = true;
+    ctx.unregisterComponentCallbacks(memoryCallbacks);
     main.removeCallbacks(warmNext);
     waiting.clear();
+    if (warmJob != null) {
+      warmJob.cancel(false);
+      warmJob = null;
+    }
+    warming = false;
+    for (DecodeJob job : inFlight.values()) job.abortOnClose();
+    inFlight.clear();
     pool.shutdownNow();
     diskWriter.shutdown();
     cache.evictAll();
   }
 
   void cancel(Future<?> task) {
-    if (task != null) {
-      task.cancel(false);
-      pool.remove((Runnable) task);
-    }
+    if (task != null) task.cancel(false);
   }
 
-  private static String key(Library.Item item, int edge) {
-    return item.uri() + "@" + item.modified() + ":" + item.size() + ":" + edge;
+  private static CacheKey key(Library.Item item, int edge) {
+    return new CacheKey(item.uri(), item.modified(), item.size(), edge);
   }
 
   Bitmap cached(Library.Item item, int edge) {
     return cache.get(key(item, edge));
   }
 
-  private File diskDirectory() {
-    return new File(ctx.getCacheDir(), "jxl-tiles-v2");
-  }
-
   private File diskFile(String key) {
     return new File(
-        diskDirectory(),
-        java.util.UUID.nameUUIDFromBytes(key.getBytes(java.nio.charset.StandardCharsets.UTF_8))
-            + ".webp");
+        diskDir, UUID.nameUUIDFromBytes(key.getBytes(StandardCharsets.UTF_8)) + ".webp");
   }
 
-  private synchronized void saveTile(File path, Bitmap image) {
-    File directory = path.getParentFile();
-    if ((!directory.isDirectory() && !directory.mkdirs()) || path.isFile()) return;
+  @SuppressWarnings("deprecation")
+  private static Bitmap.CompressFormat webpFormat() {
+    return Build.VERSION.SDK_INT >= 30
+        ? Bitmap.CompressFormat.WEBP_LOSSY
+        : Bitmap.CompressFormat.WEBP;
+  }
+
+  private void saveTile(File path, Bitmap image) {
+    if ((!diskDir.isDirectory() && !diskDir.mkdirs()) || path.isFile()) return;
     File temp = null;
     try {
-      temp = File.createTempFile("tile", ".tmp", directory);
+      temp = File.createTempFile("tile", ".tmp", diskDir);
       try (FileOutputStream stream = new FileOutputStream(temp)) {
-        if (!image.compress(Bitmap.CompressFormat.WEBP, 90, stream)) return;
+        if (!image.compress(webpFormat(), 85, stream)) return;
       }
       if (!temp.renameTo(path)) return;
       if (++writes % 24 != 1) return;
-      File[] entries = directory.listFiles((dir, name) -> name.endsWith(".webp"));
-      if (entries == null) return;
+      File[] files = diskDir.listFiles((dir, name) -> name.endsWith(".webp"));
+      if (files == null) return;
       long bytes = 0;
-      for (File file : entries) bytes += file.length();
+      long[] sizes = new long[files.length];
+      for (int i = 0; i < files.length; i++) {
+        long len = files[i].length();
+        sizes[i] = len;
+        bytes += len;
+      }
       if (bytes > 64L * 1024 * 1024) {
-        java.util.Arrays.sort(entries, java.util.Comparator.comparingLong(File::lastModified));
-        for (File file : entries) {
-          long size = file.length();
-          if (file.delete()) bytes -= size;
+        DiskEntry[] entries = new DiskEntry[files.length];
+        for (int i = 0; i < files.length; i++)
+          entries[i] = new DiskEntry(files[i], files[i].lastModified(), sizes[i]);
+        Arrays.sort(entries, Comparator.comparingLong(DiskEntry::modified));
+        for (DiskEntry entry : entries) {
+          if (entry.file.delete()) bytes -= entry.size;
           if (bytes <= 56L * 1024 * 1024) break;
         }
       }
@@ -123,107 +198,349 @@ final class Images {
     waiting.addAll(items);
     warmEdge = edge;
     main.removeCallbacks(warmNext);
-    if (!warming && !waiting.isEmpty()) main.postDelayed(warmNext, 350);
+    if (!warming && !waiting.isEmpty()) main.postDelayed(warmNext, 180);
   }
 
   private void warmNext() {
     if (closed || waiting.isEmpty()) return;
-    if (pool.getActiveCount() >= 2 || !pool.getQueue().isEmpty()) {
-      main.postDelayed(warmNext, 350);
+    if (pool.getActiveCount() >= POOL_SIZE || !pool.getQueue().isEmpty()) {
+      main.postDelayed(warmNext, 200);
       return;
     }
-    Library.Item candidate = waiting.removeFirst();
-    if (cached(candidate, warmEdge) != null) {
-      main.post(warmNext);
-      return;
+    Library.Item candidate = null;
+    while (!waiting.isEmpty()) {
+      Library.Item next = waiting.removeFirst();
+      if (cached(next, warmEdge) == null) {
+        candidate = next;
+        break;
+      }
     }
+    if (candidate == null) return;
+    final boolean[] completed = {false};
     warming = true;
-    thumbnail(
-        candidate,
-        warmEdge,
-        result -> {
-          warming = false;
-          if (!closed && !waiting.isEmpty()) main.postDelayed(warmNext, 100);
-        });
+    warmJob =
+        submit(
+            candidate,
+            warmEdge,
+            PRIORITY_PREFETCH,
+            result -> {
+              completed[0] = true;
+              warming = false;
+              warmJob = null;
+              if (!closed && !waiting.isEmpty()) main.postDelayed(warmNext, 30);
+            });
+    if (warmJob == null && !completed[0]) warming = false;
   }
 
   Future<?> thumbnail(Library.Item i, int edge, Consumer<Bitmap> done) {
-    String key = key(i, edge);
+    return submit(i, edge, PRIORITY_VISIBLE, done);
+  }
+
+  private Future<?> submit(Library.Item i, int edge, int priority, Consumer<Bitmap> done) {
+    CacheKey key = key(i, edge);
     Bitmap cached = cache.get(key);
     if (cached != null) {
       done.accept(cached);
       return null;
     }
-    return pool.submit(
-        () -> {
-          Bitmap b = cache.get(key);
-          if (b != null) {
-            Bitmap hit = b;
-            main.post(() -> done.accept(hit));
-            return;
-          }
-          File path = i.jxl() ? diskFile(key) : null;
-          if (path != null && path.isFile()) {
-            b = BitmapFactory.decodeFile(path.getPath());
-            if (b != null) path.setLastModified(System.currentTimeMillis());
-            else path.delete();
-          }
-          boolean fromDisk = b != null;
-          if (b == null && i.jxl()) {
-            try (Session s = new Session(ctx, i, edge, -2)) {
-              b = s.thumbnail();
-            } catch (Exception | OutOfMemoryError ex) {
-              Log.w("Rosper", "JPEG XL thumbnail decode failed", ex);
-            }
-          }
-          try {
-            if (b == null)
-              b = ctx.getContentResolver().loadThumbnail(i.uri(), new Size(edge, edge), null);
-          } catch (Exception ignored) {
-          }
-          if (b != null
-              && !fromDisk
-              && !i.jxl()
-              && !i.video()
-              && Math.min(b.getWidth(), b.getHeight()) < edge * .85f) {
-            try {
-              b = tileBitmap(i, edge);
-            } catch (Exception | OutOfMemoryError ignored) {
-            }
-          }
-          if (b == null) {
-            try {
-              if (i.video()) {
-                try (MediaMetadataRetriever r = new MediaMetadataRetriever()) {
-                  r.setDataSource(ctx, i.uri());
-                  b =
-                      r.getScaledFrameAtTime(
-                          -1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, edge, edge);
-                }
-              } else {
-                try {
-                  b = tileBitmap(i, edge);
-                } catch (Exception e) {
-                  if (i.cameraRaw()) b = rawPreview(ctx, i);
+    if (closed) return null;
+    for (;;) {
+      DecodeJob existing = inFlight.get(key);
+      if (existing != null) {
+        RequestHandle joined = existing.tryJoin(done, priority);
+        if (joined != null) return joined;
+        Bitmap hit = cache.get(key);
+        if (hit != null) {
+          done.accept(hit);
+          return null;
+        }
+        if (closed) return null;
+        continue;
+      }
+      DecodeJob job = new DecodeJob(key, i, edge, priority, sequence.incrementAndGet());
+      RequestHandle handle = new RequestHandle(job, done);
+      job.waiters.add(handle);
+      if (inFlight.putIfAbsent(key, job) == null) {
+        try {
+          pool.execute(job);
+        } catch (RejectedExecutionException ignored) {
+          inFlight.remove(key, job);
+          job.abortOnClose();
+          return null;
+        }
+        return handle;
+      }
+    }
+  }
 
-                  if (b == null)
-                    try (Session session = new Session(ctx, i, edge, 0)) {
-                      b = session.render(0);
-                    }
-                }
+  private Bitmap decode(Library.Item i, int edge, CacheKey key, DecodeJob job) {
+    Bitmap b = cache.get(key);
+    if (b != null || closed || job.cancelled) return b;
+    boolean isJxl = i.jxl();
+    File path = isJxl ? diskFile(key.diskKey()) : null;
+    if (path != null && path.isFile()) {
+      b = BitmapFactory.decodeFile(path.getPath());
+      if (b != null) {
+        long now = System.currentTimeMillis();
+        if (now - path.lastModified() > DISK_TOUCH_INTERVAL_MS && !closed) {
+          File touch = path;
+          diskWriter.execute(() -> touch.setLastModified(now));
+        }
+      } else {
+        path.delete();
+      }
+    }
+    boolean fromDisk = b != null;
+    if (b == null && isJxl) {
+      if (closed || job.cancelled) return null;
+      boolean acquired = false;
+      try {
+        jxlPermits.acquire();
+        acquired = true;
+        if (closed || job.cancelled) return null;
+        try (Session s = new Session(ctx, i, edge, -2)) {
+          b = s.thumbnail();
+        }
+      } catch (InterruptedException ignored) {
+        Thread.currentThread().interrupt();
+        return null;
+      } catch (Exception | OutOfMemoryError ex) {
+        Log.w("Rosper", "JPEG XL thumbnail decode failed", ex);
+      } finally {
+        if (acquired) jxlPermits.release();
+      }
+    }
+    if (b == null && "content".equals(i.uri().getScheme())) {
+      if (closed || job.cancelled) return null;
+      int requestEdge = i.video() ? edge : Math.min(1280, Math.round(edge * 4f / 3f));
+      try {
+        b =
+            ctx.getContentResolver()
+                .loadThumbnail(i.uri(), new Size(requestEdge, requestEdge), job.signal);
+      } catch (OperationCanceledException ignored) {
+        return null;
+      } catch (Exception ignored) {
+      }
+    }
+    if (b != null
+        && !fromDisk
+        && !isJxl
+        && !i.video()
+        && Math.min(b.getWidth(), b.getHeight()) < edge * .85f) {
+      if (closed || job.cancelled) return null;
+      try {
+        Bitmap sharper = tileBitmap(i, edge);
+        if (sharper != null) {
+          if (b.getConfig() != Bitmap.Config.HARDWARE) b.recycle();
+          b = sharper;
+        }
+      } catch (Exception | OutOfMemoryError ignored) {
+      }
+    }
+    if (b == null) {
+      if (closed || job.cancelled) return null;
+      try {
+        if (i.video()) {
+          try (MediaMetadataRetriever r = new MediaMetadataRetriever()) {
+            r.setDataSource(ctx, i.uri());
+            b =
+                r.getScaledFrameAtTime(
+                    -1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, edge, edge);
+          }
+        } else {
+          try {
+            b = tileBitmap(i, edge);
+          } catch (Exception e) {
+            if (closed || job.cancelled) return null;
+            if (i.cameraRaw()) b = rawPreview(ctx, i);
+            if (b == null && !closed && !job.cancelled) {
+              try (Session session = new Session(ctx, i, edge, 0)) {
+                b = session.render(0);
               }
-            } catch (Exception | OutOfMemoryError ignored) {
             }
           }
-          if (b != null) {
-            b.prepareToDraw();
-            cache.put(key, b);
+        }
+      } catch (Exception | OutOfMemoryError ignored) {
+      }
+    }
+    if (closed) return null;
+    if (b != null) {
+      if (!job.cancelled) b.prepareToDraw();
+      cache.put(key, b);
+      if (closed) {
+        cache.evictAll();
+        return null;
+      }
+      if (path != null && !fromDisk && b.getConfig() != Bitmap.Config.HARDWARE) {
+        Bitmap toSave = b;
+        diskWriter.execute(() -> saveTile(path, toSave));
+      }
+    }
+    return b;
+  }
+
+  private final class DecodeJob implements Runnable, Comparable<DecodeJob> {
+    final CacheKey key;
+    final Library.Item item;
+    final int edge;
+    final CancellationSignal signal = new CancellationSignal();
+    final ArrayList<RequestHandle> waiters = new ArrayList<>(2);
+    volatile int priority;
+    volatile long order;
+    volatile boolean cancelled;
+    volatile boolean finished;
+
+    DecodeJob(CacheKey key, Library.Item item, int edge, int priority, long order) {
+      this.key = key;
+      this.item = item;
+      this.edge = edge;
+      this.priority = priority;
+      this.order = order;
+    }
+
+    @Override
+    public int compareTo(DecodeJob other) {
+      int p = Integer.compare(other.priority, this.priority);
+      if (p != 0) return p;
+      return this.priority == PRIORITY_VISIBLE
+          ? Long.compare(other.order, this.order)
+          : Long.compare(this.order, other.order);
+    }
+
+    RequestHandle tryJoin(Consumer<Bitmap> done, int requestedPriority) {
+      boolean promote = false;
+      RequestHandle handle;
+      synchronized (this) {
+        if (finished || cancelled) return null;
+        handle = new RequestHandle(this, done);
+        waiters.add(handle);
+        if (requestedPriority > priority) promote = true;
+      }
+      if (promote && pool.remove(this)) {
+        synchronized (this) {
+          if (!finished && !cancelled && requestedPriority > priority) {
+            priority = requestedPriority;
+            order = sequence.incrementAndGet();
           }
-          Bitmap result = b;
-          main.post(() -> done.accept(result));
-          if (path != null && !fromDisk && result != null)
-            diskWriter.execute(() -> saveTile(path, result));
-        });
+        }
+        if (!closed && !cancelled) {
+          try {
+            pool.execute(this);
+          } catch (RejectedExecutionException ignored) {
+            inFlight.remove(key, this);
+            abortOnClose();
+          }
+        }
+      }
+      return handle;
+    }
+
+    void cancelWaiter(RequestHandle handle) {
+      boolean cancelJob = false;
+      synchronized (this) {
+        waiters.remove(handle);
+        if (!finished && !cancelled && waiters.isEmpty()) {
+          cancelled = true;
+          cancelJob = true;
+          notifyAll();
+        }
+      }
+      if (cancelJob) {
+        inFlight.remove(key, this);
+        signal.cancel();
+        pool.remove(this);
+      }
+    }
+
+    void abortOnClose() {
+      synchronized (this) {
+        cancelled = true;
+        finished = true;
+        waiters.clear();
+        notifyAll();
+      }
+      signal.cancel();
+    }
+
+    @Override
+    public void run() {
+      Bitmap result = null;
+      try {
+        if (closed || cancelled) return;
+        result = decode(item, edge, key, this);
+      } finally {
+        inFlight.remove(key, this);
+        List<RequestHandle> targets = null;
+        synchronized (this) {
+          finished = true;
+          if (!closed && !cancelled && !waiters.isEmpty()) targets = new ArrayList<>(waiters);
+          waiters.clear();
+          notifyAll();
+        }
+        if (targets != null) {
+          Bitmap delivered = result;
+          List<RequestHandle> callbacks = targets;
+          main.post(
+              () -> {
+                if (closed) return;
+                for (int idx = 0; idx < callbacks.size(); idx++) {
+                  RequestHandle waiter = callbacks.get(idx);
+                  if (!waiter.cancelled) waiter.done.accept(delivered);
+                }
+              });
+        }
+      }
+    }
+  }
+
+  private static final class RequestHandle implements Future<Void> {
+    final DecodeJob job;
+    final Consumer<Bitmap> done;
+    volatile boolean cancelled;
+
+    RequestHandle(DecodeJob job, Consumer<Bitmap> done) {
+      this.job = job;
+      this.done = done;
+    }
+
+    @Override
+    public boolean cancel(boolean mayInterruptIfRunning) {
+      if (cancelled) return false;
+      cancelled = true;
+      job.cancelWaiter(this);
+      return true;
+    }
+
+    @Override
+    public boolean isCancelled() {
+      return cancelled;
+    }
+
+    @Override
+    public boolean isDone() {
+      return cancelled || job.finished;
+    }
+
+    @Override
+    public Void get() throws InterruptedException {
+      synchronized (job) {
+        while (!job.finished && !cancelled) job.wait();
+      }
+      return null;
+    }
+
+    @Override
+    public Void get(long timeout, TimeUnit unit) throws InterruptedException, TimeoutException {
+      long deadline = System.nanoTime() + unit.toNanos(timeout);
+      synchronized (job) {
+        while (!job.finished && !cancelled) {
+          long remaining = deadline - System.nanoTime();
+          if (remaining <= 0) throw new TimeoutException();
+          job.wait(remaining / 1_000_000L, (int) (remaining % 1_000_000L));
+        }
+      }
+      return null;
+    }
   }
 
   private Bitmap tileBitmap(Library.Item i, int edge) throws IOException {
@@ -246,9 +563,10 @@ final class Images {
       Matrix transform = new Matrix();
       if (exif.isFlipped()) transform.postScale(-1, 1);
       transform.postRotate(exif.getRotationDegrees());
-      return transform.isIdentity()
-          ? b
-          : Bitmap.createBitmap(b, 0, 0, b.getWidth(), b.getHeight(), transform, true);
+      if (transform.isIdentity()) return b;
+      Bitmap rotated = Bitmap.createBitmap(b, 0, 0, b.getWidth(), b.getHeight(), transform, true);
+      if (rotated != b) b.recycle();
+      return rotated;
     }
   }
 
@@ -293,6 +611,9 @@ final class Images {
     int channel = -1;
     long delay;
     private Bitmap gainmapBitmap;
+    private float[] gmMin, gmMax, gmGamma, gmSdr, gmHdr;
+    private float gmDisplayMin, gmDisplayMax;
+    private boolean gmParsed;
 
     Session(Context ctx, Library.Item i, int edge, int display) throws Exception {
       Native.configureJxlBudget(ctx);
@@ -308,7 +629,6 @@ final class Images {
         boolean wide = info.getBoolean("half_float");
         color = ColorSpace.get(ColorSpace.Named.valueOf(space));
         config = wide ? Bitmap.Config.RGBA_F16 : Bitmap.Config.ARGB_8888;
-
       } catch (Exception | OutOfMemoryError failure) {
         close();
         throw failure;
@@ -335,7 +655,12 @@ final class Images {
               Integer.highestOneBit(Math.max(1, Math.min(width / w, height / h)));
           options.inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB);
           Bitmap sampled = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, options);
-          if (sampled != null) return Bitmap.createScaledBitmap(sampled, w, h, true);
+          if (sampled != null) {
+            if (sampled.getWidth() == w && sampled.getHeight() == h) return sampled;
+            Bitmap scaled = Bitmap.createScaledBitmap(sampled, w, h, true);
+            if (scaled != sampled) sampled.recycle();
+            return scaled;
+          }
         }
       }
       return render(0);
@@ -348,10 +673,27 @@ final class Images {
     }
 
     synchronized Bitmap render(int index) throws IOException {
-      Bitmap b = Bitmap.createBitmap(w, h, config, true, color);
+      return render(index, null);
+    }
+
+    synchronized Bitmap render(int index, Bitmap reuse) throws IOException {
+      Bitmap b =
+          reuse != null
+                  && !reuse.isRecycled()
+                  && reuse.isMutable()
+                  && reuse.getWidth() == w
+                  && reuse.getHeight() == h
+                  && reuse.getConfig() == config
+                  && reuse.hasAlpha()
+                  && reuse.isPremultiplied()
+                  && Objects.equals(reuse.getColorSpace(), color)
+              ? reuse
+              : Bitmap.createBitmap(w, h, config, true, color);
       delay = Native.frame(handle, index, channel, b);
-      if (Build.VERSION.SDK_INT >= 34 && channel < 0 && !info.isNull("gainmap"))
-        applyGainmap(b, info.optJSONObject("gainmap"));
+      if (Build.VERSION.SDK_INT >= 34) {
+        if (channel < 0 && !info.isNull("gainmap")) applyGainmap(b, info.optJSONObject("gainmap"));
+        else if (b.hasGainmap()) b.setGainmap(null);
+      }
       return b;
     }
 
@@ -364,18 +706,24 @@ final class Images {
         Native.gainmap(handle, map);
         gainmapBitmap = map;
       }
+      if (!gmParsed) {
+        gmMin = triple(config, "ratio_min");
+        gmMax = triple(config, "ratio_max");
+        gmGamma = triple(config, "gamma");
+        gmSdr = triple(config, "epsilon_sdr");
+        gmHdr = triple(config, "epsilon_hdr");
+        gmDisplayMax = (float) config.optDouble("display_max");
+        gmDisplayMin = (float) config.optDouble("display_min");
+        gmParsed = true;
+      }
       Gainmap map = new Gainmap(gainmapBitmap);
-      float[] min = triple(config, "ratio_min"),
-          max = triple(config, "ratio_max"),
-          gamma = triple(config, "gamma");
-      float[] sdr = triple(config, "epsilon_sdr"), hdr = triple(config, "epsilon_hdr");
-      map.setRatioMin(min[0], min[1], min[2]);
-      map.setRatioMax(max[0], max[1], max[2]);
-      map.setGamma(gamma[0], gamma[1], gamma[2]);
-      map.setEpsilonSdr(sdr[0], sdr[1], sdr[2]);
-      map.setEpsilonHdr(hdr[0], hdr[1], hdr[2]);
-      map.setDisplayRatioForFullHdr((float) config.optDouble("display_max"));
-      map.setMinDisplayRatioForHdrTransition((float) config.optDouble("display_min"));
+      map.setRatioMin(gmMin[0], gmMin[1], gmMin[2]);
+      map.setRatioMax(gmMax[0], gmMax[1], gmMax[2]);
+      map.setGamma(gmGamma[0], gmGamma[1], gmGamma[2]);
+      map.setEpsilonSdr(gmSdr[0], gmSdr[1], gmSdr[2]);
+      map.setEpsilonHdr(gmHdr[0], gmHdr[1], gmHdr[2]);
+      map.setDisplayRatioForFullHdr(gmDisplayMax);
+      map.setMinDisplayRatioForHdrTransition(gmDisplayMin);
       base.setGainmap(map);
     }
 

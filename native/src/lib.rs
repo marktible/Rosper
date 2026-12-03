@@ -11,6 +11,7 @@ use jni::{
     sys::{jboolean, jint, jlong, jstring},
 };
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fs::File,
     os::fd::FromRawFd,
@@ -67,7 +68,8 @@ pub extern "system" fn Java_dev_rosper_gallery_Native_open(
     call(env, |env| {
         // The caller transfers ownership with ParcelFileDescriptor.detachFd().
         let file = unsafe { File::from_raw_fd(fd) };
-        let name: String = env.get_string(&name)?.into();
+        let name_str = env.get_string(&name)?;
+        let name: Cow<str> = (&name_str).into();
         let p = Photo::open(file, &name, edge.max(1) as u32, display)?;
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         PHOTOS.lock().unwrap().insert(id, Arc::new(p));
@@ -188,8 +190,9 @@ pub extern "system" fn Java_dev_rosper_gallery_Native_group(
     rows: JString,
 ) -> jstring {
     call(env, |env| {
-        let input: String = env.get_string(&rows)?.into();
-        let items: Vec<catalog::Item> = serde_json::from_str(&input)?;
+        let rows_str = env.get_string(&rows)?;
+        let input: Cow<str> = (&rows_str).into();
+        let items: Vec<catalog::Item<'_>> = serde_json::from_str(&input)?;
         Ok(env
             .new_string(serde_json::to_string(&catalog::stacks(&items))?)?
             .into_raw())

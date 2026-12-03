@@ -8,7 +8,6 @@ import android.os.Bundle;
 import android.provider.*;
 import java.io.IOException;
 import java.util.*;
-import org.json.*;
 
 final class Library {
   record Item(
@@ -21,13 +20,15 @@ final class Library {
       long modified,
       boolean video) {
     boolean cameraRaw() {
-      return rawExtensions.contains(
-          name.substring(name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT));
+      int dot = name.lastIndexOf('.');
+      return dot >= 0 && name.length() - dot == 4 && isRawExtension(name, dot + 1);
     }
 
     boolean jxl() {
-      String lower = name.toLowerCase(Locale.ROOT);
-      return lower.endsWith(".jxl") || lower.endsWith(".jpxl") || mime.equals("image/jxl");
+      if ("image/jxl".equals(mime)) return true;
+      int len = name.length();
+      return (len >= 4 && name.regionMatches(true, len - 4, ".jxl", 0, 4))
+          || (len >= 5 && name.regionMatches(true, len - 5, ".jpxl", 0, 5));
     }
   }
 
@@ -46,31 +47,39 @@ final class Library {
   }
 
   private static final Comparator<Item> NEWEST_FIRST =
-      Comparator.comparingLong(Item::time).reversed().thenComparing(Item::name);
+      (a, b) -> {
+        int cmp = Long.compare(b.time(), a.time());
+        return cmp != 0 ? cmp : a.name().compareTo(b.name());
+      };
+
+  private static final String[] MEDIA_COLUMNS = {
+    "_id",
+    "_display_name",
+    "mime_type",
+    "relative_path",
+    "datetaken",
+    "date_modified",
+    "_size",
+    "media_type",
+    "volume_name"
+  };
+
+  private static final String[] TREE_COLUMNS = {
+    "document_id", "_display_name", "mime_type", "_size", "last_modified"
+  };
 
   static List<Stack> trashed(Context c) {
     if (Build.VERSION.SDK_INT < 30) return List.of();
     var items = readMedia(c, true);
+    if (items.isEmpty()) return List.of();
     items.sort(NEWEST_FIRST);
-    return items.stream()
-        .map(item -> new Stack(List.of(item), null))
-        .collect(java.util.stream.Collectors.toList());
+    List<Stack> stacks = new ArrayList<>(items.size());
+    for (int i = 0; i < items.size(); i++) stacks.add(new Stack(List.of(items.get(i)), null));
+    return stacks;
   }
 
   private static List<Item> readMedia(Context c, boolean trashed) {
     ContentResolver resolver = c.getContentResolver();
-    List<Item> items = new ArrayList<>();
-    String[] columns = {
-      "_id",
-      "_display_name",
-      "mime_type",
-      "relative_path",
-      "datetaken",
-      "date_modified",
-      "_size",
-      "media_type",
-      "volume_name"
-    };
     var args = new Bundle();
     args.putString(
         ContentResolver.QUERY_ARG_SQL_SELECTION,
@@ -83,17 +92,54 @@ final class Library {
           MediaStore.QUERY_ARG_MATCH_TRASHED,
           trashed ? MediaStore.MATCH_ONLY : MediaStore.MATCH_EXCLUDE);
     try (Cursor cur =
-        resolver.query(MediaStore.Files.getContentUri("external"), columns, args, null)) {
-      while (cur != null && cur.moveToNext()) {
-        boolean video = cur.getInt(7) == 3;
+        resolver.query(MediaStore.Files.getContentUri("external"), MEDIA_COLUMNS, args, null)) {
+      if (cur == null) return new ArrayList<>();
+      int count = cur.getCount();
+      if (count <= 0) return new ArrayList<>();
+      List<Item> items = new ArrayList<>(count);
+      Map<String, Uri[]> collectionsByVolume = new HashMap<>(4);
+      Map<String, Map<String, String>> foldersByVolume = new HashMap<>(4);
+      String lastVolume = null;
+      Uri[] lastCollections = null;
+      Map<String, String> lastFolders = null;
+      String lastRel = null;
+      String lastFolder = null;
+      while (cur.moveToNext()) {
+        int mediaType = cur.getInt(7);
+        boolean video = mediaType == 3;
         String volume = cur.getString(8);
+        if (lastCollections == null || !Objects.equals(volume, lastVolume)) {
+          lastVolume = volume;
+          lastCollections = collectionsByVolume.get(volume);
+          if (lastCollections == null) {
+            lastCollections =
+                new Uri[] {
+                  MediaStore.Images.Media.getContentUri(volume),
+                  MediaStore.Video.Media.getContentUri(volume),
+                  MediaStore.Files.getContentUri(volume)
+                };
+            collectionsByVolume.put(volume, lastCollections);
+          }
+          lastFolders = foldersByVolume.computeIfAbsent(volume, k -> new HashMap<>());
+          lastRel = null;
+          lastFolder = null;
+        }
         Uri collection =
-            video
-                ? MediaStore.Video.Media.getContentUri(volume)
-                : cur.getInt(7) == 1
-                    ? MediaStore.Images.Media.getContentUri(volume)
-                    : MediaStore.Files.getContentUri(volume);
+            video ? lastCollections[1] : mediaType == 1 ? lastCollections[0] : lastCollections[2];
         Uri uri = ContentUris.withAppendedId(collection, cur.getLong(0));
+        String rel = or(cur.getString(3), "");
+        String folder;
+        if (rel.equals(lastRel)) {
+          folder = lastFolder;
+        } else {
+          folder = lastFolders.get(rel);
+          if (folder == null) {
+            folder = volume + "/" + rel;
+            lastFolders.put(rel, folder);
+          }
+          lastRel = rel;
+          lastFolder = folder;
+        }
         long modified = cur.getLong(5);
         long time = cur.getLong(4);
         items.add(
@@ -101,53 +147,214 @@ final class Library {
                 uri,
                 or(cur.getString(1), "Untitled"),
                 or(cur.getString(2), ""),
-                volume + "/" + or(cur.getString(3), ""),
+                folder,
                 time > 0 ? time : modified * 1000,
                 cur.getLong(6),
                 modified,
                 video));
       }
+      return items;
     } catch (SecurityException ignored) {
       /* Individually granted documents remain accessible. */
+      return new ArrayList<>();
     }
-    return items;
   }
 
   static List<Stack> load(Context c) throws Exception {
     List<Item> items = readMedia(c, false);
-    for (String value :
-        c.getSharedPreferences("library", 0).getStringSet("imports", Collections.emptySet())) {
+    SharedPreferences prefs = c.getSharedPreferences("library", 0);
+    for (String value : prefs.getStringSet("imports", Collections.emptySet())) {
       try {
         items.add(document(c, Uri.parse(value)));
       } catch (Exception ignored) {
         /* Grant expired or file moved. */
       }
     }
-    for (String grant :
-        c.getSharedPreferences("library", 0).getStringSet("folders", Collections.emptySet())) {
+    for (String grant : prefs.getStringSet("folders", Collections.emptySet())) {
       try {
         readTree(c, Uri.parse(grant), items);
       } catch (SecurityException ignored) {
       }
     }
-    Set<String> seen = new HashSet<>();
-    items.removeIf(i -> !seen.add(i.folder() + "\u0000" + i.name()));
-    items.sort(NEWEST_FIRST);
-    JSONArray input = new JSONArray();
-    for (Item i : items)
-      input.put(
-          new JSONObject().put("name", i.name()).put("folder", i.folder()).put("video", i.video()));
-    JSONArray grouped = new JSONArray(Native.group(input.toString()));
-    List<Stack> stacks = new ArrayList<>(grouped.length());
-    for (int i = 0; i < grouped.length(); i++) {
-      JSONObject group = grouped.getJSONObject(i);
-      JSONArray members = group.getJSONArray("members");
-      List<Item> list = new ArrayList<>(members.length());
-      for (int j = 0; j < members.length(); j++) list.add(items.get(members.getInt(j)));
-      stacks.add(
-          new Stack(list, group.isNull("motion") ? null : items.get(group.getInt("motion"))));
+    if (items.size() > 1) {
+      Map<String, HashSet<String>> seen = new HashMap<>();
+      items.removeIf(i -> !seen.computeIfAbsent(i.folder(), k -> new HashSet<>()).add(i.name()));
+      items.sort(NEWEST_FIRST);
     }
-    return stacks;
+    return groupStacks(items);
+  }
+
+  // Mirrors native/src/catalog.rs::stacks without JSON serialization or JNI round-trip.
+  static List<Stack> groupStacks(List<Item> items) {
+    int n = items.size();
+    if (n == 0) return List.of();
+    Map<String, Map<String, Integer>> moviesByFolder = null;
+    for (int i = 0; i < n; i++) {
+      Item item = items.get(i);
+      if (!item.video()) continue;
+      String name = item.name();
+      int dot = name.lastIndexOf('.');
+      if (!extEquals(name, dot, "mov")) continue;
+      String stem = (dot >= 0 ? name.substring(0, dot) : name).toLowerCase(Locale.ROOT);
+      if (moviesByFolder == null) moviesByFolder = new HashMap<>();
+      moviesByFolder.computeIfAbsent(item.folder(), k -> new HashMap<>()).put(stem, i);
+    }
+    int[] pairMovie = null;
+    boolean[] hidden = null;
+    if (moviesByFolder != null) {
+      pairMovie = new int[n];
+      Arrays.fill(pairMovie, -1);
+      hidden = new boolean[n];
+      for (int i = 0; i < n; i++) {
+        Item item = items.get(i);
+        if (item.video()) continue;
+        Map<String, Integer> folderMovies = moviesByFolder.get(item.folder());
+        if (folderMovies == null || folderMovies.isEmpty()) continue;
+        String name = item.name();
+        int dot = name.lastIndexOf('.');
+        if (!isLivePhotoExt(name, dot)) continue;
+        String stem = (dot >= 0 ? name.substring(0, dot) : name).toLowerCase(Locale.ROOT);
+        Integer movie = folderMovies.remove(stem);
+        if (movie != null) {
+          pairMovie[i] = movie;
+          hidden[movie] = true;
+        }
+      }
+    }
+    List<Stack> result = new ArrayList<>(n);
+    Map<String, Map<String, ArrayList<Item>>> burstsByFolder = null;
+    for (int i = 0; i < n; i++) {
+      if (hidden != null && hidden[i]) continue;
+      Item item = items.get(i);
+      int movieIdx = pairMovie != null ? pairMovie[i] : -1;
+      if (!item.video() && movieIdx < 0) {
+        String name = item.name();
+        int dot = name.lastIndexOf('.');
+        int stemEnd = dot >= 0 ? dot : name.length();
+        int burstPos = burstPrefixEnd(name, stemEnd);
+        if (burstPos > 0) {
+          String key = name.substring(0, burstPos).toLowerCase(Locale.ROOT);
+          if (burstsByFolder == null) burstsByFolder = new HashMap<>();
+          Map<String, ArrayList<Item>> folderBursts =
+              burstsByFolder.computeIfAbsent(item.folder(), k -> new HashMap<>());
+          ArrayList<Item> members = folderBursts.get(key);
+          if (members == null) {
+            members = new ArrayList<>(4);
+            folderBursts.put(key, members);
+            result.add(new Stack(members, null));
+          }
+          if (stemEnd >= 6 && name.regionMatches(true, stemEnd - 6, "_cover", 0, 6)) {
+            members.add(0, item);
+          } else {
+            members.add(item);
+          }
+          continue;
+        }
+      }
+      result.add(new Stack(List.of(item), movieIdx >= 0 ? items.get(movieIdx) : null));
+    }
+    return result;
+  }
+
+  private static int burstPrefixEnd(String name, int stemEnd) {
+    for (int i = stemEnd - 5; i > 0; i--) {
+      if (name.regionMatches(true, i, "burst", 0, 5)) {
+        int s = i + 5;
+        int e = stemEnd;
+        while (s < e && (name.charAt(s) == '_' || name.charAt(s) == '-')) s++;
+        while (e - s >= 6 && name.regionMatches(true, e - 6, "_cover", 0, 6)) e -= 6;
+        if (s >= e) return -1;
+        for (int k = s; k < e; k++) {
+          char ch = name.charAt(k);
+          if (ch < '0' || ch > '9') return -1;
+        }
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  private static boolean extEquals(String name, int dot, String extLower) {
+    if (dot < 0) return false;
+    int len = extLower.length();
+    return name.length() - dot - 1 == len && name.regionMatches(true, dot + 1, extLower, 0, len);
+  }
+
+  private static boolean isLivePhotoExt(String name, int dot) {
+    if (dot < 0) return false;
+    int extLen = name.length() - dot - 1;
+    if (extLen == 3) return name.regionMatches(true, dot + 1, "jpg", 0, 3);
+    if (extLen == 4)
+      return name.regionMatches(true, dot + 1, "heic", 0, 4)
+          || name.regionMatches(true, dot + 1, "heif", 0, 4)
+          || name.regionMatches(true, dot + 1, "jpeg", 0, 4);
+    return false;
+  }
+
+  private static char toLowerAscii(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char) (c + 32) : c;
+  }
+
+  private static boolean isRawExtension(String name, int offset) {
+    char c0 = toLowerAscii(name.charAt(offset));
+    char c1 = toLowerAscii(name.charAt(offset + 1));
+    char c2 = toLowerAscii(name.charAt(offset + 2));
+    if (c0 > 0x7f || c1 > 0x7f || c2 > 0x7f) return false;
+    return switch ((c0 << 16) | (c1 << 8) | c2) {
+      case ('d' << 16) | ('n' << 8) | 'g',
+          ('c' << 16) | ('r' << 8) | '2',
+          ('n' << 16) | ('e' << 8) | 'f',
+          ('n' << 16) | ('r' << 8) | 'w',
+          ('a' << 16) | ('r' << 8) | 'w',
+          ('o' << 16) | ('r' << 8) | 'f',
+          ('p' << 16) | ('e' << 8) | 'f',
+          ('s' << 16) | ('r' << 8) | 'w',
+          ('r' << 16) | ('a' << 8) | 'f',
+          ('r' << 16) | ('w' << 8) | '2' -> true;
+      default -> false;
+    };
+  }
+
+  private static boolean hasVideoExtension(String name) {
+    int dot = name.lastIndexOf('.');
+    return dot >= 0
+        && dot + 1 < name.length()
+        && videoExtensions.contains(name.substring(dot + 1).toLowerCase(Locale.ROOT));
+  }
+
+  static boolean containsIgnoreCase(String text, String queryLower) {
+    int qLen = queryLower.length();
+    if (qLen == 0) return true;
+    int tLen = text.length();
+    if (qLen > tLen) return false;
+    char firstLower = queryLower.charAt(0);
+    char firstUpper = Character.toUpperCase(firstLower);
+    int max = tLen - qLen;
+    for (int i = 0; i <= max; i++) {
+      char c = text.charAt(i);
+      if ((c == firstLower || c == firstUpper) && text.regionMatches(true, i, queryLower, 0, qLen))
+        return true;
+    }
+    return false;
+  }
+
+  static boolean matches(Stack stack, int filter, String queryLower) {
+    var cover = stack.cover();
+    boolean matchesType =
+        switch (filter) {
+          case 1 -> !cover.video();
+          case 2 -> cover.video();
+          case 3 -> stack.members().size() > 1;
+          case 4 -> cover.jxl();
+          default -> true;
+        };
+    if (!matchesType) return false;
+    if (queryLower.isEmpty() || containsIgnoreCase(cover.folder(), queryLower)) return true;
+    List<Item> members = stack.members();
+    for (int i = 0; i < members.size(); i++) {
+      if (containsIgnoreCase(members.get(i).name(), queryLower)) return true;
+    }
+    return false;
   }
 
   static Item document(Context c, Uri uri) throws IOException {
@@ -170,10 +377,7 @@ final class Library {
       int split = path.lastIndexOf('/');
       if (split >= 0) folder = folder(uri, path.substring(0, split));
     }
-    boolean video =
-        mime.startsWith("video/")
-            || name.toLowerCase(Locale.ROOT)
-                .matches(".*\\.(mov|mp4|m4v|mkv|webm|avi|3gp|ts|m2ts|mpeg|mpg|ogv|flv|wmv)");
+    boolean video = mime.startsWith("video/") || hasVideoExtension(name);
     return new Item(uri, name, mime, folder, modified, size, modified, video);
   }
 
@@ -243,12 +447,13 @@ final class Library {
     ArrayDeque<String> dirs = new ArrayDeque<>();
     Set<String> visited = new HashSet<>();
     dirs.add(DocumentsContract.getTreeDocumentId(tree));
-    String[] columns = {"document_id", "_display_name", "mime_type", "_size", "last_modified"};
+    ContentResolver resolver = c.getContentResolver();
     while (!dirs.isEmpty() && !Thread.currentThread().isInterrupted()) {
       String parent = dirs.removeFirst();
       if (!visited.add(parent)) continue;
+      String dirFolder = folder(tree, parent);
       Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent);
-      try (Cursor cur = c.getContentResolver().query(children, columns, null, null, null)) {
+      try (Cursor cur = resolver.query(children, TREE_COLUMNS, null, null, null)) {
         while (cur != null && cur.moveToNext()) {
           String id = cur.getString(0),
               name = or(cur.getString(1), "Untitled"),
@@ -258,31 +463,30 @@ final class Library {
             continue;
           }
           if (isTrashedDocument(tree, name)) continue;
-          String ext = name.substring(name.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT);
-          boolean video = mime.startsWith("video/") || videoExtensions.contains(ext);
-          if (!video
-              && !mime.startsWith("image/")
-              && !imageExtensions.contains(ext)
-              && !rawExtensions.contains(ext)) continue;
+          boolean video = mime.startsWith("video/");
+          boolean supported = video || mime.startsWith("image/");
+          if (!supported) {
+            int dot = name.lastIndexOf('.');
+            if (dot < 0 || dot + 1 >= name.length()) continue;
+            String ext = name.substring(dot + 1).toLowerCase(Locale.ROOT);
+            video = videoExtensions.contains(ext);
+            if (!video && !imageExtensions.contains(ext) && !rawExtensions.contains(ext)) continue;
+          }
           Uri uri = DocumentsContract.buildDocumentUriUsingTree(tree, id);
+          long modified = cur.getLong(4);
           items.add(
-              new Item(
-                  uri,
-                  name,
-                  mime,
-                  folder(tree, parent),
-                  cur.getLong(4),
-                  cur.getLong(3),
-                  cur.getLong(4),
-                  video));
+              new Item(uri, name, mime, dirFolder, modified, cur.getLong(3), modified, video));
         }
       }
     }
   }
 
   static String album(Item i) {
-    String path = i.folder().replaceAll("/+$", "");
-    return path.substring(path.lastIndexOf('/') + 1);
+    String folder = i.folder();
+    int end = folder.length();
+    while (end > 0 && folder.charAt(end - 1) == '/') end--;
+    int start = folder.lastIndexOf('/', end - 1) + 1;
+    return folder.substring(start, end);
   }
 
   static String or(String s, String fallback) {

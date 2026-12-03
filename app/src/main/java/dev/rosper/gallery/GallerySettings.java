@@ -15,6 +15,10 @@ import java.util.function.IntConsumer;
 final class GallerySettings {
   private final MainActivity a;
   private final SharedPreferences prefs;
+  private volatile int sizeChoice, zoomChoice;
+  private volatile boolean pinnedScrollbar, motionEnabled;
+  private final SharedPreferences.OnSharedPreferenceChangeListener listener =
+      (sharedPreferences, key) -> syncCache();
   private static final String[] SIZES = {"Small", "Standard", "Large"};
   private static final int[] PHOTO_DP = {88, 116, 160}, ALBUM_DP = {140, 180, 240};
   private static final String[] ZOOM_LABELS = {"2×", "2.5×", "4×"};
@@ -30,6 +34,19 @@ final class GallerySettings {
   GallerySettings(MainActivity a) {
     this.a = a;
     prefs = a.getSharedPreferences("appearance", 0);
+    syncCache();
+    prefs.registerOnSharedPreferenceChangeListener(listener);
+  }
+
+  void close() {
+    prefs.unregisterOnSharedPreferenceChangeListener(listener);
+  }
+
+  private void syncCache() {
+    sizeChoice = choice("size");
+    zoomChoice = choice("zoom");
+    pinnedScrollbar = prefs.getBoolean("pinnedScrollbar", false);
+    motionEnabled = prefs.getBoolean("motion", true);
   }
 
   private int choice(String key) {
@@ -41,24 +58,22 @@ final class GallerySettings {
   }
 
   int columns(int widthDp, boolean albums) {
-    int size = choice("size");
+    int size = sizeChoice;
     int preferred = albums ? ALBUM_DP[size] : PHOTO_DP[size];
     int minimum = (albums ? 3 : 4) - size;
     return Math.max(minimum, widthDp / preferred);
   }
 
   boolean pinnedScrollbar() {
-    return prefs.getBoolean("pinnedScrollbar", false);
+    return pinnedScrollbar;
   }
 
   int duration(int millis) {
-    return prefs.getBoolean("motion", true) && android.animation.ValueAnimator.areAnimatorsEnabled()
-        ? millis
-        : 0;
+    return motionEnabled && android.animation.ValueAnimator.areAnimatorsEnabled() ? millis : 0;
   }
 
   float zoom() {
-    return ZOOMS[choice("zoom")];
+    return ZOOMS[zoomChoice];
   }
 
   int nightMode() {
@@ -218,6 +233,7 @@ final class GallerySettings {
                     choice(key, labels.length, fallback),
                     (dialog, index) -> {
                       prefs.edit().putInt(key, index).apply();
+                      syncCache();
                       value.setText(labels[index]);
                       dialog.dismiss();
                       changed.accept(index);
@@ -242,7 +258,10 @@ final class GallerySettings {
     Ui.pad(control, 16, 8, 16, 8);
     control.setChecked(prefs.getBoolean(key, initial));
     control.setOnCheckedChangeListener(
-        (button, checked) -> prefs.edit().putBoolean(key, checked).apply());
+        (button, checked) -> {
+          prefs.edit().putBoolean(key, checked).apply();
+          syncCache();
+        });
     group.addView(control, -1, -2);
   }
 }

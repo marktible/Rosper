@@ -12,6 +12,8 @@ final class ZoomVideo extends View implements MediaGestures.Viewport {
   private final MediaGestures gestures;
   private final View surface;
   private final ViewGroup content;
+  private final View.OnLayoutChangeListener layoutListener =
+      (v, l, t, r, b, ol, ot, or, ob) -> apply();
   private float zoom = 1f, offsetX, offsetY;
 
   ZoomVideo(MainActivity a, PlayerView playerView, Runnable tap) {
@@ -21,7 +23,7 @@ final class ZoomVideo extends View implements MediaGestures.Viewport {
     surface = playerView.getVideoSurfaceView();
     surface.setPivotX(0);
     surface.setPivotY(0);
-    surface.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> apply());
+    surface.addOnLayoutChangeListener(layoutListener);
     gestures = new MediaGestures(a, this, this);
     setContentDescription("Video");
     setOnClickListener(v -> tap.run());
@@ -47,9 +49,18 @@ final class ZoomVideo extends View implements MediaGestures.Viewport {
   }
 
   @Override
+  public float coverZoom() {
+    int vw = getWidth(), vh = getHeight();
+    int sw = surface.getWidth(), sh = surface.getHeight();
+    if (vw <= 0 || vh <= 0 || sw <= 0 || sh <= 0) return 0f;
+    return Math.max(1f, Math.max((float) vw / sw, (float) vh / sh));
+  }
+
+  @Override
   public void scale(float target, float x, float y, float dx, float dy) {
     if (surface.getWidth() == 0 || surface.getHeight() == 0) return;
     float next = Math.max(1f, Math.min(maxZoom(), target));
+    if (next == zoom && dx == 0f && dy == 0f) return;
     float ratio = next / zoom;
     float px = x - content.getLeft() - surface.getLeft();
     float py = y - content.getTop() - surface.getTop();
@@ -76,10 +87,10 @@ final class ZoomVideo extends View implements MediaGestures.Viewport {
     offsetY =
         constrain(
             offsetY, content.getTop() + surface.getTop(), surface.getHeight() * zoom, getHeight());
-    surface.setScaleX(zoom);
-    surface.setScaleY(zoom);
-    surface.setTranslationX(offsetX);
-    surface.setTranslationY(offsetY);
+    if (surface.getScaleX() != zoom) surface.setScaleX(zoom);
+    if (surface.getScaleY() != zoom) surface.setScaleY(zoom);
+    if (surface.getTranslationX() != offsetX) surface.setTranslationX(offsetX);
+    if (surface.getTranslationY() != offsetY) surface.setTranslationY(offsetY);
   }
 
   private static float constrain(float offset, int origin, float size, int viewport) {
@@ -100,6 +111,7 @@ final class ZoomVideo extends View implements MediaGestures.Viewport {
   @Override
   protected void onDetachedFromWindow() {
     gestures.cancel();
+    surface.removeOnLayoutChangeListener(layoutListener);
     super.onDetachedFromWindow();
   }
 }

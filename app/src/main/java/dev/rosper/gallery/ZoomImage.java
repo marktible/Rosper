@@ -1,17 +1,24 @@
 package dev.rosper.gallery;
 
-import android.animation.ValueAnimator;
 import android.graphics.*;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.view.*;
+import android.view.animation.AnimationUtils;
+import android.view.animation.Interpolator;
+import androidx.interpolator.view.animation.FastOutSlowInInterpolator;
 
 final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     implements MediaGestures.Viewport {
+  private static final Interpolator FADE_INTERPOLATOR = new FastOutSlowInInterpolator();
   private final Matrix transform = new Matrix();
+  private final Matrix inverseTransform = new Matrix();
   private final RectF drawBounds = new RectF();
+  private final RectF srcBounds = new RectF();
+  private final RectF dstBounds = new RectF();
   private Bitmap detail;
   private RectF detailBounds;
+  private boolean detailOpaque;
   private final Paint detailPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
   Runnable onViewportChanged;
   private float zoom = 1;
@@ -20,8 +27,11 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
   private final GallerySettings settings;
   private final Paint previewPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
   private final RectF previewBounds = new RectF();
-  private ValueAnimator previewFade;
   private Bitmap fadingPreview;
+  private boolean fading;
+  private long fadeStartMs;
+  private int fadeDurationMs;
+  private final Runnable fadeTick = this::stepFade;
 
   ZoomImage(MainActivity c) {
     super(c);
@@ -33,7 +43,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
 
   @Override
   public boolean onTouchEvent(MotionEvent e) {
-    if (e.getActionMasked() == MotionEvent.ACTION_DOWN && previewFade != null) previewFade.end();
+    if (e.getActionMasked() == MotionEvent.ACTION_DOWN) endPreviewFade();
     return gestures.touch(e);
   }
 
@@ -48,6 +58,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
 
   void stopMotion() {
     gestures.cancel();
+    endPreviewFade();
   }
 
   void imageBounds(RectF bounds) {
@@ -59,7 +70,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
   void display(Drawable d, boolean reset) {
     setImageDrawable(d);
     if (reset) {
-      if (previewFade != null) previewFade.end();
+      endPreviewFade();
       clearDetail();
       fit();
     }
@@ -103,46 +114,72 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
       display(full, true);
       return;
     }
-    RectF previous = new RectF(0, 0, preview.getIntrinsicWidth(), preview.getIntrinsicHeight());
-    transform.mapRect(previous);
+    srcBounds.set(0, 0, preview.getIntrinsicWidth(), preview.getIntrinsicHeight());
+    transform.mapRect(srcBounds);
     display(full, true);
     fadingPreview = preview.getBitmap();
-    previewBounds.set(previous);
+    previewBounds.set(srcBounds);
     previewPaint.setAlpha(255);
-    previewFade = ValueAnimator.ofInt(255, 0);
-    previewFade.setDuration(duration);
-    previewFade.addUpdateListener(
-        animation -> {
-          previewPaint.setAlpha((int) animation.getAnimatedValue());
-          if (previewPaint.getAlpha() == 0) {
-            fadingPreview = null;
-            previewFade = null;
-          }
-          invalidate();
-        });
-    previewFade.start();
+    fadeDurationMs = duration;
+    fadeStartMs = AnimationUtils.currentAnimationTimeMillis();
+    fading = true;
+    invalidate();
+    postOnAnimation(fadeTick);
+  }
+
+  private void stepFade() {
+    if (!fading) return;
+    long elapsed = AnimationUtils.currentAnimationTimeMillis() - fadeStartMs;
+    if (elapsed >= fadeDurationMs) {
+      endPreviewFade();
+      return;
+    }
+    float fraction = Math.max(0f, (float) elapsed / fadeDurationMs);
+    int alpha = Math.round(255f * (1f - FADE_INTERPOLATOR.getInterpolation(fraction)));
+    if (alpha <= 0) {
+      endPreviewFade();
+      return;
+    }
+    previewPaint.setAlpha(alpha);
+    invalidate();
+    postOnAnimation(fadeTick);
+  }
+
+  private void endPreviewFade() {
+    if (!fading && fadingPreview == null) return;
+    fading = false;
+    removeCallbacks(fadeTick);
+    fadingPreview = null;
+    invalidate();
   }
 
   void clearDetail() {
+    if (detail == null && detailBounds == null) return;
     detail = null;
     detailBounds = null;
+    detailOpaque = false;
     invalidate();
   }
 
   RectF viewport() {
-    if (!isZoomed() || getDrawable() == null) return null;
-    Matrix inverse = new Matrix();
-    if (!transform.invert(inverse)) return null;
-    RectF area = new RectF(0, 0, getWidth(), getHeight());
-    inverse.mapRect(area);
-    int w = getDrawable().getIntrinsicWidth(), h = getDrawable().getIntrinsicHeight();
-    if (!area.intersect(0, 0, w, h)) return null;
-    return new RectF(area.left / w, area.top / h, area.right / w, area.bottom / h);
+    Drawable d = getDrawable();
+    if (!isZoomed() || d == null) return null;
+    if (!transform.invert(inverseTransform)) return null;
+    dstBounds.set(0, 0, getWidth(), getHeight());
+    inverseTransform.mapRect(dstBounds);
+    int w = d.getIntrinsicWidth(), h = d.getIntrinsicHeight();
+    if (!dstBounds.intersect(0, 0, w, h)) return null;
+    return new RectF(dstBounds.left / w, dstBounds.top / h, dstBounds.right / w, dstBounds.bottom / h);
   }
 
   void detail(Bitmap bitmap, RectF normalized) {
+    detail(bitmap, normalized, bitmap != null && !bitmap.hasAlpha());
+  }
+
+  void detail(Bitmap bitmap, RectF normalized, boolean opaque) {
     detail = bitmap;
     detailBounds = normalized;
+    detailOpaque = opaque;
     invalidate();
   }
 
@@ -155,13 +192,14 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
 
   @Override
   protected void onDraw(Canvas canvas) {
-    if (detail == null || getDrawable() == null || !isZoomed()) {
+    Drawable d = getDrawable();
+    if (detail == null || d == null || !isZoomed()) {
       super.onDraw(canvas);
-      if (fadingPreview != null)
+      if (fadingPreview != null && !fadingPreview.isRecycled())
         canvas.drawBitmap(fadingPreview, null, previewBounds, previewPaint);
       return;
     }
-    float w = getDrawable().getIntrinsicWidth(), h = getDrawable().getIntrinsicHeight();
+    float w = d.getIntrinsicWidth(), h = d.getIntrinsicHeight();
     RectF r = drawBounds;
     r.set(
         detailBounds.left * w,
@@ -169,6 +207,18 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
         detailBounds.right * w,
         detailBounds.bottom * h);
     transform.mapRect(r);
+    // When the detail tile covers the entire viewport, clipOutRect would clip 100% of the base
+    // drawable anyway; skip base draw and stencil clip completely.
+    if (r.left <= 0f && r.top <= 0f && r.right >= getWidth() && r.bottom >= getHeight()) {
+      canvas.drawBitmap(detail, null, r, detailPaint);
+      return;
+    }
+    if (detailOpaque) {
+      // Opaque detail tile: draw directly on top to avoid stencil clipOutRect and 1px seams.
+      super.onDraw(canvas);
+      canvas.drawBitmap(detail, null, r, detailPaint);
+      return;
+    }
     int save = canvas.save();
     canvas.clipOutRect(r);
     super.onDraw(canvas);
@@ -180,17 +230,16 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
   protected void onSizeChanged(int w, int h, int oldW, int oldH) {
     super.onSizeChanged(w, h, oldW, oldH);
     gestures.cancel();
-    if (previewFade != null) previewFade.end();
+    endPreviewFade();
     fit();
   }
 
   private void fit() {
     Drawable d = getDrawable();
     if (d == null || getWidth() == 0 || getHeight() == 0) return;
-    transform.setRectToRect(
-        new RectF(0, 0, d.getIntrinsicWidth(), d.getIntrinsicHeight()),
-        new RectF(0, 0, getWidth(), getHeight()),
-        Matrix.ScaleToFit.CENTER);
+    srcBounds.set(0, 0, d.getIntrinsicWidth(), d.getIntrinsicHeight());
+    dstBounds.set(0, 0, getWidth(), getHeight());
+    transform.setRectToRect(srcBounds, dstBounds, Matrix.ScaleToFit.CENTER);
     zoom = 1;
     setImageMatrix(transform);
   }
@@ -198,7 +247,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
   @Override
   protected void onDetachedFromWindow() {
     gestures.cancel();
-    if (previewFade != null) previewFade.end();
+    endPreviewFade();
     super.onDetachedFromWindow();
   }
 

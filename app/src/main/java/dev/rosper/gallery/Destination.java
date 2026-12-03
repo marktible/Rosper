@@ -22,7 +22,7 @@ enum Destination {
   }
 
   boolean isHome() {
-    return HOME.contains(this);
+    return this == PHOTOS || this == ALBUMS || this == FAVORITES;
   }
 
   static Destination fromId(int id) {

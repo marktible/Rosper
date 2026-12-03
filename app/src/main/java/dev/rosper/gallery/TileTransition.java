@@ -4,6 +4,8 @@ import android.animation.*;
 import android.graphics.*;
 import android.graphics.drawable.ColorDrawable;
 import android.view.*;
+import android.view.animation.Interpolator;
+import android.view.animation.PathInterpolator;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import androidx.core.view.OneShotPreDrawListener;
@@ -11,6 +13,7 @@ import java.util.function.Consumer;
 
 /** Draws moving media and its backdrop between a gallery tile and the viewer controls. */
 final class TileTransition extends View {
+  private static final Interpolator SETTLE_INTERPOLATOR = new PathInterpolator(.24f, 0f, .18f, 1f);
   private final FrameLayout viewer;
   private final SwipeStage media;
   private final ImageView tile;
@@ -29,14 +32,15 @@ final class TileTransition extends View {
   private final Path outline = new Path();
   private View exitMedia;
   private float initialBackdrop = 1f, initialChrome = 1f, releaseVelocity, drift;
+  private float lastChrome = -1f;
   private ValueAnimator animator;
+  private VelocityTracker velocityTracker;
   private float downX, downY, heldProgress;
   private boolean tracking, dragging;
-  private final int slop;
+  private final int slop, radius, dragMinTravel, dismissDragThreshold, flingVelocity;
   private OneShotPreDrawListener pending;
   private boolean finished;
   private float progress;
-  private final int radius;
 
   TileTransition(
       FrameLayout viewer,
@@ -63,8 +67,13 @@ final class TileTransition extends View {
             ? null
             : new BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
     paint.setShader(shader);
-    radius = Ui.dp(getContext(), 9);
-    slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
+    var context = getContext();
+    radius = Ui.dp(context, 9);
+    dragMinTravel = Ui.dp(context, 96);
+    dismissDragThreshold = Ui.dp(context, 36);
+    var config = ViewConfiguration.get(context);
+    slop = config.getScaledTouchSlop();
+    flingVelocity = Math.max(config.getScaledMinimumFlingVelocity(), Ui.dp(context, 420));
   }
 
   void startFrom(
@@ -108,7 +117,7 @@ final class TileTransition extends View {
               media.getLocationInWindow(point);
               setMediaBounds(point[0] - origin[0], point[1] - origin[1]);
               media.setVisibility(INVISIBLE);
-              if (!tracking) settle(towardViewer, duration);
+              if (!tracking) settle(towardViewer, duration, 0f);
             });
   }
 
@@ -140,7 +149,11 @@ final class TileTransition extends View {
     // Fade the gallery into the viewer's own theme surface underneath the moving photo.
     backdrop.setAlpha(Math.round(255 * initialBackdrop * t));
     float tools = Math.max(0f, (t - .55f) / .45f);
-    chrome.accept(initialChrome * tools * tools * (3f - 2f * tools));
+    float nextChrome = initialChrome * tools * tools * (3f - 2f * tools);
+    if (nextChrome != lastChrome) {
+      lastChrome = nextChrome;
+      chrome.accept(nextChrome);
+    }
     invalidate();
   }
 
@@ -153,17 +166,29 @@ final class TileTransition extends View {
     bounds.offset(0, drift);
     if (bounds.isEmpty()) return;
 
-    int saved = canvas.save();
-    canvas.clipRect(
-        mix(start.left + tileClip.left, endClip.left, t),
-        mix(start.top + tileClip.top, endClip.top, t) + drift,
-        mix(start.left + tileClip.right, endClip.right, t),
-        mix(start.top + tileClip.bottom, endClip.bottom, t) + drift);
-    float corner = (1 - t) * radius;
+    float cl = mix(start.left + tileClip.left, endClip.left, t);
+    float ct = mix(start.top + tileClip.top, endClip.top, t) + drift;
+    float cr = mix(start.left + tileClip.right, endClip.right, t);
+    float cb = mix(start.top + tileClip.bottom, endClip.bottom, t) + drift;
+    boolean needClip =
+        cl > bounds.left + .5f
+            || ct > bounds.top + .5f
+            || cr < bounds.right - .5f
+            || cb < bounds.bottom - .5f;
+    float corner = (1f - t) * radius;
+    int saved = -1;
+    if (needClip || exitMedia != null) {
+      saved = canvas.save();
+      if (needClip) canvas.clipRect(cl, ct, cr, cb);
+    }
     if (exitMedia != null) {
-      outline.rewind();
-      outline.addRoundRect(bounds, corner, corner, Path.Direction.CW);
-      canvas.clipPath(outline);
+      if (corner >= .5f) {
+        outline.rewind();
+        outline.addRoundRect(bounds, corner, corner, Path.Direction.CW);
+        canvas.clipPath(outline);
+      } else {
+        canvas.clipRect(bounds);
+      }
       int mediaSave = canvas.save();
       float scale =
           Math.max(bounds.width() / mediaBounds.width(), bounds.height() / mediaBounds.height());
@@ -175,27 +200,45 @@ final class TileTransition extends View {
       canvas.restoreToCount(mediaSave);
     }
     if (shader != null) {
-      float scale =
-          Math.max(bounds.width() / bitmap.getWidth(), bounds.height() / bitmap.getHeight());
-      transform.setScale(scale, scale);
-      transform.postTranslate(
-          bounds.centerX() - bitmap.getWidth() * scale / 2f,
-          bounds.centerY() - bitmap.getHeight() * scale / 2f);
-      shader.setLocalMatrix(transform);
       if (exitMedia != null) {
         // A video's current frame may look different from its thumbnail.
         float blend = Math.max(0f, 1f - t / .65f);
-        paint.setAlpha(Math.round(255 * blend * blend * (3f - 2f * blend)));
-        canvas.drawRect(bounds, paint);
+        if (blend > 0f) {
+          int alpha = Math.round(255 * blend * blend * (3f - 2f * blend));
+          if (alpha > 0) {
+            updateShaderMatrix();
+            paint.setAlpha(alpha);
+            canvas.drawRect(bounds, paint);
+          }
+        }
       } else {
-        canvas.drawRoundRect(bounds, corner, corner, paint);
+        updateShaderMatrix();
+        if (corner >= .5f) canvas.drawRoundRect(bounds, corner, corner, paint);
+        else canvas.drawRect(bounds, paint);
       }
     }
-    canvas.restoreToCount(saved);
+    if (saved != -1) canvas.restoreToCount(saved);
+  }
+
+  private void updateShaderMatrix() {
+    float scale =
+        Math.max(bounds.width() / bitmap.getWidth(), bounds.height() / bitmap.getHeight());
+    transform.setScale(scale, scale);
+    transform.postTranslate(
+        bounds.centerX() - bitmap.getWidth() * scale / 2f,
+        bounds.centerY() - bitmap.getHeight() * scale / 2f);
+    shader.setLocalMatrix(transform);
   }
 
   private float mix(float a, float b, float t) {
     return a + (b - a) * t;
+  }
+
+  private void releaseVelocity() {
+    if (velocityTracker != null) {
+      velocityTracker.recycle();
+      velocityTracker = null;
+    }
   }
 
   boolean touch(MotionEvent event) {
@@ -208,13 +251,17 @@ final class TileTransition extends View {
         downY = event.getY();
         heldProgress = progress;
         stopAnimator();
+        releaseVelocity();
+        velocityTracker = VelocityTracker.obtain();
+        velocityTracker.addMovement(event);
         break;
       case MotionEvent.ACTION_MOVE:
         if (!tracking) break;
+        if (velocityTracker != null) velocityTracker.addMovement(event);
         float dy = event.getY() - downY;
         if (dy > slop && dy > Math.abs(event.getX() - downX) * 1.2f) dragging = true;
         if (dragging) {
-          float travel = Math.max(Ui.dp(getContext(), 96), getHeight() * .30f);
+          float travel = Math.max(dragMinTravel, getHeight() * .30f);
           update(Math.min(heldProgress, Math.max(0f, heldProgress - (dy - slop) / travel)));
           if (progress == 0f) returnToTile();
         }
@@ -223,14 +270,22 @@ final class TileTransition extends View {
       case MotionEvent.ACTION_CANCEL:
       case MotionEvent.ACTION_POINTER_DOWN:
         if (!tracking) break;
+        float vy = 0f;
+        if (velocityTracker != null) {
+          velocityTracker.addMovement(event);
+          velocityTracker.computeCurrentVelocity(1000);
+          vy = velocityTracker.getYVelocity();
+          releaseVelocity();
+        }
         tracking = false;
+        float dragDy = event.getY() - downY;
         boolean dismiss =
             event.getActionMasked() == MotionEvent.ACTION_UP
                 && dragging
-                && event.getY() - downY > Ui.dp(getContext(), 36);
+                && (dragDy > dismissDragThreshold || (dragDy > slop && vy > flingVelocity));
         dragging = false;
-        if (dismiss) returnToTile();
-        else settle(true, remainingDuration(true));
+        if (dismiss) returnToTile(Math.max(0f, vy));
+        else settle(true, remainingDuration(true), vy);
         break;
       default:
         break;
@@ -243,23 +298,49 @@ final class TileTransition extends View {
     return Math.round(Math.min(duration, 120 + 120 * distance));
   }
 
-  private void settle(boolean opening, int millis) {
+  private void settle(boolean opening, int millis, float dragVelocityY) {
     stopAnimator();
     float target = opening ? 1f : 0f;
-    if (Math.abs(progress - target) < .001f) {
+    float dist = target - progress;
+    if (millis <= 0 || Math.abs(dist) < .001f) {
       finish();
       return;
     }
-    animator = ValueAnimator.ofFloat(progress, target);
+    float from = progress;
+    float lead =
+        !opening && releaseVelocity > 0f
+            ? Math.min(getHeight() * .12f, releaseVelocity * millis / 1000f)
+            : 0f;
+    float launch = 0f;
+    if (dragVelocityY != 0f) {
+      float travel = Math.max(dragMinTravel, getHeight() * .30f);
+      float progressRate = -dragVelocityY / travel;
+      float slope = progressRate * millis / (1000f * dist);
+      launch = Math.max(0f, Math.min(2.5f, slope));
+    }
+    final float initialSlope = launch;
+    if (initialSlope > .05f) {
+      animator = ValueAnimator.ofFloat(0f, 1f);
+      animator.setInterpolator(
+          s -> s * s * (3f - 2f * s) + initialSlope * s * (1f - s) * (1f - s));
+      animator.addUpdateListener(
+          animation -> {
+            float frac = animation.getAnimatedFraction();
+            drift = lead > 0f ? lead * frac * (1f - frac) * (1f - frac) : 0f;
+            float eased = (float) animation.getAnimatedValue();
+            update(Math.max(0f, Math.min(1f, from + dist * eased)));
+          });
+    } else {
+      animator = ValueAnimator.ofFloat(from, target);
+      animator.setInterpolator(SETTLE_INTERPOLATOR);
+      animator.addUpdateListener(
+          animation -> {
+            float frac = animation.getAnimatedFraction();
+            drift = lead > 0f ? lead * frac * (1f - frac) * (1f - frac) : 0f;
+            update((float) animation.getAnimatedValue());
+          });
+    }
     animator.setDuration(millis);
-    animator.setInterpolator(new android.view.animation.PathInterpolator(.24f, 0f, .18f, 1f));
-    float lead = Math.min(getHeight() * .12f, releaseVelocity * millis / 1000f);
-    animator.addUpdateListener(
-        animation -> {
-          float time = Math.min(1f, (float) animation.getCurrentPlayTime() / millis);
-          drift = lead * time * (1f - time) * (1f - time);
-          update((float) animation.getAnimatedValue());
-        });
     animator.addListener(
         new AnimatorListenerAdapter() {
           @Override
@@ -279,10 +360,15 @@ final class TileTransition extends View {
   }
 
   void returnToTile() {
+    returnToTile(0f);
+  }
+
+  private void returnToTile(float dragVelocityY) {
     if (!towardViewer || finished) return;
     towardViewer = false;
+    releaseVelocity = dragVelocityY;
     if (pending != null) finish();
-    else settle(false, remainingDuration(false));
+    else settle(false, remainingDuration(false), dragVelocityY);
   }
 
   void cancel() {
@@ -293,6 +379,7 @@ final class TileTransition extends View {
 
   private void finish() {
     if (finished) return;
+    drift = 0f;
     update(towardViewer ? 1 : 0);
     cleanup();
     complete.accept(towardViewer);
@@ -300,6 +387,7 @@ final class TileTransition extends View {
 
   private void cleanup() {
     finished = true;
+    releaseVelocity();
     if (pending != null) {
       pending.removeListener();
       pending = null;
