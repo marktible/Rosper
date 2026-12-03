@@ -17,7 +17,8 @@ import java.util.*;
 import java.util.concurrent.Future;
 
 final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
-  record TrashBanner(String summary, String policy, int expiredCount) {}
+  record TrashBanner(
+      String summary, String policy, int expiredCount, String expiredSize, boolean showEnableSilent) {}
 
   record Row(
       String title,
@@ -48,7 +49,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
   private final GridLayoutManager layout;
   private final int pad2, pad3, pad5, pad6, pad7, pad8, pad12, pad14, pad20, pad22;
   private final int tileRadius, badgeRadius, checkRadius, checkSize, checkMargin, badgeMargin;
-  private final int inkColor, mutedColor, tileColor, primaryColor, selectedColor;
+  private final int inkColor, mutedColor, tileColor, primaryColor, onPrimaryColor, selectedColor;
   private final ViewOutlineProvider tileOutline;
   private DefaultItemAnimator removalAnimator;
   private final Runnable detachAnimator = this::detachAnimatorWhenIdle;
@@ -84,6 +85,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     mutedColor = a.color(R.color.muted);
     tileColor = a.color(R.color.tile);
     primaryColor = a.color(R.color.primary);
+    onPrimaryColor = a.color(R.color.on_primary);
     selectedColor = a.color(R.color.selected);
     tileOutline =
         new ViewOutlineProvider() {
@@ -389,7 +391,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     GradientDrawable expiryNormalBg, expiryUrgentBg;
     ImageView image;
     TextView badge, caption, fallback, check, expiry;
-    TextView bannerTitle, bannerPolicy, bannerAction;
+    TextView bannerTitle, bannerPolicy, bannerAction, bannerSchedule, bannerSilent;
     Future<?> job;
     Library.Item item;
     Row row;
@@ -433,15 +435,40 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     h.bannerPolicy = Ui.label(a, "", 12, mutedColor);
     h.bannerPolicy.setPadding(0, pad3, 0, 0);
     card.addView(h.bannerPolicy, -1, -2);
-    h.bannerAction = Ui.label(a, "", 13, primaryColor);
+    h.bannerAction = Ui.label(a, "", 13, onPrimaryColor);
     h.bannerAction.setTypeface(HEADING_TYPEFACE);
-    h.bannerAction.setBackground(Ui.shape(selectedColor, badgeRadius));
+    h.bannerAction.setBackground(Ui.shape(primaryColor, badgeRadius));
     h.bannerAction.setPadding(pad12, pad6, pad12, pad6);
+    h.bannerAction.setSingleLine();
+    h.bannerAction.setEllipsize(TextUtils.TruncateAt.END);
     h.bannerAction.setVisibility(View.GONE);
-    h.bannerAction.setOnClickListener(v -> a.promptExpiredTrashNow());
-    var actionParams = new LinearLayout.LayoutParams(-2, -2);
-    actionParams.topMargin = pad8;
-    card.addView(h.bannerAction, actionParams);
+    h.bannerAction.setOnClickListener(v -> a.cleanupExpiredTrashDirect());
+    var cleanupParams = new LinearLayout.LayoutParams(-2, -2);
+    cleanupParams.topMargin = pad8;
+    card.addView(h.bannerAction, cleanupParams);
+    var bannerActions = Ui.row(a);
+    var actionsParams = new LinearLayout.LayoutParams(-1, -2);
+    actionsParams.topMargin = pad8;
+    h.bannerSchedule = Ui.label(a, "Auto-delete", 13, primaryColor);
+    h.bannerSchedule.setTypeface(HEADING_TYPEFACE);
+    h.bannerSchedule.setBackground(Ui.shape(selectedColor, badgeRadius));
+    h.bannerSchedule.setPadding(pad12, pad6, pad12, pad6);
+    h.bannerSchedule.setContentDescription("Change auto-delete schedule");
+    h.bannerSchedule.setTooltipText("Change auto-delete schedule");
+    h.bannerSchedule.setOnClickListener(v -> a.openTrashSchedule());
+    bannerActions.addView(h.bannerSchedule, -2, -2);
+    h.bannerSilent = Ui.label(a, "Enable silent", 13, primaryColor);
+    h.bannerSilent.setTypeface(HEADING_TYPEFACE);
+    h.bannerSilent.setBackground(Ui.shape(selectedColor, badgeRadius));
+    h.bannerSilent.setPadding(pad12, pad6, pad12, pad6);
+    h.bannerSilent.setContentDescription("Allow silent auto-delete and trash");
+    h.bannerSilent.setTooltipText("Allow silent auto-delete and trash");
+    h.bannerSilent.setVisibility(View.GONE);
+    h.bannerSilent.setOnClickListener(v -> a.requestManageMediaAccess());
+    var silentParams = new LinearLayout.LayoutParams(-2, -2);
+    silentParams.setMarginStart(pad8);
+    bannerActions.addView(h.bannerSilent, silentParams);
+    card.addView(bannerActions, actionsParams);
     return h;
   }
 
@@ -451,16 +478,16 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     if (!banner.policy.contentEquals(h.bannerPolicy.getText()))
       h.bannerPolicy.setText(banner.policy);
     if (banner.expiredCount > 0) {
-      String label =
-          banner.expiredCount == 1
-              ? "Clean up 1 expired item"
-              : "Clean up " + banner.expiredCount + " expired items";
+      String sizeNote = banner.expiredSize.isEmpty() ? "" : " (" + banner.expiredSize + ")";
+      String label = "Clean up " + banner.expiredCount + " expired" + sizeNote;
       if (!label.contentEquals(h.bannerAction.getText())) h.bannerAction.setText(label);
       if (h.bannerAction.getVisibility() != View.VISIBLE)
         h.bannerAction.setVisibility(View.VISIBLE);
     } else if (h.bannerAction.getVisibility() != View.GONE) {
       h.bannerAction.setVisibility(View.GONE);
     }
+    int silentVis = banner.showEnableSilent ? View.VISIBLE : View.GONE;
+    if (h.bannerSilent.getVisibility() != silentVis) h.bannerSilent.setVisibility(silentVis);
   }
 
   @Override

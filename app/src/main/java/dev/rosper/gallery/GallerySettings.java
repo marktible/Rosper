@@ -2,9 +2,11 @@ package dev.rosper.gallery;
 
 import android.content.SharedPreferences;
 import android.graphics.Typeface;
+import android.text.format.Formatter;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.*;
+import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatDelegate;
 import androidx.core.widget.NestedScrollView;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
@@ -16,8 +18,14 @@ final class GallerySettings {
   private final MainActivity a;
   private final SharedPreferences prefs;
   private volatile int sizeChoice, zoomChoice;
-  private volatile boolean pinnedScrollbar, motionEnabled;
-  private TextView trashSummaryValue;
+  private volatile boolean pinnedScrollbar, motionEnabled, trashLaunchReminder;
+  private View trashCleanupRow;
+  private TextView trashCleanupValue,
+      trashSummaryValue,
+      trashScheduleValue,
+      trashScheduleSubtitle,
+      trashSilentValue;
+  private AlertDialog scheduleDialog;
   private final SharedPreferences.OnSharedPreferenceChangeListener listener =
       (sharedPreferences, key) -> syncCache();
   private static final String[] SIZES = {"Small", "Standard", "Large"};
@@ -41,6 +49,10 @@ final class GallerySettings {
 
   void close() {
     prefs.unregisterOnSharedPreferenceChangeListener(listener);
+    if (scheduleDialog != null) {
+      scheduleDialog.dismiss();
+      scheduleDialog = null;
+    }
   }
 
   private void syncCache() {
@@ -48,6 +60,7 @@ final class GallerySettings {
     zoomChoice = choice("zoom");
     pinnedScrollbar = prefs.getBoolean("pinnedScrollbar", false);
     motionEnabled = prefs.getBoolean("motion", true);
+    trashLaunchReminder = prefs.getBoolean("trashLaunchReminder", true);
   }
 
   private int choice(String key) {
@@ -85,6 +98,29 @@ final class GallerySettings {
     return TRASH_DAYS[choice("trashAutoDelete", TRASH_DAYS.length, 0)];
   }
 
+  boolean trashLaunchReminder() {
+    return trashLaunchReminder;
+  }
+
+  void showTrashScheduleDialog() {
+    if (scheduleDialog != null) scheduleDialog.dismiss();
+    scheduleDialog =
+        new MaterialAlertDialogBuilder(a)
+            .setTitle("Auto-delete after")
+            .setSingleChoiceItems(
+                TRASH_LABELS,
+                choice("trashAutoDelete", TRASH_LABELS.length, 0),
+                (dialog, index) -> {
+                  prefs.edit().putInt("trashAutoDelete", index).apply();
+                  syncCache();
+                  if (trashScheduleValue != null) trashScheduleValue.setText(TRASH_LABELS[index]);
+                  dialog.dismiss();
+                  a.trashSettingsChanged();
+                })
+            .setOnDismissListener(d -> scheduleDialog = null)
+            .show();
+  }
+
   List<Destination> tabs() {
     var order = new LinkedHashSet<Destination>();
     for (String name : prefs.getString("tabOrder", "").split(",")) {
@@ -120,18 +156,31 @@ final class GallerySettings {
     switchRow(viewer, "Animate transitions", "motion", true);
     if (android.os.Build.VERSION.SDK_INT >= 30) {
       LinearLayout trash = section(list, "Trash");
+      trashCleanupValue = actionRow(trash, "Clean up expired", "", a::cleanupExpiredTrashDirect);
+      trashCleanupRow = (View) trashCleanupValue.getParent();
+      trashCleanupRow.setVisibility(View.GONE);
       trashSummaryValue = actionRow(trash, "View Trash", a.trashSummaryText(), a::openTrash);
-      choiceRow(
-          trash,
-          "Auto-delete after",
-          "trashAutoDelete",
-          TRASH_LABELS,
-          0,
-          index -> a.trashSettingsChanged());
+      addTrashScheduleRow(trash);
+      if (android.os.Build.VERSION.SDK_INT >= 31) {
+        trashSilentValue =
+            actionRow(
+                trash,
+                "Silent auto-delete & trash",
+                a.canManageMediaSilently()
+                    ? "Enabled (no prompts)"
+                    : "Tap to allow Media management",
+                a::requestManageMediaAccess);
+      }
+      switchRow(trash, "Remind on launch", "trashLaunchReminder", true);
       note(
           trash,
-          "When Trash is open, Rosper asks before permanently deleting items older than this."
-              + " Android may also empty its system Trash automatically after 30 days.");
+          android.os.Build.VERSION.SDK_INT >= 31
+              ? "Allow Media management so Rosper can auto-delete expired items, move to Trash,"
+                  + " and restore without system prompts. Android also empties system Trash"
+                  + " automatically after 30 days."
+              : "When Trash is open, Rosper asks before permanently deleting items older than"
+                  + " this. Android may also empty its system Trash automatically after 30 days.");
+      refreshTrashSummary();
     }
     LinearLayout home = section(list, "Home tabs");
     tabRows(home);
@@ -203,8 +252,59 @@ final class GallerySettings {
     return group;
   }
 
+  private void addTrashScheduleRow(LinearLayout group) {
+    var row = Ui.row(a);
+    Ui.pad(row, 16, 12, 16, 12);
+    row.setMinimumHeight(a.dp(58));
+    var labels = Ui.column(a);
+    labels.setOnClickListener(v -> showTrashScheduleDialog());
+    labels.setFocusable(false);
+    labels.addView(Ui.label(a, "Auto-delete after", 16, a.color(R.color.ink)));
+    trashScheduleSubtitle = Ui.label(a, "", 12, a.color(R.color.muted));
+    Ui.pad(trashScheduleSubtitle, 0, 3, 8, 0);
+    trashScheduleSubtitle.setVisibility(View.GONE);
+    labels.addView(trashScheduleSubtitle);
+    row.addView(labels, Ui.weight());
+    int initial = choice("trashAutoDelete", TRASH_LABELS.length, 0);
+    trashScheduleValue = Ui.label(a, TRASH_LABELS[initial], 14, a.color(R.color.primary));
+    row.addView(trashScheduleValue);
+    var attr = new android.util.TypedValue();
+    a.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, attr, true);
+    row.setBackgroundResource(attr.resourceId);
+    row.setFocusable(true);
+    row.setOnClickListener(v -> showTrashScheduleDialog());
+    group.addView(row, -1, -2);
+  }
+
   void refreshTrashSummary() {
+    TrashRetention.Summary summary = a.trashSummary();
     if (trashSummaryValue != null) trashSummaryValue.setText(a.trashSummaryText());
+    if (trashCleanupRow != null && trashCleanupValue != null) {
+      if (summary.expiredStacks() > 0) {
+        int n = summary.expiredStacks();
+        String size = Formatter.formatShortFileSize(a, summary.expiredBytes());
+        trashCleanupValue.setText(n + (n == 1 ? " item · " : " items · ") + size);
+        trashCleanupRow.setVisibility(View.VISIBLE);
+      } else {
+        trashCleanupRow.setVisibility(View.GONE);
+      }
+    }
+    if (trashScheduleValue != null) {
+      trashScheduleValue.setText(TRASH_LABELS[choice("trashAutoDelete", TRASH_LABELS.length, 0)]);
+    }
+    if (trashScheduleSubtitle != null) {
+      String subtitle = a.trashScheduleSubtitle(summary);
+      if (subtitle.isEmpty()) {
+        trashScheduleSubtitle.setVisibility(View.GONE);
+      } else {
+        trashScheduleSubtitle.setText(subtitle);
+        trashScheduleSubtitle.setVisibility(View.VISIBLE);
+      }
+    }
+    if (trashSilentValue != null) {
+      trashSilentValue.setText(
+          a.canManageMediaSilently() ? "Enabled (no prompts)" : "Tap to allow Media management");
+    }
   }
 
   private TextView actionRow(LinearLayout group, String name, String initialValue, Runnable click) {
