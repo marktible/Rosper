@@ -17,6 +17,7 @@ final class GallerySettings {
   private final SharedPreferences prefs;
   private volatile int sizeChoice, zoomChoice;
   private volatile boolean pinnedScrollbar, motionEnabled;
+  private TextView trashSummaryValue;
   private final SharedPreferences.OnSharedPreferenceChangeListener listener =
       (sharedPreferences, key) -> syncCache();
   private static final String[] SIZES = {"Small", "Standard", "Large"};
@@ -119,6 +120,7 @@ final class GallerySettings {
     switchRow(viewer, "Animate transitions", "motion", true);
     if (android.os.Build.VERSION.SDK_INT >= 30) {
       LinearLayout trash = section(list, "Trash");
+      trashSummaryValue = actionRow(trash, "View Trash", a.trashSummaryText(), a::openTrash);
       choiceRow(
           trash,
           "Auto-delete after",
@@ -129,7 +131,7 @@ final class GallerySettings {
       note(
           trash,
           "When Trash is open, Rosper asks before permanently deleting items older than this."
-              + " Android may also empty its system Trash automatically.");
+              + " Android may also empty its system Trash automatically after 30 days.");
     }
     LinearLayout home = section(list, "Home tabs");
     tabRows(home);
@@ -199,6 +201,26 @@ final class GallerySettings {
     group.setClipToOutline(true);
     list.addView(group, -1, -2);
     return group;
+  }
+
+  void refreshTrashSummary() {
+    if (trashSummaryValue != null) trashSummaryValue.setText(a.trashSummaryText());
+  }
+
+  private TextView actionRow(LinearLayout group, String name, String initialValue, Runnable click) {
+    var row = Ui.row(a);
+    Ui.pad(row, 16, 12, 16, 12);
+    row.setMinimumHeight(a.dp(58));
+    row.addView(Ui.label(a, name, 16, a.color(R.color.ink)), Ui.weight());
+    var value = Ui.label(a, initialValue, 14, a.color(R.color.primary));
+    row.addView(value);
+    var attr = new android.util.TypedValue();
+    a.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, attr, true);
+    row.setBackgroundResource(attr.resourceId);
+    row.setFocusable(true);
+    row.setOnClickListener(v -> click.run());
+    group.addView(row, -1, -2);
+    return value;
   }
 
   private void choiceRow(

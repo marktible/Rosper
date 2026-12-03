@@ -27,6 +27,7 @@ import androidx.media3.ui.PlayerControlView;
 import androidx.media3.ui.PlayerView;
 import com.google.android.material.bottomsheet.BottomSheetDialog;
 import com.google.android.material.button.MaterialButton;
+import com.google.android.material.color.MaterialColors;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -133,6 +134,7 @@ final class Viewer {
   private final Choreographer choreographer = Choreographer.getInstance();
   private Choreographer.FrameCallback pendingFrameCallback;
   private volatile boolean paused;
+  private boolean lifecyclePaused, dialogPaused;
   private boolean embedded, motionPlaying, resumePlayer, animationFinished;
   private ExoPlayer player;
   private final Player.Listener playerListener =
@@ -265,6 +267,19 @@ final class Viewer {
     int ink = a.color(R.color.ink);
     restoreButton = Ui.button(a, "Restore", () -> a.restore(item()));
     trashDeleteButton = Ui.button(a, "Delete permanently", () -> a.delete(stack, item()));
+    int errorColor = MaterialColors.getColor(a, androidx.appcompat.R.attr.colorError, 0xFFB3261E);
+    int errorContainer =
+        MaterialColors.getColor(
+            a, com.google.android.material.R.attr.colorErrorContainer, a.color(R.color.tile));
+    int onErrorContainer =
+        MaterialColors.getColor(
+            a, com.google.android.material.R.attr.colorOnErrorContainer, errorColor);
+    trashDeleteButton.setBackgroundTintList(ColorStateList.valueOf(errorContainer));
+    trashDeleteButton.setTextColor(onErrorContainer);
+    trashDeleteButton.setStrokeColor(ColorStateList.valueOf(errorColor));
+    trashDeleteButton.setStrokeWidth(Math.max(1, a.dp(1)));
+    LinearLayout.LayoutParams trashDeleteParams = new LinearLayout.LayoutParams(-2, -2);
+    trashDeleteParams.setMarginStart(dp10);
     favoriteButton =
         Ui.icon(
             a,
@@ -290,7 +305,7 @@ final class Viewer {
     deleteButton =
         Ui.icon(a, R.drawable.ic_delete, "Move to Trash", ink, () -> a.delete(stack, item()));
     actions.addView(restoreButton);
-    actions.addView(trashDeleteButton);
+    actions.addView(trashDeleteButton, trashDeleteParams);
     actions.addView(favoriteButton, a.dp(58), a.dp(48));
     actions.addView(motionButton);
     actions.addView(shareButton, a.dp(48), a.dp(48));
@@ -476,12 +491,150 @@ final class Viewer {
         .show();
   }
 
+  Library.Stack currentStack() {
+    return stack;
+  }
+
   Library.Item item() {
     return stack.members().get(member);
   }
 
   boolean containsAny(Set<Uri> removed) {
-    return stack.members().stream().anyMatch(item -> removed.contains(item.uri()));
+    for (var i : stack.allItems()) {
+      if (removed.contains(i.uri())) return true;
+    }
+    return false;
+  }
+
+  void onItemsRemoved(Set<Uri> removed, Library.Stack replacement, Runnable onClosed) {
+    if (closed || removed == null || removed.isEmpty()) return;
+    for (var key : nearby.snapshot().keySet()) {
+      if (removed.contains(key.uri())) nearby.remove(key);
+    }
+    var it = pendingPreloads.entrySet().iterator();
+    while (it.hasNext()) {
+      var entry = it.next();
+      if (removed.contains(entry.getKey().uri())) {
+        entry.getValue().cancel(false);
+        it.remove();
+      }
+    }
+    if (!containsAny(removed)) {
+      leftItem = adjacentItem(-1);
+      rightItem = adjacentItem(1);
+      swipe.invalidatePreview();
+      if (!opening && !closing) warmNeighbors();
+      return;
+    }
+    if (replacement != null && !replacement.members().isEmpty()) {
+      Library.Item previousItem = item();
+      int previousIndex = member;
+      boolean wasMotion = motionPlaying;
+      stack = replacement;
+      int keptIndex = -1;
+      var members = replacement.members();
+      for (int i = 0; i < members.size(); i++) {
+        if (members.get(i).uri().equals(previousItem.uri())) {
+          keptIndex = i;
+          break;
+        }
+      }
+      boolean motionRemoved =
+          wasMotion && (replacement.motion() == null || removed.contains(previousItem.uri()));
+      if (keptIndex >= 0 && !motionRemoved) {
+        member = keptIndex;
+        currentItem = item();
+        leftItem = adjacentItem(-1);
+        rightItem = adjacentItem(1);
+        burst.show(stack.members(), member);
+        caption.setText(captionFor(item()));
+        controls();
+        swipe.invalidatePreview();
+        if (!opening && !closing) warmNeighbors();
+      } else {
+        member = Math.min(previousIndex, members.size() - 1);
+        show();
+        swipe.invalidatePreview();
+      }
+      return;
+    }
+    dismissAfterRemoval(onClosed);
+  }
+
+  private void dismissAfterRemoval(Runnable onClosed) {
+    if (closed) return;
+    closing = true;
+    updatePaused();
+    if (transition != null) {
+      transition.cancel();
+      transition = null;
+      setChromeHardwareLayer(false);
+    }
+    if (exit != null) {
+      exit.removeAllListeners();
+      exit.cancel();
+      exit = null;
+      setChromeHardwareLayer(false);
+      setSwipeHardwareLayer(false);
+    }
+    swipe.stopMotion();
+    image.stopMotion();
+    if (videoZoom != null) videoZoom.stopMotion();
+    detailRequest++;
+    detailScheduled = false;
+    main.removeCallbacks(loadDetail);
+    cancelPendingFrame();
+    bar.animate().cancel();
+    bottom.animate().cancel();
+    int duration = a.settings.duration(160);
+    if (duration == 0) {
+      setChromeHardwareLayer(false);
+      setSwipeHardwareLayer(false);
+      onClosed.run();
+      return;
+    }
+    a.showLibraryBehindViewer(true);
+    boolean videoSurface =
+        video != null
+            && video.getVisibility() == View.VISIBLE
+            && video.getVideoSurfaceView() instanceof SurfaceView;
+    float background = backdrop.getAlpha() / 255f;
+    float chrome = bar.getVisibility() == View.VISIBLE ? bar.getAlpha() : 0f;
+    if (chrome > 0f) setChromeHardwareLayer(true);
+    if (!videoSurface) setSwipeHardwareLayer(true);
+    exit = ValueAnimator.ofFloat(0f, 1f);
+    exit.setDuration(duration);
+    exit.setInterpolator(EXIT_INTERPOLATOR);
+    exit.addUpdateListener(
+        animation -> {
+          float t = (float) animation.getAnimatedValue(), remaining = 1f - t;
+          float scale = videoSurface ? Math.max(.001f, remaining) : 1f - .12f * t;
+          swipe.setScaleX(scale);
+          swipe.setScaleY(scale);
+          if (!videoSurface) swipe.setAlpha(remaining);
+          backdrop.setAlpha(Math.round(255 * background * remaining));
+          transitionChrome(chrome * remaining);
+        });
+    exit.addListener(
+        new AnimatorListenerAdapter() {
+          private boolean canceled;
+
+          @Override
+          public void onAnimationCancel(Animator animation) {
+            canceled = true;
+            setChromeHardwareLayer(false);
+            setSwipeHardwareLayer(false);
+          }
+
+          @Override
+          public void onAnimationEnd(Animator animation) {
+            exit = null;
+            setChromeHardwareLayer(false);
+            setSwipeHardwareLayer(false);
+            if (!canceled) onClosed.run();
+          }
+        });
+    exit.start();
   }
 
   private Bitmap previewFor(Library.Item item) {
@@ -913,6 +1066,7 @@ final class Viewer {
 
   private void probeMotionPhoto(Library.Item item, int token, CachedEntry entry) {
     if (closed
+        || a.inTrash()
         || metadata.isShutdown()
         || item.jxl()
         || !(item.mime().equals("image/jpeg")
@@ -948,6 +1102,20 @@ final class Viewer {
         });
   }
 
+  private String captionFor(Library.Item item) {
+    if (a.inTrash()) {
+      String expiry = a.trashExpiryLabel(item);
+      String album = Library.album(item);
+      StringBuilder text = new StringBuilder("In Trash");
+      if (expiry != null && !expiry.isEmpty()) text.append(" · ").append(expiry);
+      if (!album.isEmpty()) text.append(" · ").append(album);
+      return text.toString();
+    }
+    return stack.members().size() > 1
+        ? "Burst · " + (member + 1) + " of " + stack.members().size()
+        : Library.album(item);
+  }
+
   void show() {
     show(null);
   }
@@ -961,10 +1129,7 @@ final class Viewer {
     if (!opening) warmNeighbors();
     burst.show(stack.members(), member);
     name.setText(item.name());
-    caption.setText(
-        stack.members().size() > 1
-            ? "Burst · " + (member + 1) + " of " + stack.members().size()
-            : Library.album(item));
+    caption.setText(captionFor(item));
     controls();
     if (item.video()) {
       play(item, false);
@@ -1089,7 +1254,7 @@ final class Viewer {
                             still.getBitmap(), cacheFullRes, sourceWidth, sourceHeight, hasGainmap);
                     nearby.put(item, storedEntry);
                   }
-                  if (usingRawPreview) caption.setText("Embedded RAW preview");
+                  if (usingRawPreview && !a.inTrash()) caption.setText("Embedded RAW preview");
                   boolean needsHdr =
                       (info != null && info.optString("space").startsWith("BT2020")) || hasGainmap;
                   updateColorMode(
@@ -1432,27 +1597,42 @@ final class Viewer {
     clearStage(keepImage);
   }
 
-  void pause() {
-    paused = true;
-    animationEpoch++;
-    cancelPendingFrame();
-    nextFrameDeadline = 0L;
-    if (drawable instanceof Animatable anim) anim.stop();
-    if (player != null && video != null) {
-      resumePlayer = player.getPlayWhenReady();
-      player.pause();
+  private void updatePaused() {
+    boolean shouldPause = lifecyclePaused || dialogPaused || closing || closed;
+    if (shouldPause == paused) return;
+    paused = shouldPause;
+    if (paused) {
+      animationEpoch++;
+      cancelPendingFrame();
+      nextFrameDeadline = 0L;
+      if (drawable instanceof Animatable anim) anim.stop();
+      if (player != null && video != null) {
+        resumePlayer = player.getPlayWhenReady();
+        player.pause();
+      }
+    } else {
+      if (player != null && video != null && resumePlayer) player.play();
+      if (!opening) {
+        if (drawable instanceof Animatable anim) anim.start();
+        nextFrameDeadline = 0L;
+        scheduleFrame();
+      }
     }
   }
 
+  void pause() {
+    lifecyclePaused = true;
+    updatePaused();
+  }
+
   void resume() {
-    if (!paused) return;
-    paused = false;
-    if (player != null && video != null && resumePlayer) player.play();
-    if (!opening) {
-      if (drawable instanceof Animatable anim) anim.start();
-      nextFrameDeadline = 0L;
-      scheduleFrame();
-    }
+    lifecyclePaused = false;
+    updatePaused();
+  }
+
+  void setDialogPaused(boolean dialogOpen) {
+    dialogPaused = dialogOpen;
+    updatePaused();
   }
 
   void close() {
@@ -1484,8 +1664,31 @@ final class Viewer {
     dialog.setContentView(scroll);
     TextView title = Ui.label(a, "File details", 26, a.color(R.color.ink));
     list.addView(title);
+    boolean inTrash = a.inTrash();
     field(list, "Name", selected.name());
-    field(list, "Album", Library.album(selected));
+    if (inTrash) {
+      field(list, "Status", "In Trash");
+      String album = Library.album(selected);
+      if (!album.isEmpty()) field(list, "Original album", album);
+      long trashedAt = a.trashSeenAt(selected);
+      if (trashedAt > 0)
+        field(list, "Trashed", DateFormat.getDateTimeInstance().format(new Date(trashedAt)));
+      long expiresAt = a.trashExpiresAt(selected);
+      String expiryLabel = a.trashExpiryLabel(selected);
+      if (expiresAt > 0) {
+        String dateText = DateFormat.getDateTimeInstance().format(new Date(expiresAt));
+        field(
+            list,
+            "Expires",
+            expiryLabel != null && !expiryLabel.isEmpty()
+                ? expiryLabel + " (" + dateText + ")"
+                : dateText);
+      } else if (expiryLabel != null && !expiryLabel.isEmpty()) {
+        field(list, "Expires", expiryLabel);
+      }
+    } else {
+      field(list, "Album", Library.album(selected));
+    }
     if (selected.size() > 0) field(list, "File size", Formatter.formatFileSize(a, selected.size()));
     if (selected.time() > 0)
       field(list, "Date", DateFormat.getDateTimeInstance().format(new Date(selected.time())));

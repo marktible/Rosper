@@ -9,6 +9,7 @@ import android.net.Uri;
 import android.os.*;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
+import android.text.format.Formatter;
 import android.view.*;
 import android.view.animation.Interpolator;
 import android.view.animation.PathInterpolator;
@@ -22,6 +23,7 @@ import androidx.viewpager2.widget.ViewPager2;
 import com.google.android.material.appbar.AppBarLayout;
 import com.google.android.material.bottomnavigation.BottomNavigationView;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import com.google.android.material.snackbar.Snackbar;
 import java.util.*;
 import java.util.concurrent.*;
 
@@ -59,14 +61,21 @@ public final class MainActivity extends AppCompatActivity {
   private final LinkedHashMap<Uri, Library.Item> selection = new LinkedHashMap<>();
   private Set<String> restoreSelection = new HashSet<>();
   private LinearLayout libraryBar, selectionBar;
-  private TextView selectionCount;
+  private TextView selectionCount, selectionSelectAll;
   private View selectionFavorite, selectionShare, selectionRestore;
-  private ImageButton selectionDelete, trashDeleteAll;
+  private ImageButton selectionDelete, trashRestoreAll, trashDeleteAll;
   private AppBarLayout header;
   private final ArrayList<Uri> pendingBatch = new ArrayList<>();
+  private final ArrayList<Uri> pendingTrashTargets = new ArrayList<>();
+  private final ArrayList<Uri> pendingDirectDeletes = new ArrayList<>();
+  private int pendingActionCount;
   private final ArrayDeque<Uri> remainingDeletes = new ArrayDeque<>();
   private boolean resolvingTrash, autoDeleteShowing;
   private final Set<String> autoDeleteDeferred = new HashSet<>();
+  private final Map<String, Long> trashSeenCache = new HashMap<>();
+  private String lastLoadedTrashSeenRaw;
+  private SharedPreferences trashPrefs;
+  private Snackbar activeSnackbar;
   private static final long DAY_MILLIS = 24L * 60 * 60 * 1000;
   private static final String TRASH_PREFS = "trash", TRASH_SEEN = "seen";
   private static final Interpolator ALBUM_INTERPOLATOR = new PathInterpolator(.22f, 0f, .20f, 1f);
@@ -116,6 +125,13 @@ public final class MainActivity extends AppCompatActivity {
       if (savedSelection != null) restoreSelection.addAll(savedSelection);
       var batch = state.<Uri>getParcelableArrayList("batch");
       if (batch != null) pendingBatch.addAll(batch);
+      var targets = state.<Uri>getParcelableArrayList("trashTargets");
+      if (targets != null) pendingTrashTargets.addAll(targets);
+      var direct = state.<Uri>getParcelableArrayList("directDeletes");
+      if (direct != null) pendingDirectDeletes.addAll(direct);
+      pendingActionCount = state.getInt("actionCount", 0);
+      var deferred = state.getStringArrayList("autoDeleteDeferred");
+      if (deferred != null) autoDeleteDeferred.addAll(deferred);
       var queue = state.<Uri>getParcelableArrayList("deleteQueue");
       if (queue != null) remainingDeletes.addAll(queue);
       tab = Destination.fromId(state.getInt("tab", R.id.photos));
@@ -128,6 +144,7 @@ public final class MainActivity extends AppCompatActivity {
       pendingExport = state.getString("export");
       if (state.getString("delete") != null) pendingDelete = Uri.parse(state.getString("delete"));
     }
+    trashPrefs = getSharedPreferences(TRASH_PREFS, 0);
     favorites =
         new HashSet<>(getSharedPreferences("library", 0).getStringSet("favorites", Set.of()));
     images = new Images(this);
@@ -209,6 +226,19 @@ public final class MainActivity extends AppCompatActivity {
         dp(48));
     selectionCount = Ui.label(this, "", 17, color(R.color.ink));
     selectionBar.addView(selectionCount, Ui.weight());
+    selectionSelectAll = Ui.label(this, "All", 14, color(R.color.primary));
+    selectionSelectAll.setTypeface(
+        android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+    selectionSelectAll.setGravity(Gravity.CENTER);
+    Ui.pad(selectionSelectAll, 12, 0, 12, 0);
+    var selectAllAttr = new android.util.TypedValue();
+    getTheme()
+        .resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, selectAllAttr, true);
+    selectionSelectAll.setBackgroundResource(selectAllAttr.resourceId);
+    selectionSelectAll.setContentDescription("Select all items");
+    selectionSelectAll.setTooltipText("Select all items");
+    selectionSelectAll.setOnClickListener(v -> toggleSelectAll());
+    selectionBar.addView(selectionSelectAll, -2, dp(48));
     selectionFavorite =
         Ui.icon(
             this,
@@ -231,7 +261,10 @@ public final class MainActivity extends AppCompatActivity {
             R.drawable.ic_restore,
             "Restore",
             color(R.color.ink),
-            () -> trashRequest(List.copyOf(selection.keySet()), RESTORE_TRASH));
+            () -> {
+              var uris = List.copyOf(selection.keySet());
+              trashRequest(uris, uris, uris.size(), RESTORE_TRASH);
+            });
     selectionBar.addView(selectionRestore, dp(48), dp(48));
     selectionDelete =
         Ui.icon(this, R.drawable.ic_delete, "Delete", color(R.color.ink), this::deleteSelection);
@@ -262,6 +295,14 @@ public final class MainActivity extends AppCompatActivity {
     count = Ui.label(this, "", 12, color(R.color.muted));
     Ui.pad(count, 4, 0, 6, 0);
     libraryBar.addView(count);
+    trashRestoreAll =
+        Ui.icon(
+            this,
+            R.drawable.ic_restore,
+            "Restore all from Trash",
+            color(R.color.ink),
+            this::restoreAllFromTrash);
+    libraryBar.addView(trashRestoreAll, dp(48), dp(48));
     trashDeleteAll =
         Ui.icon(
             this,
@@ -576,12 +617,25 @@ public final class MainActivity extends AppCompatActivity {
     scrollHandle.attach(active.timeline);
     updateSelectionBar();
     updateTrashActions();
+    settings.refreshTrashSummary();
     prefetchTiles(active.timeline);
   }
 
+  void openTrash() {
+    selectTab(Destination.TRASH);
+  }
+
+  String trashSummaryText() {
+    if (trashed.isEmpty()) return "Empty";
+    int n = trashed.size();
+    String size = Formatter.formatShortFileSize(this, Library.totalSizeBytes(trashed));
+    return n + (n == 1 ? " item · " : " items · ") + size;
+  }
+
   private void updateTrashActions() {
-    trashDeleteAll.setVisibility(
-        tab == Destination.TRASH && !trashed.isEmpty() ? View.VISIBLE : View.GONE);
+    int vis = tab == Destination.TRASH && !trashed.isEmpty() ? View.VISIBLE : View.GONE;
+    trashRestoreAll.setVisibility(vis);
+    trashDeleteAll.setVisibility(vis);
   }
 
   private final class LibraryPage {
@@ -595,7 +649,8 @@ public final class MainActivity extends AppCompatActivity {
     List<Library.Stack> visible = List.of();
     private List<Library.Stack> renderedTrash;
     private boolean renderedTrashLoaded;
-    private int renderedTrashColumns = -1;
+    private int renderedTrashColumns = -1, renderedTrashDays = -1;
+    private String renderedTrashSeen;
     int total;
 
     LibraryPage(Destination destination) {
@@ -628,15 +683,21 @@ public final class MainActivity extends AppCompatActivity {
       if (timeline == null) return;
       boolean albums = albums();
       if (destination == Destination.TRASH) {
+        ensureTrashSeenLoaded();
         int cols = settings.columns(getResources().getConfiguration().screenWidthDp, false);
+        int days = settings.trashDays();
         if (renderedTrash == trashed
             && renderedTrashLoaded == loaded
-            && renderedTrashColumns == cols) {
+            && renderedTrashColumns == cols
+            && renderedTrashDays == days
+            && Objects.equals(renderedTrashSeen, lastLoadedTrashSeenRaw)) {
           return;
         }
         renderedTrash = trashed;
         renderedTrashLoaded = loaded;
         renderedTrashColumns = cols;
+        renderedTrashDays = days;
+        renderedTrashSeen = lastLoadedTrashSeenRaw;
       }
       List<Library.Stack> shown = new ArrayList<>();
       positions.clear();
@@ -653,7 +714,9 @@ public final class MainActivity extends AppCompatActivity {
         shown.add(stack);
       }
       visible = shown;
-      total = timeline.show(shown, albums);
+      boolean isTrashPage = destination == Destination.TRASH;
+      Timeline.TrashBanner banner = isTrashPage && !shown.isEmpty() ? buildTrashBanner(shown) : null;
+      total = timeline.show(shown, albums, isTrashPage, banner);
       int emptyVis = total == 0 ? View.VISIBLE : View.GONE;
       if (empty.getVisibility() != emptyVis) empty.setVisibility(emptyVis);
       if (empty.getChildCount() > 0) empty.removeAllViews();
@@ -850,12 +913,41 @@ public final class MainActivity extends AppCompatActivity {
     super.onActivityResult(code, result, data);
     if (code == BATCH_DELETE || code == MOVE_TO_TRASH || code == RESTORE_TRASH) {
       var batch = List.copyOf(pendingBatch);
+      var targets = List.copyOf(pendingTrashTargets);
+      var directFollowUp = List.copyOf(pendingDirectDeletes);
+      int itemCount = pendingActionCount > 0 ? pendingActionCount : batch.size();
       pendingBatch.clear();
+      pendingTrashTargets.clear();
+      pendingDirectDeletes.clear();
+      pendingActionCount = 0;
       if (result == RESULT_OK && !batch.isEmpty()) {
-        if (code == BATCH_DELETE) deleted(batch);
-        else {
+        if (code == BATCH_DELETE) {
+          deleted(batch, itemCount);
+        } else {
+          images.evict(batch, false);
           removeFromCurrentPage(batch);
-          toast(code == MOVE_TO_TRASH ? "Moved to Trash" : "Restored from Trash");
+          if (code == MOVE_TO_TRASH) {
+            if (!directFollowUp.isEmpty()) {
+              remainingDeletes.addAll(directFollowUp);
+              nextDelete();
+            }
+            String label =
+                itemCount == 1 ? "Moved to Trash" : "Moved " + itemCount + " items to Trash";
+            if (!targets.isEmpty()) {
+              snackbar(
+                  label,
+                  "Undo",
+                  () -> trashRequest(targets, targets, itemCount, RESTORE_TRASH));
+            } else {
+              snackbar(label, null, null);
+            }
+          } else {
+            String label =
+                itemCount == 1
+                    ? "Restored from Trash"
+                    : "Restored " + itemCount + " items from Trash";
+            snackbar(label, null, null);
+          }
         }
       } else if (code == BATCH_DELETE) {
         for (Uri uri : batch) autoDeleteDeferred.add(uri.toString());
@@ -934,6 +1026,7 @@ public final class MainActivity extends AppCompatActivity {
             if (token != generation) return;
             List<Library.Stack> result = Library.load(this);
             List<Library.Stack> trash = Library.trashed(this);
+            TrashSeenSync seenSync = syncTrashSeenBackground(trash);
             main.post(
                 () -> {
                   if (isDestroyed() || token != generation) return;
@@ -941,7 +1034,7 @@ public final class MainActivity extends AppCompatActivity {
                   loadError = null;
                   stacks = result;
                   trashed = trash;
-                  updateTrashSeen(trash);
+                  applyTrashSeenSync(seenSync);
                   List<Library.Stack> current = inTrash() ? trash : result;
                   if (!selection.isEmpty() || !restoreSelection.isEmpty()) {
                     Set<Uri> present = new HashSet<>();
@@ -1116,6 +1209,16 @@ public final class MainActivity extends AppCompatActivity {
     if (entering) search.finishEditing();
     search.setEnabled(!selecting);
     selectionCount.setText(selection.size() + " selected");
+    var page = activePage();
+    boolean canSelectAll = page.timeline != null && !page.albums() && !page.visible.isEmpty();
+    selectionSelectAll.setVisibility(canSelectAll ? View.VISIBLE : View.GONE);
+    if (canSelectAll) {
+      boolean allSelected = isAllSelected(page);
+      selectionSelectAll.setText(allSelected ? "None" : "All");
+      String selectLabel = allSelected ? "Deselect all items" : "Select all items";
+      selectionSelectAll.setContentDescription(selectLabel);
+      selectionSelectAll.setTooltipText(selectLabel);
+    }
     boolean trash = inTrash();
     selectionFavorite.setVisibility(trash ? View.GONE : View.VISIBLE);
     selectionShare.setVisibility(trash ? View.GONE : View.VISIBLE);
@@ -1133,6 +1236,29 @@ public final class MainActivity extends AppCompatActivity {
     selectionDelete.setContentDescription(action);
     selectionDelete.setTooltipText(action);
     pager.setUserInputEnabled(!selecting);
+  }
+
+  private boolean isAllSelected(LibraryPage page) {
+    if (page.visible.isEmpty() || selection.size() < page.visible.size()) return false;
+    for (var stack : page.visible) {
+      if (!selection.containsKey(stack.cover().uri())) return false;
+    }
+    return true;
+  }
+
+  private void toggleSelectAll() {
+    var page = activePage();
+    if (page.timeline == null || page.albums() || page.visible.isEmpty()) return;
+    if (isAllSelected(page)) {
+      clearSelection();
+      return;
+    }
+    for (var stack : page.visible) {
+      var cover = stack.cover();
+      selection.put(cover.uri(), cover);
+    }
+    updateSelectionBar();
+    page.timeline.updateSelection();
   }
 
   private void clearSelection() {
@@ -1200,15 +1326,30 @@ public final class MainActivity extends AppCompatActivity {
 
   private void deleteSelection() {
     if (!selecting()) return;
-    var choices = new LinkedHashMap<Uri, Library.Item>();
+    boolean trash = inTrash();
+    var burstChoices = new LinkedHashMap<Uri, Library.Item>();
+    boolean hasBurst = false;
     for (var item : selection.values()) {
       Library.Stack stack = visibleStack(item);
+      if (stack != null && stack.members().size() > 1) hasBurst = true;
       for (var frame : stack == null ? List.of(item) : stack.members())
-        choices.putIfAbsent(frame.uri(), frame);
+        burstChoices.putIfAbsent(frame.uri(), frame);
     }
-    var items = List.copyOf(choices.values());
-    if (items.size() > selection.size()) chooseBurstFrames(items, selection.keySet());
-    else removeItems(items);
+    if (hasBurst && !trash && burstChoices.size() > selection.size()) {
+      chooseBurstFrames(List.copyOf(burstChoices.values()), selection.keySet());
+      return;
+    }
+    var items = new LinkedHashMap<Uri, Library.Item>();
+    for (var item : selection.values()) {
+      Library.Stack stack = visibleStack(item);
+      if (stack == null) {
+        items.putIfAbsent(item.uri(), item);
+      } else {
+        for (var member : trash ? stack.members() : stack.allItems())
+          items.putIfAbsent(member.uri(), member);
+      }
+    }
+    removeItems(List.copyOf(items.values()));
   }
 
   private Library.Stack visibleStack(Library.Item item) {
@@ -1229,11 +1370,17 @@ public final class MainActivity extends AppCompatActivity {
             .setPositiveButton(
                 "Continue",
                 (d, w) -> {
-                  var chosen = new ArrayList<Library.Item>();
+                  var chosen = new LinkedHashMap<Uri, Library.Item>();
                   var list = ((AlertDialog) d).getListView();
-                  for (int i = 0; i < items.size(); i++)
-                    if (list.isItemChecked(i)) chosen.add(items.get(i));
-                  if (!chosen.isEmpty()) removeItems(chosen);
+                  for (int i = 0; i < items.size(); i++) {
+                    if (!list.isItemChecked(i)) continue;
+                    var item = items.get(i);
+                    chosen.putIfAbsent(item.uri(), item);
+                    Library.Stack stack = visibleStack(item);
+                    if (stack != null && stack.motion() != null)
+                      chosen.putIfAbsent(stack.motion().uri(), stack.motion());
+                  }
+                  if (!chosen.isEmpty()) removeItems(List.copyOf(chosen.values()));
                 })
             .create();
     dialog.setOnShowListener(
@@ -1250,6 +1397,11 @@ public final class MainActivity extends AppCompatActivity {
               });
           updateBurstChoices(dialog);
         });
+    dialog.setOnDismissListener(
+        d -> {
+          if (viewer != null) viewer.setDialogPaused(false);
+        });
+    if (viewer != null) viewer.setDialogPaused(true);
     dialog.show();
   }
 
@@ -1264,7 +1416,44 @@ public final class MainActivity extends AppCompatActivity {
 
   void trashSettingsChanged() {
     autoDeleteDeferred.clear();
+    pages.get(Destination.TRASH).render();
+    settings.refreshTrashSummary();
     main.post(this::maybeAutoDeleteTrash);
+  }
+
+  void promptExpiredTrashNow() {
+    autoDeleteDeferred.clear();
+    maybeAutoDeleteTrash();
+  }
+
+  private void restoreAllFromTrash() {
+    if (!inTrash()
+        || viewer != null
+        || trashed.isEmpty()
+        || resolvingTrash
+        || !pendingBatch.isEmpty()) return;
+    var uris = new LinkedHashSet<Uri>();
+    for (var stack : trashed)
+      for (var item : stack.allItems()) uris.add(item.uri());
+    if (uris.isEmpty()) return;
+    int count = uris.size();
+    String size = Formatter.formatShortFileSize(this, Library.totalSizeBytes(trashed));
+    new MaterialAlertDialogBuilder(this)
+        .setTitle("Restore all from Trash?")
+        .setMessage(
+            "Restore "
+                + count
+                + (count == 1 ? " item (" : " items (")
+                + size
+                + ") back to your library?")
+        .setNegativeButton("Cancel", null)
+        .setPositiveButton(
+            "Restore all",
+            (dialog, which) -> {
+              var list = List.copyOf(uris);
+              trashRequest(list, list, list.size(), RESTORE_TRASH);
+            })
+        .show();
   }
 
   private void deleteAllFromTrash() {
@@ -1275,49 +1464,57 @@ public final class MainActivity extends AppCompatActivity {
         || !pendingBatch.isEmpty()) return;
     var uris = new LinkedHashSet<Uri>();
     for (var stack : trashed)
-      for (var item : stack.members()) uris.add(item.uri());
+      for (var item : stack.allItems()) uris.add(item.uri());
     if (uris.isEmpty()) return;
     int count = uris.size();
+    String size = Formatter.formatShortFileSize(this, Library.totalSizeBytes(trashed));
     new MaterialAlertDialogBuilder(this)
         .setTitle("Delete all from Trash?")
         .setMessage(
             "Permanently delete "
                 + count
                 + (count == 1
-                    ? " item? This cannot be undone."
-                    : " items? This cannot be undone."))
+                    ? " item (" + size + ")? This cannot be undone."
+                    : " items (" + size + ")? This cannot be undone."))
         .setNegativeButton("Cancel", null)
         .setPositiveButton(
-            "Delete all", (dialog, which) -> trashRequest(List.copyOf(uris), BATCH_DELETE))
+            "Delete all",
+            (dialog, which) -> {
+              var list = List.copyOf(uris);
+              trashRequest(list, list, list.size(), BATCH_DELETE);
+            })
         .show();
   }
 
-  private org.json.JSONObject trashSeen() {
-    try {
-      return new org.json.JSONObject(
-          getSharedPreferences(TRASH_PREFS, 0).getString(TRASH_SEEN, "{}"));
-    } catch (org.json.JSONException e) {
-      return new org.json.JSONObject();
-    }
-  }
+  private record TrashSeenSync(String raw, Map<String, Long> map) {}
 
-  private void updateTrashSeen(List<Library.Stack> trash) {
-    var seen = trashSeen();
+  private TrashSeenSync syncTrashSeenBackground(List<Library.Stack> trash) {
+    String existingRaw = trashPrefs.getString(TRASH_SEEN, "{}");
+    org.json.JSONObject seen;
+    try {
+      seen = new org.json.JSONObject(existingRaw);
+    } catch (org.json.JSONException e) {
+      seen = new org.json.JSONObject();
+    }
     var current = new HashSet<String>();
+    var map = new HashMap<String, Long>(trash.size());
     long now = System.currentTimeMillis();
     boolean changed = false;
     for (var stack : trash) {
-      for (var item : stack.members()) {
+      for (var item : stack.allItems()) {
         String key = item.uri().toString();
         current.add(key);
-        if (!seen.has(key)) {
+        long ts = seen.optLong(key, 0L);
+        if (ts <= 0L) {
+          ts = Library.inferredTrashedAtMillis(item, now);
           try {
-            seen.put(key, now);
+            seen.put(key, ts);
             changed = true;
           } catch (org.json.JSONException ignored) {
             /* Keep the previous record if this item cannot be written. */
           }
         }
+        map.put(key, ts);
       }
     }
     var keys = new ArrayList<String>();
@@ -1328,8 +1525,93 @@ public final class MainActivity extends AppCompatActivity {
         changed = true;
       }
     }
-    if (changed)
-      getSharedPreferences(TRASH_PREFS, 0).edit().putString(TRASH_SEEN, seen.toString()).apply();
+    String nextRaw = changed ? seen.toString() : existingRaw;
+    if (changed) trashPrefs.edit().putString(TRASH_SEEN, nextRaw).apply();
+    return new TrashSeenSync(nextRaw, map);
+  }
+
+  private void applyTrashSeenSync(TrashSeenSync sync) {
+    if (sync == null) return;
+    String currentRaw = trashPrefs.getString(TRASH_SEEN, "{}");
+    if (currentRaw.equals(sync.raw)) {
+      trashSeenCache.clear();
+      trashSeenCache.putAll(sync.map);
+      lastLoadedTrashSeenRaw = sync.raw;
+    } else {
+      ensureTrashSeenLoaded();
+    }
+  }
+
+  private void ensureTrashSeenLoaded() {
+    String raw = trashPrefs.getString(TRASH_SEEN, "{}");
+    if (raw.equals(lastLoadedTrashSeenRaw)) return;
+    trashSeenCache.clear();
+    try {
+      var json = new org.json.JSONObject(raw);
+      for (var it = json.keys(); it.hasNext(); ) {
+        String key = it.next();
+        long ts = json.optLong(key, 0L);
+        if (ts > 0L) trashSeenCache.put(key, ts);
+      }
+    } catch (org.json.JSONException ignored) {
+    }
+    lastLoadedTrashSeenRaw = raw;
+  }
+
+  long trashSeenAt(Library.Item item) {
+    ensureTrashSeenLoaded();
+    Long seen = trashSeenCache.get(item.uri().toString());
+    return seen != null ? seen : 0L;
+  }
+
+  long trashExpiresAt(Library.Item item) {
+    return Library.effectiveExpiryMillis(item, trashSeenAt(item), settings.trashDays());
+  }
+
+  String trashExpiryLabel(Library.Item item) {
+    long expiresAt = trashExpiresAt(item);
+    if (expiresAt <= 0L) return "";
+    long remainingMs = expiresAt - System.currentTimeMillis();
+    if (remainingMs <= 0L) return "Expired";
+    if (remainingMs < DAY_MILLIS) return "Expires today";
+    long days = remainingMs / DAY_MILLIS;
+    return days == 1 ? "1 day left" : days + " days left";
+  }
+
+  String trashShortExpiry(Library.Item item) {
+    long expiresAt = trashExpiresAt(item);
+    if (expiresAt <= 0L) return "";
+    long remainingMs = expiresAt - System.currentTimeMillis();
+    if (remainingMs <= 0L) return "Expired";
+    if (remainingMs < DAY_MILLIS) return "<1d";
+    return (remainingMs / DAY_MILLIS) + "d";
+  }
+
+  boolean isTrashUrgent(Library.Item item) {
+    long expiresAt = trashExpiresAt(item);
+    return expiresAt > 0L && expiresAt - System.currentTimeMillis() <= 3L * DAY_MILLIS;
+  }
+
+  private Timeline.TrashBanner buildTrashBanner(List<Library.Stack> items) {
+    int count = items.size();
+    String size = Formatter.formatShortFileSize(this, Library.totalSizeBytes(items));
+    String summary = count + (count == 1 ? " item · " : " items · ") + size + " in Trash";
+    int days = settings.trashDays();
+    String policy =
+        days > 0
+            ? "Auto-delete after "
+                + (days == 1 ? "1 day" : days + " days")
+                + " · Android clears Trash after 30 days"
+            : "Android permanently deletes items in Trash after 30 days";
+    int expired = 0;
+    if (days > 0) {
+      long cutoff = System.currentTimeMillis() - days * DAY_MILLIS;
+      for (var stack : items) {
+        long since = trashSeenAt(stack.cover());
+        if (since > 0L && since <= cutoff) expired++;
+      }
+    }
+    return new Timeline.TrashBanner(summary, policy, expired);
   }
 
   private void maybeAutoDeleteTrash() {
@@ -1342,17 +1624,19 @@ public final class MainActivity extends AppCompatActivity {
         || resolvingTrash
         || !pendingBatch.isEmpty()
         || trashed.isEmpty()) return;
-    var seen = trashSeen();
+    ensureTrashSeenLoaded();
     long cutoff = System.currentTimeMillis() - days * DAY_MILLIS;
     var due = new LinkedHashSet<Uri>();
     var dueKeys = new LinkedHashSet<String>();
+    long dueBytes = 0L;
     for (var stack : trashed) {
-      for (var item : stack.members()) {
+      for (var item : stack.allItems()) {
         String key = item.uri().toString();
         if (autoDeleteDeferred.contains(key)) continue;
-        long since = seen.optLong(key, 0);
+        Long sinceObj = trashSeenCache.get(key);
+        long since = sinceObj != null ? sinceObj : 0L;
         if (since > 0 && since <= cutoff) {
-          due.add(item.uri());
+          if (due.add(item.uri())) dueBytes += Math.max(0L, item.size());
           dueKeys.add(key);
         }
       }
@@ -1360,13 +1644,16 @@ public final class MainActivity extends AppCompatActivity {
     if (due.isEmpty()) return;
     int count = due.size();
     String age = days == 1 ? "1 day" : days + " days";
+    String sizeNote = dueBytes > 0L ? " (" + Formatter.formatShortFileSize(this, dueBytes) + ")" : "";
     boolean[] deleting = {false};
     autoDeleteShowing = true;
     new MaterialAlertDialogBuilder(this)
         .setTitle("Delete expired items?")
         .setMessage(
             count
-                + (count == 1 ? " item has" : " items have")
+                + (count == 1 ? " item" : " items")
+                + sizeNote
+                + (count == 1 ? " has" : " have")
                 + " been in Trash longer than "
                 + age
                 + ". Permanently delete "
@@ -1376,7 +1663,8 @@ public final class MainActivity extends AppCompatActivity {
             "Delete",
             (dialog, which) -> {
               deleting[0] = true;
-              trashRequest(List.copyOf(due), BATCH_DELETE);
+              var list = List.copyOf(due);
+              trashRequest(list, list, list.size(), BATCH_DELETE);
             })
         .setOnDismissListener(
             dialog -> {
@@ -1404,10 +1692,10 @@ public final class MainActivity extends AppCompatActivity {
     if (resolvingTrash || !pendingBatch.isEmpty()) return;
     var uris = items.stream().map(Library.Item::uri).collect(java.util.stream.Collectors.toList());
     if (inTrash()) {
-      trashRequest(uris, BATCH_DELETE);
+      trashRequest(uris, uris, uris.size(), BATCH_DELETE);
     } else if (items.stream().allMatch(item -> Library.isPhotoOrVideoUri(item.uri()))
         && Build.VERSION.SDK_INT >= 30) {
-      trashRequest(uris, MOVE_TO_TRASH);
+      trashRequest(uris, uris, uris.size(), MOVE_TO_TRASH);
     } else if (items.stream().noneMatch(this::canMoveToTrash)) {
       confirmPermanentDelete(uris);
     } else {
@@ -1416,29 +1704,70 @@ public final class MainActivity extends AppCompatActivity {
           () -> {
             var targets = new LinkedHashSet<Uri>();
             var affected = new LinkedHashSet<Uri>();
+            var unsupported = new ArrayList<Uri>();
             int supported = 0;
             for (var item : items) {
               Uri target = mediaTrashUri(item);
-              if (target == null) continue;
+              if (target == null) {
+                unsupported.add(item.uri());
+                continue;
+              }
               targets.add(target);
               affected.add(item.uri());
               affected.add(target);
               supported++;
             }
-            boolean partial = supported < items.size();
+            int supportedCount = supported;
             main.post(
                 () -> {
                   if (isDestroyed()) return;
                   resolvingTrash = false;
                   if (targets.isEmpty()) {
                     confirmPermanentDelete(uris);
+                  } else if (unsupported.isEmpty()) {
+                    trashRequest(
+                        List.copyOf(targets), List.copyOf(affected), supportedCount, MOVE_TO_TRASH);
                   } else {
-                    if (partial) toast("Files that don’t support Trash will stay in the library.");
-                    trashRequest(List.copyOf(targets), List.copyOf(affected), MOVE_TO_TRASH);
+                    confirmMixedTrash(
+                        List.copyOf(targets), List.copyOf(affected), supportedCount, unsupported);
                   }
                 });
           });
     }
+  }
+
+  private void confirmMixedTrash(
+      List<Uri> targets, List<Uri> affected, int supportedCount, List<Uri> unsupported) {
+    int permanentCount = unsupported.size();
+    var dialog =
+        new MaterialAlertDialogBuilder(this)
+            .setTitle("Some files don’t support Trash")
+            .setMessage(
+                supportedCount
+                    + (supportedCount == 1 ? " item" : " items")
+                    + " can be moved to Trash, while "
+                    + permanentCount
+                    + (permanentCount == 1
+                        ? " file can only be deleted permanently."
+                        : " files can only be deleted permanently."))
+            .setNegativeButton("Cancel", null)
+            .setNeutralButton(
+                "Trash " + supportedCount + " only",
+                (d, w) -> trashRequest(targets, affected, supportedCount, MOVE_TO_TRASH))
+            .setPositiveButton(
+                "Trash & delete all",
+                (d, w) -> {
+                  pendingDirectDeletes.clear();
+                  pendingDirectDeletes.addAll(unsupported);
+                  trashRequest(targets, affected, supportedCount, MOVE_TO_TRASH);
+                })
+            .setOnDismissListener(
+                d -> {
+                  if (viewer != null) viewer.setDialogPaused(false);
+                })
+            .create();
+    if (viewer != null) viewer.setDialogPaused(true);
+    dialog.show();
   }
 
   private Uri mediaTrashUri(Library.Item item) {
@@ -1467,26 +1796,32 @@ public final class MainActivity extends AppCompatActivity {
 
   private void confirmPermanentDelete(List<Uri> uris) {
     boolean single = uris.size() == 1;
-    new MaterialAlertDialogBuilder(this)
-        .setTitle(
-            single ? "Delete file permanently?" : "Delete " + uris.size() + " files permanently?")
-        .setMessage("Trash is unavailable for these files. Permanent deletion cannot be undone.")
-        .setNegativeButton("Cancel", null)
-        .setPositiveButton(
-            "Delete permanently",
-            (d, w) -> {
-              remainingDeletes.clear();
-              remainingDeletes.addAll(uris);
-              nextDelete();
-            })
-        .show();
+    var dialog =
+        new MaterialAlertDialogBuilder(this)
+            .setTitle(
+                single
+                    ? "Delete file permanently?"
+                    : "Delete " + uris.size() + " files permanently?")
+            .setMessage(
+                "Trash is unavailable for these files. Permanent deletion cannot be undone.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton(
+                "Delete permanently",
+                (d, w) -> {
+                  remainingDeletes.clear();
+                  remainingDeletes.addAll(uris);
+                  nextDelete();
+                })
+            .setOnDismissListener(
+                d -> {
+                  if (viewer != null) viewer.setDialogPaused(false);
+                })
+            .create();
+    if (viewer != null) viewer.setDialogPaused(true);
+    dialog.show();
   }
 
-  private void trashRequest(List<Uri> uris, int action) {
-    trashRequest(uris, uris, action);
-  }
-
-  private void trashRequest(List<Uri> uris, List<Uri> affected, int action) {
+  private void trashRequest(List<Uri> uris, List<Uri> affected, int count, int action) {
     if (Build.VERSION.SDK_INT < 30 || uris.isEmpty() || !pendingBatch.isEmpty()) return;
     try {
       var resolver = getContentResolver();
@@ -1495,9 +1830,15 @@ public final class MainActivity extends AppCompatActivity {
               ? MediaStore.createDeleteRequest(resolver, uris)
               : MediaStore.createTrashRequest(resolver, uris, action == MOVE_TO_TRASH);
       pendingBatch.addAll(affected);
+      pendingTrashTargets.clear();
+      if (action == MOVE_TO_TRASH) pendingTrashTargets.addAll(uris);
+      pendingActionCount = count;
       startIntentSenderForResult(request.getIntentSender(), action, null, 0, 0, 0);
     } catch (RuntimeException | IntentSender.SendIntentException e) {
       pendingBatch.clear();
+      pendingTrashTargets.clear();
+      pendingDirectDeletes.clear();
+      pendingActionCount = 0;
       toast(
           switch (action) {
             case MOVE_TO_TRASH -> "Android couldn’t move the files to Trash.";
@@ -1508,13 +1849,18 @@ public final class MainActivity extends AppCompatActivity {
   }
 
   void restore(Library.Item item) {
-    trashRequest(List.of(item.uri()), RESTORE_TRASH);
+    var list = List.of(item.uri());
+    trashRequest(list, list, 1, RESTORE_TRASH);
   }
 
   void delete(Library.Stack stack, Library.Item item) {
-    if (stack.members().size() > 1 && !inTrash())
+    if (stack.members().size() > 1 && !inTrash()) {
       chooseBurstFrames(stack.members(), Set.of(item.uri()));
-    else removeItems(List.of(item));
+    } else if (!inTrash() && stack.motion() != null) {
+      removeItems(stack.allItems());
+    } else {
+      removeItems(List.of(item));
+    }
   }
 
   private void nextDelete() {
@@ -1533,6 +1879,60 @@ public final class MainActivity extends AppCompatActivity {
     }
   }
 
+  private static List<Library.Stack> filterStacks(
+      List<Library.Stack> source, Set<Uri> removed) {
+    if (source.isEmpty()) return source;
+    List<Library.Stack> updated = null;
+    for (int i = 0; i < source.size(); i++) {
+      var stack = source.get(i);
+      boolean anyRemoved = false;
+      for (var item : stack.allItems()) {
+        if (removed.contains(item.uri())) {
+          anyRemoved = true;
+          break;
+        }
+      }
+      if (!anyRemoved) {
+        if (updated != null) updated.add(stack);
+        continue;
+      }
+      if (updated == null) {
+        updated = new ArrayList<>(source.size());
+        for (int j = 0; j < i; j++) updated.add(source.get(j));
+      }
+      var remainingMembers = new ArrayList<Library.Item>(stack.members().size());
+      for (var member : stack.members()) {
+        if (!removed.contains(member.uri())) remainingMembers.add(member);
+      }
+      if (!remainingMembers.isEmpty()) {
+        Library.Item motion =
+            stack.motion() != null && !removed.contains(stack.motion().uri())
+                ? stack.motion()
+                : null;
+        updated.add(new Library.Stack(remainingMembers, motion));
+      }
+    }
+    return updated != null ? updated : source;
+  }
+
+  private Library.Stack findReplacementStack(Library.Stack current, Set<Uri> removed) {
+    if (current == null) return null;
+    Set<Uri> remainingUris = null;
+    for (var member : current.members()) {
+      if (!removed.contains(member.uri())) {
+        if (remainingUris == null) remainingUris = new HashSet<>();
+        remainingUris.add(member.uri());
+      }
+    }
+    if (remainingUris == null) return null;
+    for (var stack : activePage().visible) {
+      for (var member : stack.members()) {
+        if (remainingUris.contains(member.uri())) return stack;
+      }
+    }
+    return null;
+  }
+
   private void removeFromCurrentPage(List<Uri> uris) {
     Set<Uri> removed = new HashSet<>(uris);
     selection
@@ -1541,14 +1941,31 @@ public final class MainActivity extends AppCompatActivity {
             item -> {
               if (removed.contains(item.uri())) return true;
               Library.Stack stack = visibleStack(item);
-              return stack != null
-                  && stack.members().stream().anyMatch(frame -> removed.contains(frame.uri()));
+              if (stack == null) return false;
+              for (var frame : stack.allItems()) if (removed.contains(frame.uri())) return true;
+              return false;
             });
     if (restoreUri != null && removed.contains(Uri.parse(restoreUri))) restoreUri = null;
-    if (viewer != null && viewer.containsAny(removed)) closeViewer();
+    stacks = filterStacks(stacks, removed);
+    trashed = filterStacks(trashed, removed);
+    var active = activePage();
+    active.render();
+    updateCount(active);
+    updateTrashActions();
+    settings.refreshTrashSummary();
     updateSelectionBar();
-    Timeline timeline = activePage().timeline;
-    if (timeline != null) timeline.updateSelection();
+    scrollHandle.attach(active.timeline);
+    if (active.timeline != null) active.timeline.updateSelection();
+    if (viewer != null) {
+      Viewer opened = viewer;
+      Library.Stack replacement = findReplacementStack(opened.currentStack(), removed);
+      opened.onItemsRemoved(
+          removed,
+          replacement,
+          () -> {
+            if (viewer == opened) closeViewer();
+          });
+    }
     reload();
   }
 
@@ -1563,7 +1980,7 @@ public final class MainActivity extends AppCompatActivity {
             main.post(
                 () -> {
                   if (!isDestroyed()) {
-                    if (removed) deleted(List.of(uri));
+                    if (removed) deleted(List.of(uri), 1);
                     else toast("The file was not deleted.");
                     nextDelete();
                   }
@@ -1598,7 +2015,8 @@ public final class MainActivity extends AppCompatActivity {
         });
   }
 
-  private void deleted(List<Uri> uris) {
+  private void deleted(List<Uri> uris, int count) {
+    images.evict(uris, true);
     var prefs = getSharedPreferences("library", 0);
     var imports = new HashSet<>(prefs.getStringSet("imports", Set.of()));
     for (Uri uri : uris) {
@@ -1611,7 +2029,19 @@ public final class MainActivity extends AppCompatActivity {
         .putStringSet("favorites", new HashSet<>(favorites))
         .apply();
     removeFromCurrentPage(uris);
-    toast(uris.size() == 1 ? "File deleted" : uris.size() + " files deleted");
+    int n = count > 0 ? count : uris.size();
+    snackbar(n == 1 ? "File deleted" : n + " files deleted", null, null);
+  }
+
+  private void snackbar(String message, String actionLabel, Runnable action) {
+    if (isDestroyed() || root == null) return;
+    if (activeSnackbar != null) activeSnackbar.dismiss();
+    var bar =
+        Snackbar.make(root, message, action != null ? Snackbar.LENGTH_LONG : Snackbar.LENGTH_SHORT);
+    if (nav != null && nav.getVisibility() == View.VISIBLE) bar.setAnchorView(nav);
+    if (action != null && actionLabel != null) bar.setAction(actionLabel, v -> action.run());
+    activeSnackbar = bar;
+    bar.show();
   }
 
   void toast(String s) {
@@ -1737,6 +2167,10 @@ public final class MainActivity extends AppCompatActivity {
     for (Uri uri : selection.keySet()) selectedUris.add(uri.toString());
     out.putStringArrayList("selection", selectedUris);
     out.putParcelableArrayList("batch", pendingBatch);
+    out.putParcelableArrayList("trashTargets", pendingTrashTargets);
+    out.putParcelableArrayList("directDeletes", pendingDirectDeletes);
+    out.putInt("actionCount", pendingActionCount);
+    out.putStringArrayList("autoDeleteDeferred", new ArrayList<>(autoDeleteDeferred));
     out.putParcelableArrayList("deleteQueue", new ArrayList<>(remainingDeletes));
     out.putInt("tab", tab.id);
     out.putInt("homeTab", homeTab.id);
@@ -1763,6 +2197,16 @@ public final class MainActivity extends AppCompatActivity {
     if (selectionBar != null) {
       selectionBar.animate().cancel();
       setSelectionBarHardwareLayer(false);
+    }
+    if (activeSnackbar != null) {
+      activeSnackbar.dismiss();
+      activeSnackbar = null;
+    }
+    for (var page : pages.values()) {
+      if (page.timeline != null) page.timeline.clearAnimations();
+    }
+    if (albumFolder != null && albumFolder.timeline != null) {
+      albumFolder.timeline.clearAnimations();
     }
     if (settings != null) settings.close();
     indexer.shutdownNow();

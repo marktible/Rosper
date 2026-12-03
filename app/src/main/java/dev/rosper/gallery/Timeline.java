@@ -9,6 +9,7 @@ import android.view.*;
 import android.view.animation.Interpolator;
 import android.view.animation.PathInterpolator;
 import android.widget.*;
+import androidx.core.view.ViewCompat;
 import androidx.recyclerview.widget.*;
 import java.time.*;
 import java.time.format.DateTimeFormatter;
@@ -16,12 +17,27 @@ import java.util.*;
 import java.util.concurrent.Future;
 
 final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
-  record Row(String title, String subtitle, Library.Stack stack, boolean album) {}
+  record TrashBanner(String summary, String policy, int expiredCount) {}
+
+  record Row(
+      String title,
+      String subtitle,
+      Library.Stack stack,
+      boolean album,
+      TrashBanner banner,
+      String expiryShort,
+      boolean expiryUrgent) {
+    Row(String title, String subtitle, Library.Stack stack, boolean album) {
+      this(title, subtitle, stack, album, null, "", false);
+    }
+  }
 
   private static final Typeface HEADING_TYPEFACE =
       Typeface.create("sans-serif-medium", Typeface.NORMAL);
   private static final Interpolator SELECTION_INTERPOLATOR =
       new PathInterpolator(.2f, 0f, 0f, 1f);
+  private static final int URGENT_BADGE_COLOR = 0xd9b3261e;
+  private static final int NORMAL_BADGE_COLOR = 0xb8221c18;
   private static Locale cachedLocale;
   private static DateTimeFormatter cachedPast, cachedRecent;
 
@@ -30,14 +46,16 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
   private final List<Row> rows = new ArrayList<>();
   final RecyclerView view;
   private final GridLayoutManager layout;
-  private final int pad2, pad3, pad5, pad6, pad7, pad8, pad12, pad20, pad22;
+  private final int pad2, pad3, pad5, pad6, pad7, pad8, pad12, pad14, pad20, pad22;
   private final int tileRadius, badgeRadius, checkRadius, checkSize, checkMargin, badgeMargin;
-  private final int inkColor, mutedColor, tileColor, primaryColor;
+  private final int inkColor, mutedColor, tileColor, primaryColor, selectedColor;
   private final ViewOutlineProvider tileOutline;
+  private DefaultItemAnimator removalAnimator;
+  private final Runnable detachAnimator = this::detachAnimatorWhenIdle;
   private int columns;
   private int[] rowPositions = {}, rowTops = {};
   private int rowCount, extent, measuredWidth = -1, headingHeight = -1;
-  private boolean albumGrid;
+  private boolean albumGrid, trashGrid;
 
   Timeline(MainActivity a, Images images) {
     this(a, images, null);
@@ -53,6 +71,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     pad7 = a.dp(7);
     pad8 = a.dp(8);
     pad12 = a.dp(12);
+    pad14 = a.dp(14);
     pad20 = a.dp(20);
     pad22 = a.dp(22);
     tileRadius = a.dp(9);
@@ -65,6 +84,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     mutedColor = a.color(R.color.muted);
     tileColor = a.color(R.color.tile);
     primaryColor = a.color(R.color.primary);
+    selectedColor = a.color(R.color.selected);
     tileOutline =
         new ViewOutlineProvider() {
           @Override
@@ -102,6 +122,22 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
         });
   }
 
+  void clearAnimations() {
+    view.removeCallbacks(detachAnimator);
+    if (removalAnimator != null) {
+      removalAnimator.endAnimations();
+      if (view.getItemAnimator() == removalAnimator) view.setItemAnimator(null);
+    }
+  }
+
+  private void detachAnimatorWhenIdle() {
+    if (removalAnimator == null || view.getItemAnimator() != removalAnimator) return;
+    removalAnimator.isRunning(
+        () -> {
+          if (view.getItemAnimator() == removalAnimator) view.setItemAnimator(null);
+        });
+  }
+
   private static void ensureFormatters() {
     Locale locale = Locale.getDefault();
     if (!locale.equals(cachedLocale)) {
@@ -112,6 +148,10 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
   }
 
   int show(List<Library.Stack> stacks, boolean albums) {
+    return show(stacks, albums, false, null);
+  }
+
+  int show(List<Library.Stack> stacks, boolean albums, boolean trash, TrashBanner banner) {
     int screen = a.getResources().getConfiguration().screenWidthDp;
     int nextColumns = a.settings.columns(screen, albums);
     List<Row> next = new ArrayList<>(albums ? Math.min(stacks.size(), 64) : stacks.size() + 16);
@@ -127,6 +167,22 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
                 group.size() + (group.size() == 1 ? " item" : " items"),
                 first,
                 true));
+      }
+    } else if (trash) {
+      if (banner != null && !stacks.isEmpty()) {
+        next.add(new Row("", "", null, false, banner, "", false));
+      }
+      for (var stack : stacks) {
+        var cover = stack.cover();
+        next.add(
+            new Row(
+                "",
+                "",
+                stack,
+                false,
+                null,
+                a.trashShortExpiry(cover),
+                a.isTrashUrgent(cover)));
       }
     } else {
       ensureFormatters();
@@ -160,10 +216,19 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
         next.add(new Row("", "", stack, false));
       }
     }
-    if (albums == albumGrid && nextColumns == columns && next.equals(rows)) {
+    if (albums == albumGrid && trash == trashGrid && nextColumns == columns && next.equals(rows)) {
       return albums ? rows.size() : stacks.size();
     }
+    boolean canDiff =
+        albums == albumGrid
+            && trash == trashGrid
+            && nextColumns == columns
+            && !rows.isEmpty()
+            && !next.isEmpty()
+            && Math.abs(rows.size() - next.size()) <= 32
+            && next.size() <= 400;
     albumGrid = albums;
+    trashGrid = trash;
     measuredWidth = -1;
     if (nextColumns != columns) {
       columns = nextColumns;
@@ -171,6 +236,62 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
       layout.setInitialPrefetchItemCount(columns * 2);
       view.setItemViewCacheSize(Math.max(12, columns * 3));
     }
+    if (canDiff) {
+      List<Row> oldRows = new ArrayList<>(rows);
+      DiffUtil.DiffResult diff =
+          DiffUtil.calculateDiff(
+              new DiffUtil.Callback() {
+                @Override
+                public int getOldListSize() {
+                  return oldRows.size();
+                }
+
+                @Override
+                public int getNewListSize() {
+                  return next.size();
+                }
+
+                @Override
+                public boolean areItemsTheSame(int oldPos, int newPos) {
+                  Row o = oldRows.get(oldPos), n = next.get(newPos);
+                  if (o.banner != null || n.banner != null)
+                    return o.banner != null && n.banner != null;
+                  if (o.stack == null || n.stack == null)
+                    return o.stack == null && n.stack == null && o.title.equals(n.title);
+                  return o.album == n.album && o.stack.cover().uri().equals(n.stack.cover().uri());
+                }
+
+                @Override
+                public boolean areContentsTheSame(int oldPos, int newPos) {
+                  return oldRows.get(oldPos).equals(next.get(newPos));
+                }
+              },
+              false);
+      rows.clear();
+      rows.addAll(next);
+      layout.getSpanSizeLookup().invalidateSpanIndexCache();
+      layout.getSpanSizeLookup().invalidateSpanGroupIndexCache();
+      int dur = a.settings.duration(180);
+      if (dur > 0) {
+        if (removalAnimator == null) {
+          removalAnimator = new DefaultItemAnimator();
+          removalAnimator.setSupportsChangeAnimations(false);
+          removalAnimator.setChangeDuration(0);
+        }
+        removalAnimator.setRemoveDuration(dur);
+        removalAnimator.setMoveDuration(dur);
+        removalAnimator.setAddDuration(dur);
+        view.removeCallbacks(detachAnimator);
+        view.setItemAnimator(removalAnimator);
+        diff.dispatchUpdatesTo(this);
+        view.post(detachAnimator);
+      } else {
+        clearAnimations();
+        diff.dispatchUpdatesTo(this);
+      }
+      return albums ? rows.size() : stacks.size();
+    }
+    clearAnimations();
     rows.clear();
     rows.addAll(next);
     notifyDataSetChanged();
@@ -199,15 +320,29 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     rowCount = 0;
     int span = 0;
     for (int p = 0; p < size; p++) {
-      boolean section = rows.get(p).stack == null;
+      Row r = rows.get(p);
+      boolean section = r.stack == null;
       if (section || span == 0) {
         rowPositions[rowCount] = p;
         rowTops[rowCount++] = extent;
-        extent += section ? headingHeight : tileHeight;
+        if (r.banner != null) {
+          extent += measureBannerHeight(r.banner, Math.max(0, measuredWidth - pad20));
+        } else {
+          extent += section ? headingHeight : tileHeight;
+        }
       }
       span = section ? 0 : (span + 1) % columns;
     }
     extent += view.getPaddingBottom();
+  }
+
+  private int measureBannerHeight(TrashBanner banner, int widthPx) {
+    Holder h = createBannerHolder();
+    bindBanner(h, banner);
+    h.itemView.measure(
+        View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+    return h.itemView.getMeasuredHeight();
   }
 
   int scrollDistance() {
@@ -238,7 +373,9 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
 
   @Override
   public int getItemViewType(int p) {
-    return rows.get(p).stack == null ? 0 : 1;
+    Row r = rows.get(p);
+    if (r.banner != null) return 2;
+    return r.stack == null ? 0 : 1;
   }
 
   @Override
@@ -249,14 +386,17 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
   final class Holder extends RecyclerView.ViewHolder {
     FrameLayout tile;
     ColorDrawable tileBg;
+    GradientDrawable expiryNormalBg, expiryUrgentBg;
     ImageView image;
-    TextView badge, caption, fallback, check;
+    TextView badge, caption, fallback, check, expiry;
+    TextView bannerTitle, bannerPolicy, bannerAction;
     Future<?> job;
     Library.Item item;
     Row row;
-    String badgeText, captionText;
+    String badgeText, captionText, expiryText;
     int token, edge;
-    boolean hasOpaqueBitmap, clearedBg, selectedState, animatingSelection;
+    boolean hasOpaqueBitmap, clearedBg, selectedState, animatingSelection, expiryUrgentState;
+    boolean hasStateDescription;
 
     Holder(View v) {
       super(v);
@@ -278,9 +418,55 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     return label;
   }
 
+  private Holder createBannerHolder() {
+    FrameLayout wrap = new FrameLayout(a);
+    wrap.setLayoutParams(new RecyclerView.LayoutParams(-1, -2));
+    wrap.setPadding(pad2, pad6, pad2, pad8);
+    LinearLayout card = Ui.column(a);
+    card.setBackground(Ui.shape(tileColor, pad14));
+    card.setPadding(pad14, pad12, pad14, pad12);
+    wrap.addView(card, -1, -2);
+    Holder h = new Holder(wrap);
+    h.bannerTitle = Ui.label(a, "", 14, inkColor);
+    h.bannerTitle.setTypeface(HEADING_TYPEFACE);
+    card.addView(h.bannerTitle, -1, -2);
+    h.bannerPolicy = Ui.label(a, "", 12, mutedColor);
+    h.bannerPolicy.setPadding(0, pad3, 0, 0);
+    card.addView(h.bannerPolicy, -1, -2);
+    h.bannerAction = Ui.label(a, "", 13, primaryColor);
+    h.bannerAction.setTypeface(HEADING_TYPEFACE);
+    h.bannerAction.setBackground(Ui.shape(selectedColor, badgeRadius));
+    h.bannerAction.setPadding(pad12, pad6, pad12, pad6);
+    h.bannerAction.setVisibility(View.GONE);
+    h.bannerAction.setOnClickListener(v -> a.promptExpiredTrashNow());
+    var actionParams = new LinearLayout.LayoutParams(-2, -2);
+    actionParams.topMargin = pad8;
+    card.addView(h.bannerAction, actionParams);
+    return h;
+  }
+
+  private void bindBanner(Holder h, TrashBanner banner) {
+    if (!banner.summary.contentEquals(h.bannerTitle.getText()))
+      h.bannerTitle.setText(banner.summary);
+    if (!banner.policy.contentEquals(h.bannerPolicy.getText()))
+      h.bannerPolicy.setText(banner.policy);
+    if (banner.expiredCount > 0) {
+      String label =
+          banner.expiredCount == 1
+              ? "Clean up 1 expired item"
+              : "Clean up " + banner.expiredCount + " expired items";
+      if (!label.contentEquals(h.bannerAction.getText())) h.bannerAction.setText(label);
+      if (h.bannerAction.getVisibility() != View.VISIBLE)
+        h.bannerAction.setVisibility(View.VISIBLE);
+    } else if (h.bannerAction.getVisibility() != View.GONE) {
+      h.bannerAction.setVisibility(View.GONE);
+    }
+  }
+
   @Override
   public Holder onCreateViewHolder(ViewGroup parent, int type) {
     if (type == 0) return new Holder(heading());
+    if (type == 2) return createBannerHolder();
     FrameLayout cell = new FrameLayout(a);
     cell.setLayoutParams(new RecyclerView.LayoutParams(-1, 1));
     cell.setPadding(pad2, pad2, pad2, pad2);
@@ -302,13 +488,25 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     h.fallback.setVisibility(View.GONE);
     tile.addView(h.fallback, -1, -1);
     h.badge = Ui.label(a, "", 11, 0xffffffff);
-    h.badge.setBackground(Ui.shape(0xb8221c18, badgeRadius));
+    h.badge.setBackground(Ui.shape(NORMAL_BADGE_COLOR, badgeRadius));
     h.badge.setPadding(pad7, pad3, pad7, pad3);
     h.badge.setVisibility(View.GONE);
     FrameLayout.LayoutParams badge =
         new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START);
     badge.setMargins(badgeMargin, 0, badgeMargin, badgeMargin);
     tile.addView(h.badge, badge);
+    h.expiryNormalBg = Ui.shape(NORMAL_BADGE_COLOR, badgeRadius);
+    h.expiryUrgentBg = Ui.shape(URGENT_BADGE_COLOR, badgeRadius);
+    h.expiry = Ui.label(a, "", 11, 0xffffffff);
+    h.expiry.setTypeface(HEADING_TYPEFACE);
+    h.expiry.setBackground(h.expiryNormalBg);
+    h.expiry.setPadding(pad7, pad3, pad7, pad3);
+    h.expiry.setVisibility(View.GONE);
+    h.expiry.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    FrameLayout.LayoutParams expiryParams =
+        new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
+    expiryParams.setMargins(badgeMargin, badgeMargin, badgeMargin, 0);
+    tile.addView(h.expiry, expiryParams);
     h.caption = Ui.label(a, "", 15, -1);
     h.caption.setPadding(pad12, pad22, pad12, pad12);
     h.caption.setBackground(
@@ -374,6 +572,10 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
   public void onBindViewHolder(Holder h, int p) {
     Row row = rows.get(p);
     h.row = row;
+    if (row.banner != null) {
+      bindBanner(h, row.banner);
+      return;
+    }
     if (row.stack == null) {
       TextView heading = (TextView) h.itemView;
       if (!row.title.contentEquals(heading.getText())) heading.setText(row.title);
@@ -418,6 +620,26 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
       if (h.badge.getVisibility() != View.VISIBLE) h.badge.setVisibility(View.VISIBLE);
     } else if (h.badge.getVisibility() != View.GONE) {
       h.badge.setVisibility(View.GONE);
+    }
+    if (!row.expiryShort.isEmpty()) {
+      if (!row.expiryShort.equals(h.expiryText)) {
+        h.expiryText = row.expiryShort;
+        h.expiry.setText(row.expiryShort);
+      }
+      if (h.expiryUrgentState != row.expiryUrgent) {
+        h.expiryUrgentState = row.expiryUrgent;
+        h.expiry.setBackground(row.expiryUrgent ? h.expiryUrgentBg : h.expiryNormalBg);
+      }
+      if (h.expiry.getVisibility() != View.VISIBLE) h.expiry.setVisibility(View.VISIBLE);
+      String expiryA11y = a.trashExpiryLabel(item);
+      ViewCompat.setStateDescription(h.itemView, expiryA11y.isEmpty() ? null : expiryA11y);
+      h.hasStateDescription = !expiryA11y.isEmpty();
+    } else {
+      if (h.expiry.getVisibility() != View.GONE) h.expiry.setVisibility(View.GONE);
+      if (h.hasStateDescription) {
+        ViewCompat.setStateDescription(h.itemView, null);
+        h.hasStateDescription = false;
+      }
     }
     if (row.album) {
       String caption = row.title + "\n" + row.subtitle;
@@ -592,6 +814,11 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
       h.check.setAlpha(1f);
       h.check.setScaleX(1f);
       h.check.setScaleY(1f);
+    }
+    if (h.expiry != null) h.expiry.setVisibility(View.GONE);
+    if (h.hasStateDescription) {
+      ViewCompat.setStateDescription(h.itemView, null);
+      h.hasStateDescription = false;
     }
     h.selectedState = false;
     h.animatingSelection = false;

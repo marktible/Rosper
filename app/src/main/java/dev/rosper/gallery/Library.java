@@ -18,7 +18,20 @@ final class Library {
       long time,
       long size,
       long modified,
-      boolean video) {
+      boolean video,
+      long expires) {
+    Item(
+        Uri uri,
+        String name,
+        String mime,
+        String folder,
+        long time,
+        long size,
+        long modified,
+        boolean video) {
+      this(uri, name, mime, folder, time, size, modified, video, 0L);
+    }
+
     boolean cameraRaw() {
       int dot = name.lastIndexOf('.');
       return dot >= 0 && name.length() - dot == 4 && isRawExtension(name, dot + 1);
@@ -36,9 +49,18 @@ final class Library {
     Item cover() {
       return members.get(0);
     }
+
+    List<Item> allItems() {
+      if (motion == null) return members;
+      List<Item> all = new ArrayList<>(members.size() + 1);
+      all.addAll(members);
+      all.add(motion);
+      return all;
+    }
   }
 
   static boolean isPhotoOrVideoUri(Uri uri) {
+    if (uri == null) return false;
     List<String> path = uri.getPathSegments();
     return MediaStore.AUTHORITY.equals(uri.getAuthority())
         && path.size() == 4
@@ -46,11 +68,58 @@ final class Library {
         && "media".equals(path.get(2));
   }
 
+  private static final long DAY_MILLIS = 24L * 60 * 60 * 1000;
+  private static final long SYSTEM_TRASH_WINDOW_MS = 30L * DAY_MILLIS;
+
   private static final Comparator<Item> NEWEST_FIRST =
       (a, b) -> {
         int cmp = Long.compare(b.time(), a.time());
         return cmp != 0 ? cmp : a.name().compareTo(b.name());
       };
+
+  static final Comparator<Item> TRASH_ORDER =
+      (a, b) -> {
+        int cmp = Long.compare(trashSortTimestamp(b), trashSortTimestamp(a));
+        if (cmp != 0) return cmp;
+        cmp = Long.compare(b.expires(), a.expires());
+        if (cmp != 0) return cmp;
+        cmp = Long.compare(b.modified(), a.modified());
+        if (cmp != 0) return cmp;
+        cmp = Long.compare(b.time(), a.time());
+        return cmp != 0 ? cmp : a.name().compareTo(b.name());
+      };
+
+  private static long trashSortTimestamp(Item item) {
+    if (item.expires() > 0) return item.expires() - SYSTEM_TRASH_WINDOW_MS;
+    if (item.modified() > 0) return item.modified() * 1000L;
+    return item.time();
+  }
+
+  static long inferredTrashedAtMillis(Item item, long nowMs) {
+    return item.expires() > 0
+        ? Math.max(0L, Math.min(nowMs, item.expires() - SYSTEM_TRASH_WINDOW_MS))
+        : nowMs;
+  }
+
+  static long effectiveExpiryMillis(Item item, long seenAtMs, int autoDeleteDays) {
+    long systemExpiry = item.expires() > 0 ? item.expires() : 0L;
+    long retentionExpiry =
+        autoDeleteDays > 0 && seenAtMs > 0 ? seenAtMs + autoDeleteDays * DAY_MILLIS : 0L;
+    if (systemExpiry > 0 && retentionExpiry > 0) return Math.min(systemExpiry, retentionExpiry);
+    return Math.max(systemExpiry, retentionExpiry);
+  }
+
+  static long totalSizeBytes(List<Stack> stacks) {
+    long total = 0L;
+    for (int i = 0; i < stacks.size(); i++) {
+      List<Item> items = stacks.get(i).allItems();
+      for (int j = 0; j < items.size(); j++) {
+        long s = items.get(j).size();
+        if (s > 0) total += s;
+      }
+    }
+    return total;
+  }
 
   private static final String[] MEDIA_COLUMNS = {
     "_id",
@@ -64,6 +133,19 @@ final class Library {
     "volume_name"
   };
 
+  private static final String[] TRASH_COLUMNS = {
+    "_id",
+    "_display_name",
+    "mime_type",
+    "relative_path",
+    "datetaken",
+    "date_modified",
+    "_size",
+    "media_type",
+    "volume_name",
+    "date_expires"
+  };
+
   private static final String[] TREE_COLUMNS = {
     "document_id", "_display_name", "mime_type", "_size", "last_modified"
   };
@@ -72,7 +154,7 @@ final class Library {
     if (Build.VERSION.SDK_INT < 30) return List.of();
     var items = readMedia(c, true);
     if (items.isEmpty()) return List.of();
-    items.sort(NEWEST_FIRST);
+    items.sort(TRASH_ORDER);
     List<Stack> stacks = new ArrayList<>(items.size());
     for (int i = 0; i < items.size(); i++) stacks.add(new Stack(List.of(items.get(i)), null));
     return stacks;
@@ -91,8 +173,9 @@ final class Library {
       args.putInt(
           MediaStore.QUERY_ARG_MATCH_TRASHED,
           trashed ? MediaStore.MATCH_ONLY : MediaStore.MATCH_EXCLUDE);
+    String[] projection = trashed ? TRASH_COLUMNS : MEDIA_COLUMNS;
     try (Cursor cur =
-        resolver.query(MediaStore.Files.getContentUri("external"), MEDIA_COLUMNS, args, null)) {
+        resolver.query(MediaStore.Files.getContentUri("external"), projection, args, null)) {
       if (cur == null) return new ArrayList<>();
       int count = cur.getCount();
       if (count <= 0) return new ArrayList<>();
@@ -140,18 +223,27 @@ final class Library {
           lastRel = rel;
           lastFolder = folder;
         }
+        String rawName = or(cur.getString(1), "Untitled");
+        String name = trashed ? stripTrashedPrefix(rawName) : rawName;
         long modified = cur.getLong(5);
         long time = cur.getLong(4);
+        long expires = 0L;
+        if (trashed) {
+          long expiresSec = cur.getLong(9);
+          if (expiresSec <= 0L) expiresSec = parseTrashedExpirySeconds(rawName);
+          if (expiresSec > 0L) expires = expiresSec * 1000L;
+        }
         items.add(
             new Item(
                 uri,
-                or(cur.getString(1), "Untitled"),
+                name,
                 or(cur.getString(2), ""),
                 folder,
                 time > 0 ? time : modified * 1000,
                 cur.getLong(6),
                 modified,
-                video));
+                video,
+                expires));
       }
       return items;
     } catch (SecurityException ignored) {
@@ -434,13 +526,49 @@ final class Library {
           "mov", "mp4", "m4v", "mkv", "webm", "avi", "3gp", "3g2", "ts", "m2ts", "mpeg", "mpg",
           "ogv", "flv", "wmv");
 
-  private static final java.util.regex.Pattern TRASHED_NAME =
-      java.util.regex.Pattern.compile("\\.trashed-[0-9]+-.+");
+  private static final String TRASHED_PREFIX = ".trashed-";
+
+  private static int trashedPrefixEnd(String name) {
+    if (!name.startsWith(TRASHED_PREFIX)) return -1;
+    int i = TRASHED_PREFIX.length();
+    int len = name.length();
+    int digits = 0;
+    while (i < len) {
+      char c = name.charAt(i);
+      if (c >= '0' && c <= '9') {
+        digits++;
+        i++;
+      } else {
+        break;
+      }
+    }
+    if (digits == 0 || i >= len - 1 || name.charAt(i) != '-') return -1;
+    return i + 1;
+  }
+
+  private static String stripTrashedPrefix(String name) {
+    int end = trashedPrefixEnd(name);
+    return end > 0 ? name.substring(end) : name;
+  }
+
+  private static long parseTrashedExpirySeconds(String name) {
+    int end = trashedPrefixEnd(name);
+    if (end <= 0) return 0L;
+    long value = 0L;
+    for (int i = TRASHED_PREFIX.length(); i < end - 1; i++) {
+      long next = value * 10L + (name.charAt(i) - '0');
+      if (next < value) return 0L;
+      value = next;
+    }
+    return value;
+  }
 
   private static boolean isTrashedDocument(Uri uri, String name) {
-    return Build.VERSION.SDK_INT >= 30
-        && "com.android.externalstorage.documents".equals(uri.getAuthority())
-        && TRASHED_NAME.matcher(name).matches();
+    if (Build.VERSION.SDK_INT < 30) return false;
+    String authority = uri.getAuthority();
+    return ("com.android.externalstorage.documents".equals(authority)
+            || "com.android.providers.media.documents".equals(authority))
+        && trashedPrefixEnd(name) > 0;
   }
 
   private static void readTree(Context c, Uri tree, List<Item> items) {

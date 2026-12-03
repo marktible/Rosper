@@ -101,6 +101,19 @@ final class SwipeStage extends FrameLayout {
     move(0, 0);
   }
 
+  void invalidatePreview() {
+    previewDirection = 0;
+    preview = null;
+    behind.setBitmap(null);
+    hasPrevious = available.test(-1);
+    hasNext = available.test(1);
+    if (content.getTranslationX() != 0f) {
+      move(content.getTranslationX(), content.getTranslationY());
+    } else if (behind.getVisibility() != INVISIBLE) {
+      behind.setVisibility(INVISIBLE);
+    }
+  }
+
   float dismissFraction() {
     return Math.min(1f, content.getTranslationY() / Math.max(1, getHeight() * .55f));
   }

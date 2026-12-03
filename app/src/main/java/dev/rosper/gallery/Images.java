@@ -12,9 +12,12 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -135,6 +138,39 @@ final class Images {
     if (task != null) task.cancel(false);
   }
 
+  void evict(Collection<Uri> uris, boolean purgeDisk) {
+    if (uris == null || uris.isEmpty()) return;
+    Set<Uri> targets = new HashSet<>(uris);
+    List<CacheKey> removedKeys = new ArrayList<>();
+    for (CacheKey k : cache.snapshot().keySet()) {
+      if (targets.contains(k.uri())) {
+        cache.remove(k);
+        removedKeys.add(k);
+      }
+    }
+    for (DecodeJob job : inFlight.values()) {
+      if (targets.contains(job.key.uri())) {
+        inFlight.remove(job.key, job);
+        job.abortOnClose();
+        pool.remove(job);
+      }
+    }
+    Runnable pruneWaiting =
+        () -> {
+          waiting.removeIf(item -> targets.contains(item.uri()));
+          if (warmJob instanceof RequestHandle rh && targets.contains(rh.job.key.uri())) {
+            warmJob = null;
+            warming = false;
+            if (!closed && !waiting.isEmpty()) main.postDelayed(warmNext, 30);
+          }
+        };
+    if (Looper.myLooper() == Looper.getMainLooper()) pruneWaiting.run();
+    else if (!closed) main.post(pruneWaiting);
+    if (purgeDisk && !closed) {
+      diskWriter.execute(() -> purgeDiskTiles(targets, removedKeys));
+    }
+  }
+
   private static CacheKey key(Library.Item item, int edge) {
     return new CacheKey(item.uri(), item.modified(), item.size(), edge);
   }
@@ -143,9 +179,37 @@ final class Images {
     return cache.get(key(item, edge));
   }
 
-  private File diskFile(String key) {
-    return new File(
-        diskDir, UUID.nameUUIDFromBytes(key.getBytes(StandardCharsets.UTF_8)) + ".webp");
+  private static String uriTag(Uri uri) {
+    return UUID.nameUUIDFromBytes(uri.toString().getBytes(StandardCharsets.UTF_8)).toString();
+  }
+
+  private static String keyTag(CacheKey key) {
+    return UUID.nameUUIDFromBytes(key.diskKey().getBytes(StandardCharsets.UTF_8)).toString();
+  }
+
+  private File diskFile(CacheKey key) {
+    return new File(diskDir, uriTag(key.uri()) + "_" + keyTag(key) + ".webp");
+  }
+
+  private File legacyDiskFile(CacheKey key) {
+    return new File(diskDir, keyTag(key) + ".webp");
+  }
+
+  private void purgeDiskTiles(Set<Uri> targets, List<CacheKey> legacyKeys) {
+    if (!diskDir.isDirectory()) return;
+    for (int i = 0; i < legacyKeys.size(); i++) {
+      File legacy = legacyDiskFile(legacyKeys.get(i));
+      if (legacy.isFile()) legacy.delete();
+    }
+    File[] files = diskDir.listFiles();
+    if (files == null || files.length == 0) return;
+    Set<String> uriTags = new HashSet<>(targets.size() * 2);
+    for (Uri uri : targets) uriTags.add(uriTag(uri));
+    for (File file : files) {
+      String name = file.getName();
+      int sep = name.indexOf('_');
+      if (sep > 0 && uriTags.contains(name.substring(0, sep))) file.delete();
+    }
   }
 
   @SuppressWarnings("deprecation")
@@ -277,17 +341,26 @@ final class Images {
     Bitmap b = cache.get(key);
     if (b != null || closed || job.cancelled) return b;
     boolean isJxl = i.jxl();
-    File path = isJxl ? diskFile(key.diskKey()) : null;
-    if (path != null && path.isFile()) {
-      b = BitmapFactory.decodeFile(path.getPath());
+    File path = isJxl ? diskFile(key) : null;
+    File existing = null;
+    if (path != null) {
+      if (path.isFile()) {
+        existing = path;
+      } else {
+        File legacy = legacyDiskFile(key);
+        if (legacy.isFile()) existing = legacy;
+      }
+    }
+    if (existing != null) {
+      b = BitmapFactory.decodeFile(existing.getPath());
       if (b != null) {
         long now = System.currentTimeMillis();
-        if (now - path.lastModified() > DISK_TOUCH_INTERVAL_MS && !closed) {
-          File touch = path;
+        if (now - existing.lastModified() > DISK_TOUCH_INTERVAL_MS && !closed) {
+          File touch = existing;
           diskWriter.execute(() -> touch.setLastModified(now));
         }
       } else {
-        path.delete();
+        existing.delete();
       }
     }
     boolean fromDisk = b != null;
