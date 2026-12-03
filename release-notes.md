@@ -1,0 +1,6 @@
+Performance and animation smoothness improvements across decoding, library loading, scrolling, and the fullscreen viewer:
+
+- **Faster native decoding:** Preserved JPEG XL animation frame caches across loops, added SIMD/chunked pixel packing and budget-aware group-aligned banded rendering for large images, reduced memory overhead for thumbnails and grayscale images, and enabled fat LTO for native libraries.
+- **Responsive image pipeline & library:** Prioritized visible tiles (LIFO) with request cancellation and coalescing, eliminated redundant thumbnail decodes, added memory-pressure cache trimming, and moved burst/live-photo stack grouping to pure Java.
+- **Smoother grid scrolling & transitions:** Throttled gesture-exclusion updates during fast scrolling, reduced RecyclerView layout churn and tile overdraw with a shared view pool, and added velocity-matched tile transitions and hardware-accelerated album/selection animations.
+- **Fluid fullscreen viewer & gestures:** Triple-buffered animated JPEG XL playback with vsync alignment, critically-damped spring swipe physics, native `OverScroller` pan flings and logarithmic double-tap zoom, off-thread GPU uploads, and `ExoPlayer` reuse across media switches.
