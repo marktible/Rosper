@@ -11,8 +11,6 @@ import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.text.format.Formatter;
 import android.view.*;
-import android.view.animation.Interpolator;
-import android.view.animation.PathInterpolator;
 import android.widget.*;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
@@ -75,7 +73,6 @@ public final class MainActivity extends AppCompatActivity {
   private TrashRetention.Summary trashSummary = TrashRetention.Summary.EMPTY;
   private AlertDialog autoDeleteDialog;
   private Snackbar activeSnackbar;
-  private static final Interpolator ALBUM_INTERPOLATOR = new PathInterpolator(.22f, 0f, .20f, 1f);
   private final EnumMap<Destination, LibraryPage> pages = new EnumMap<>(Destination.class);
   private float density;
   private int headerOffset, albumIndexShift, albumFolderShift;
@@ -205,8 +202,8 @@ public final class MainActivity extends AppCompatActivity {
     tilePool = new RecyclerView.RecycledViewPool();
     tilePool.setMaxRecycledViews(0, 12);
     tilePool.setMaxRecycledViews(1, 40);
-    albumIndexShift = dp(16);
-    albumFolderShift = dp(28);
+    albumIndexShift = dp(22);
+    albumFolderShift = dp(32);
     library = Ui.column(this);
     library.setFocusableInTouchMode(true);
     root.addView(library, -1, -1);
@@ -329,6 +326,20 @@ public final class MainActivity extends AppCompatActivity {
     headerColumn.addView(search.view, -1, -2);
     pager = new ViewPager2(this);
     pager.setOffscreenPageLimit(1);
+    pager.setPageTransformer(
+        (page, position) -> {
+          float abs = Math.min(1f, Math.abs(position));
+          if (abs == 0f || settings.duration(1) == 0) {
+            page.setAlpha(1f);
+            page.setScaleX(1f);
+            page.setScaleY(1f);
+          } else {
+            page.setAlpha(1f - .14f * abs);
+            float scale = 1f - .022f * abs;
+            page.setScaleX(scale);
+            page.setScaleY(scale);
+          }
+        });
     ((RecyclerView) pager.getChildAt(0)).setItemAnimator(null);
     var scrollParams = new androidx.coordinatorlayout.widget.CoordinatorLayout.LayoutParams(-1, -1);
     scrollParams.setBehavior(
@@ -463,27 +474,159 @@ public final class MainActivity extends AppCompatActivity {
   }
 
   private void updateHeader() {
+    Destination previousTab = headerTab;
     headerTab = tab;
     var page = activePage();
     boolean home = tab.isHome();
     boolean inAlbum = tab == Destination.ALBUMS && folder != null;
-    pager.setVisibility(home ? View.VISIBLE : View.INVISIBLE);
+    updateStandaloneTransition(previousTab, home);
     nav.setVisibility(home ? View.VISIBLE : View.GONE);
-    for (var destination : List.of(Destination.SETTINGS, Destination.TRASH))
-      pages.get(destination).view.setVisibility(tab == destination ? View.VISIBLE : View.GONE);
     if (headerOffset != 0) header.setExpanded(true, false);
     scrollHandle.attach(page.timeline);
     openButton.setVisibility(home ? View.VISIBLE : View.GONE);
     optionsButton.setVisibility(home ? View.VISIBLE : View.GONE);
     updateTrashActions();
-    libraryBack.setVisibility(!home || inAlbum ? View.VISIBLE : View.GONE);
+    boolean showBack = !home || inAlbum;
+    boolean backAppearing =
+        previousTab != null && showBack && libraryBack.getVisibility() != View.VISIBLE;
+    libraryBack.animate().cancel();
+    libraryBack.setVisibility(showBack ? View.VISIBLE : View.GONE);
     libraryBack.setContentDescription(inAlbum ? "Back to albums" : "Back to library");
     libraryBack.setTooltipText(inAlbum ? "Back to albums" : "Back to library");
-    title.setText(inAlbum ? folder.replaceAll("/+$", "").replaceAll("^.*/", "") : tab.title);
+    if (backAppearing) {
+      int backDur = settings.duration(180);
+      if (backDur > 0) {
+        libraryBack.setAlpha(0f);
+        libraryBack.setScaleX(.75f);
+        libraryBack.setScaleY(.75f);
+        libraryBack
+            .animate()
+            .alpha(1f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(backDur)
+            .setInterpolator(Motion.EMPHASIZED_DECELERATE)
+            .start();
+      } else {
+        libraryBack.setAlpha(1f);
+        libraryBack.setScaleX(1f);
+        libraryBack.setScaleY(1f);
+      }
+    } else if (showBack) {
+      libraryBack.setAlpha(1f);
+      libraryBack.setScaleX(1f);
+      libraryBack.setScaleY(1f);
+    }
+    String nextTitle = inAlbum ? folder.replaceAll("/+$", "").replaceAll("^.*/", "") : tab.title;
+    boolean titleChanged = previousTab != null && !nextTitle.contentEquals(title.getText());
+    title.setText(nextTitle);
+    if (titleChanged) {
+      title.animate().cancel();
+      int titleDur = settings.duration(180);
+      if (titleDur > 0) {
+        float dir = root.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL ? -1f : 1f;
+        boolean forward = !home || inAlbum;
+        title.setAlpha(.3f);
+        title.setTranslationX((forward ? dir : -dir) * dp(10));
+        title
+            .animate()
+            .alpha(1f)
+            .translationX(0f)
+            .setDuration(titleDur)
+            .setInterpolator(Motion.EMPHASIZED_DECELERATE)
+            .start();
+      } else {
+        title.setAlpha(1f);
+        title.setTranslationX(0f);
+      }
+    }
     search.view.setVisibility(home ? View.VISIBLE : View.GONE);
     updateCount(page);
     updateSelectionBar();
     prefetchTiles(page.timeline);
+  }
+
+  private void updateStandaloneTransition(Destination previousTab, boolean home) {
+    boolean animate = previousTab != null && previousTab != tab;
+    int enterDur = animate ? settings.duration(240) : 0;
+    int exitDur = animate ? settings.duration(170) : 0;
+    pager.animate().cancel();
+    for (var destination : List.of(Destination.SETTINGS, Destination.TRASH)) {
+      View pageView = pages.get(destination).view;
+      pageView.animate().cancel();
+      if (tab == destination) {
+        pageView.setVisibility(View.VISIBLE);
+        if (enterDur > 0) {
+          pageView.setAlpha(0f);
+          pageView.setTranslationY(dp(18));
+          pageView.setScaleX(.985f);
+          pageView.setScaleY(.985f);
+          pageView
+              .animate()
+              .withLayer()
+              .alpha(1f)
+              .translationY(0f)
+              .scaleX(1f)
+              .scaleY(1f)
+              .setDuration(enterDur)
+              .setInterpolator(Motion.EMPHASIZED_DECELERATE)
+              .start();
+        } else {
+          pageView.setAlpha(1f);
+          pageView.setTranslationY(0f);
+          pageView.setScaleX(1f);
+          pageView.setScaleY(1f);
+        }
+      } else if (destination == previousTab
+          && exitDur > 0
+          && pageView.getVisibility() == View.VISIBLE) {
+        Destination exiting = destination;
+        pageView
+            .animate()
+            .withLayer()
+            .alpha(0f)
+            .translationY(dp(14))
+            .scaleX(.985f)
+            .scaleY(.985f)
+            .setDuration(exitDur)
+            .setInterpolator(Motion.EMPHASIZED_ACCELERATE)
+            .withEndAction(
+                () -> {
+                  if (tab != exiting) {
+                    pageView.setVisibility(View.GONE);
+                    pageView.setAlpha(1f);
+                    pageView.setTranslationY(0f);
+                    pageView.setScaleX(1f);
+                    pageView.setScaleY(1f);
+                  }
+                })
+            .start();
+      } else {
+        pageView.setVisibility(View.GONE);
+        pageView.setAlpha(1f);
+        pageView.setTranslationY(0f);
+        pageView.setScaleX(1f);
+        pageView.setScaleY(1f);
+      }
+    }
+    pager.setVisibility(home ? View.VISIBLE : View.INVISIBLE);
+    if (home && previousTab != null && !previousTab.isHome() && enterDur > 0) {
+      pager.setAlpha(.55f);
+      pager.setScaleX(.985f);
+      pager.setScaleY(.985f);
+      pager
+          .animate()
+          .alpha(1f)
+          .scaleX(1f)
+          .scaleY(1f)
+          .setDuration(settings.duration(220))
+          .setInterpolator(Motion.EMPHASIZED_DECELERATE)
+          .start();
+    } else {
+      pager.setAlpha(1f);
+      pager.setScaleX(1f);
+      pager.setScaleY(1f);
+    }
   }
 
   void prefetchTiles(Timeline grid) {
@@ -521,7 +664,10 @@ public final class MainActivity extends AppCompatActivity {
   private void setAlbumHardwareLayer(boolean active) {
     if (albumLayerActive == active || albumFolder == null) return;
     albumLayerActive = active;
-    albumFolder.view.setLayerType(active ? View.LAYER_TYPE_HARDWARE : View.LAYER_TYPE_NONE, null);
+    int layer = active ? View.LAYER_TYPE_HARDWARE : View.LAYER_TYPE_NONE;
+    albumFolder.view.setLayerType(layer, null);
+    LibraryPage albums = pages.get(Destination.ALBUMS);
+    if (albums != null) albums.content.setLayerType(layer, null);
   }
 
   private void cancelAlbumPreDraw() {
@@ -552,7 +698,8 @@ public final class MainActivity extends AppCompatActivity {
             ? View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
             : View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
     float target = entering ? 1f : 0f;
-    int duration = settings.duration(Math.round(260 * Math.abs(target - albumProgress)));
+    int duration =
+        settings.duration(Math.round((entering ? 280 : 240) * Math.abs(target - albumProgress)));
     if (duration == 0) {
       finishAlbum(entering);
       return;
@@ -562,8 +709,9 @@ public final class MainActivity extends AppCompatActivity {
         () -> {
           albumMotion = android.animation.ValueAnimator.ofFloat(albumProgress, target);
           albumMotion.setDuration(duration);
-          albumMotion.setInterpolator(ALBUM_INTERPOLATOR);
-          albumMotion.addUpdateListener(frame -> setAlbumProgress((float) frame.getAnimatedValue()));
+          albumMotion.setInterpolator(Motion.EMPHASIZED);
+          albumMotion.addUpdateListener(
+              frame -> setAlbumProgress((float) frame.getAnimatedValue()));
           albumMotion.addListener(
               new android.animation.AnimatorListenerAdapter() {
                 @Override
@@ -601,8 +749,15 @@ public final class MainActivity extends AppCompatActivity {
     float direction = root.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL ? -1f : 1f;
     var index = pages.get(Destination.ALBUMS).content;
     index.setTranslationX(-direction * albumIndexShift * progress);
+    float indexScale = 1f - .04f * progress;
+    index.setScaleX(indexScale);
+    index.setScaleY(indexScale);
+    index.setAlpha(1f - .35f * progress);
     albumFolder.view.setAlpha(progress);
-    albumFolder.view.setTranslationX(direction * albumFolderShift * (1 - progress));
+    albumFolder.view.setTranslationX(direction * albumFolderShift * (1f - progress));
+    float folderScale = .96f + .04f * progress;
+    albumFolder.view.setScaleX(folderScale);
+    albumFolder.view.setScaleY(folderScale);
   }
 
   void refreshLibrary() {
@@ -647,8 +802,7 @@ public final class MainActivity extends AppCompatActivity {
   }
 
   private TrashRetention.Summary refreshTrashSummary() {
-    trashSummary =
-        retention.summarize(trashed, settings.trashDays(), System.currentTimeMillis());
+    trashSummary = retention.summarize(trashed, settings.trashDays(), System.currentTimeMillis());
     return trashSummary;
   }
 
@@ -762,17 +916,39 @@ public final class MainActivity extends AppCompatActivity {
       }
       visible = shown;
       boolean isTrashPage = destination == Destination.TRASH;
-      Timeline.TrashBanner banner = isTrashPage && !shown.isEmpty() ? buildTrashBanner(shown) : null;
+      Timeline.TrashBanner banner =
+          isTrashPage && !shown.isEmpty() ? buildTrashBanner(shown) : null;
       total = timeline.show(shown, albums, isTrashPage, banner);
       int emptyVis = total == 0 ? View.VISIBLE : View.GONE;
+      boolean emptyAppearing = emptyVis == View.VISIBLE && empty.getVisibility() != View.VISIBLE;
       if (empty.getVisibility() != emptyVis) empty.setVisibility(emptyVis);
       if (empty.getChildCount() > 0) empty.removeAllViews();
-      if (total > 0) return;
+      if (total > 0) {
+        empty.animate().cancel();
+        empty.setAlpha(1f);
+        empty.setTranslationY(0f);
+        return;
+      }
       if (!loaded) {
         empty.addView(new ProgressBar(MainActivity.this));
         return;
       }
       fillEmpty(empty, destination);
+      if (emptyAppearing) {
+        int emptyDur = settings.duration(200);
+        if (emptyDur > 0) {
+          empty.animate().cancel();
+          empty.setAlpha(0f);
+          empty.setTranslationY(dp(12));
+          empty
+              .animate()
+              .alpha(1f)
+              .translationY(0f)
+              .setDuration(emptyDur)
+              .setInterpolator(Motion.EMPHASIZED_DECELERATE)
+              .start();
+        }
+      }
     }
   }
 
@@ -982,9 +1158,7 @@ public final class MainActivity extends AppCompatActivity {
                 itemCount == 1 ? "Moved to Trash" : "Moved " + itemCount + " items to Trash";
             if (!targets.isEmpty()) {
               snackbar(
-                  label,
-                  "Undo",
-                  () -> trashRequest(targets, targets, itemCount, RESTORE_TRASH));
+                  label, "Undo", () -> trashRequest(targets, targets, itemCount, RESTORE_TRASH));
             } else {
               snackbar(label, null, null);
             }
@@ -1196,39 +1370,49 @@ public final class MainActivity extends AppCompatActivity {
     selectionBar.setClickable(selecting);
     if (selecting && !wasVisible) {
       selectionBar.animate().cancel();
+      libraryBar.animate().cancel();
       setSelectionBarHardwareLayer(false);
       selectionBar.setVisibility(View.VISIBLE);
       libraryBar.setVisibility(View.INVISIBLE);
-      int dur = settings.duration(150);
+      int dur = settings.duration(180);
       if (dur == 0) {
         selectionBar.setAlpha(1f);
+        selectionBar.setTranslationY(0f);
       } else {
         setSelectionBarHardwareLayer(true);
         selectionBar.setAlpha(0f);
+        selectionBar.setTranslationY(-dp(8));
         selectionBar
             .animate()
             .alpha(1f)
+            .translationY(0f)
             .setDuration(dur)
+            .setInterpolator(Motion.EMPHASIZED_DECELERATE)
             .withEndAction(() -> setSelectionBarHardwareLayer(false))
             .start();
       }
     } else if (selecting) {
       if (entering) {
         selectionBar.animate().cancel();
-        if (selectionBar.getAlpha() >= 1f) {
+        libraryBar.animate().cancel();
+        if (selectionBar.getAlpha() >= 1f && selectionBar.getTranslationY() == 0f) {
           setSelectionBarHardwareLayer(false);
           selectionBar.setAlpha(1f);
+          selectionBar.setTranslationY(0f);
         } else {
-          int dur = settings.duration(120);
+          int dur = settings.duration(150);
           if (dur == 0) {
             setSelectionBarHardwareLayer(false);
             selectionBar.setAlpha(1f);
+            selectionBar.setTranslationY(0f);
           } else {
             setSelectionBarHardwareLayer(true);
             selectionBar
                 .animate()
                 .alpha(1f)
+                .translationY(0f)
                 .setDuration(dur)
+                .setInterpolator(Motion.EMPHASIZED_DECELERATE)
                 .withEndAction(() -> setSelectionBarHardwareLayer(false))
                 .start();
           }
@@ -1237,28 +1421,44 @@ public final class MainActivity extends AppCompatActivity {
       libraryBar.setVisibility(View.INVISIBLE);
     } else if (wasActive) {
       selectionBar.animate().cancel();
+      libraryBar.animate().cancel();
       libraryBar.setVisibility(View.VISIBLE);
-      int dur = settings.duration(120);
+      int dur = settings.duration(140);
       if (dur == 0) {
         setSelectionBarHardwareLayer(false);
         selectionBar.setAlpha(0f);
+        selectionBar.setTranslationY(0f);
         selectionBar.setVisibility(View.INVISIBLE);
+        libraryBar.setAlpha(1f);
       } else {
         setSelectionBarHardwareLayer(true);
+        libraryBar.setAlpha(.4f);
+        libraryBar
+            .animate()
+            .alpha(1f)
+            .setDuration(settings.duration(160))
+            .setInterpolator(Motion.EMPHASIZED_DECELERATE)
+            .start();
         selectionBar
             .animate()
             .alpha(0f)
+            .translationY(-dp(6))
             .setDuration(dur)
+            .setInterpolator(Motion.EMPHASIZED_ACCELERATE)
             .withEndAction(
                 () -> {
                   setSelectionBarHardwareLayer(false);
-                  if (!selecting()) selectionBar.setVisibility(View.INVISIBLE);
+                  if (!selecting()) {
+                    selectionBar.setVisibility(View.INVISIBLE);
+                    selectionBar.setTranslationY(0f);
+                  }
                 })
             .start();
       }
     } else if (!wasVisible) {
       selectionBar.setVisibility(View.INVISIBLE);
       libraryBar.setVisibility(View.VISIBLE);
+      libraryBar.setAlpha(1f);
     }
     if (entering) search.finishEditing();
     search.setEnabled(!selecting);
@@ -1478,10 +1678,8 @@ public final class MainActivity extends AppCompatActivity {
   }
 
   void cleanupExpiredTrashDirect() {
-    if (Build.VERSION.SDK_INT < 30
-        || resolvingTrash
-        || deletingSilently
-        || !pendingBatch.isEmpty()) return;
+    if (Build.VERSION.SDK_INT < 30 || resolvingTrash || deletingSilently || !pendingBatch.isEmpty())
+      return;
     retention.clearSnoozes();
     TrashRetention.Summary summary = refreshTrashSummary();
     if (summary.expiredUris().isEmpty()) return;
@@ -1497,8 +1695,7 @@ public final class MainActivity extends AppCompatActivity {
         || deletingSilently
         || !pendingBatch.isEmpty()) return;
     var uris = new LinkedHashSet<Uri>();
-    for (var stack : trashed)
-      for (var item : stack.allItems()) uris.add(item.uri());
+    for (var stack : trashed) for (var item : stack.allItems()) uris.add(item.uri());
     if (uris.isEmpty()) return;
     int count = trashed.size();
     String size = Formatter.formatShortFileSize(this, Library.totalSizeBytes(trashed));
@@ -1528,8 +1725,7 @@ public final class MainActivity extends AppCompatActivity {
         || deletingSilently
         || !pendingBatch.isEmpty()) return;
     var uris = new LinkedHashSet<Uri>();
-    for (var stack : trashed)
-      for (var item : stack.allItems()) uris.add(item.uri());
+    for (var stack : trashed) for (var item : stack.allItems()) uris.add(item.uri());
     if (uris.isEmpty()) return;
     int count = trashed.size();
     String size = Formatter.formatShortFileSize(this, Library.totalSizeBytes(trashed));
@@ -1595,7 +1791,9 @@ public final class MainActivity extends AppCompatActivity {
       } else {
         String next = TrashRetention.nextExpiryPhrase(summary.nextExpiryMs(), now);
         policy =
-            next.isEmpty() ? schedule + " · Android clears Trash after 30 days" : schedule + " · " + next;
+            next.isEmpty()
+                ? schedule + " · Android clears Trash after 30 days"
+                : schedule + " · " + next;
       }
     } else {
       String next = TrashRetention.nextExpiryPhrase(summary.nextExpiryMs(), now);
@@ -1691,8 +1889,7 @@ public final class MainActivity extends AppCompatActivity {
         trashSummary.dueBytes() > 0L
             ? " (" + Formatter.formatShortFileSize(this, trashSummary.dueBytes()) + ")"
             : "";
-    String text =
-        n + (n == 1 ? " expired item in Trash" : " expired items in Trash") + size;
+    String text = n + (n == 1 ? " expired item in Trash" : " expired items in Trash") + size;
     snackbar(
         text,
         "Clean up",
@@ -2056,8 +2253,7 @@ public final class MainActivity extends AppCompatActivity {
     }
   }
 
-  private static List<Library.Stack> filterStacks(
-      List<Library.Stack> source, Set<Uri> removed) {
+  private static List<Library.Stack> filterStacks(List<Library.Stack> source, Set<Uri> removed) {
     if (source.isEmpty()) return source;
     List<Library.Stack> updated = null;
     for (int i = 0; i < source.size(); i++) {
@@ -2280,17 +2476,18 @@ public final class MainActivity extends AppCompatActivity {
   }
 
   void returnToLibrary() {
-    returnToLibrary(0f);
+    returnToLibrary(0f, 0f);
   }
 
-  void returnToLibrary(float velocity) {
+  void returnToLibrary(float velocityX, float velocityY) {
     if (viewer == null) return;
     library.setVisibility(View.VISIBLE);
     Viewer opened = viewer;
     Timeline timeline = activePage().timeline;
     opened.closeTo(
         timeline == null ? null : timeline.visibleTile(opened.item()),
-        velocity,
+        velocityX,
+        velocityY,
         () -> {
           if (viewer == opened) closeViewer();
         });
@@ -2380,6 +2577,14 @@ public final class MainActivity extends AppCompatActivity {
     if (selectionBar != null) {
       selectionBar.animate().cancel();
       setSelectionBarHardwareLayer(false);
+    }
+    if (libraryBar != null) libraryBar.animate().cancel();
+    if (title != null) title.animate().cancel();
+    if (libraryBack != null) libraryBack.animate().cancel();
+    if (pager != null) pager.animate().cancel();
+    for (var destination : List.of(Destination.SETTINGS, Destination.TRASH)) {
+      LibraryPage page = pages.get(destination);
+      if (page != null) page.view.animate().cancel();
     }
     if (autoDeleteDialog != null) {
       autoDeleteDialog.setOnDismissListener(null);

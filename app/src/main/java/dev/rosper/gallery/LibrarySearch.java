@@ -70,7 +70,10 @@ final class LibrarySearch {
         });
     search.addView(field, new LinearLayout.LayoutParams(0, -1, 1));
     clear = Ui.icon(a, R.drawable.ic_clear, "Clear search", muted, this::clear);
-    clear.setVisibility(lastQuery.isEmpty() ? View.GONE : View.VISIBLE);
+    boolean hasInitialQuery = !lastQuery.isEmpty();
+    clear.setVisibility(hasInitialQuery ? View.VISIBLE : View.GONE);
+    clear.setClickable(hasInitialQuery);
+    clear.setAlpha(hasInitialQuery ? 1f : 0f);
     search.addView(clear, a.dp(48), -1);
     field.addTextChangedListener(
         new TextWatcher() {
@@ -79,8 +82,7 @@ final class LibrarySearch {
 
           @Override
           public void onTextChanged(CharSequence text, int start, int before, int count) {
-            int visibility = text.length() == 0 ? View.GONE : View.VISIBLE;
-            if (clear.getVisibility() != visibility) clear.setVisibility(visibility);
+            setClearVisible(text.length() > 0);
             if (text.length() == lastQuery.length() && TextUtils.equals(text, lastQuery)) return;
             lastQuery = text.toString();
             searchChanged.accept(lastQuery);
@@ -135,11 +137,65 @@ final class LibrarySearch {
     if (field.length() > 0) field.setText("");
   }
 
+  private void setClearVisible(boolean visible) {
+    boolean currentlyVisible = clear.getVisibility() == View.VISIBLE && clear.isClickable();
+    if (visible == currentlyVisible) return;
+    clear.animate().cancel();
+    clear.setClickable(visible);
+    int dur = a.settings.duration(visible ? 140 : 110);
+    if (visible) {
+      clear.setVisibility(View.VISIBLE);
+      if (dur == 0) {
+        clear.setAlpha(1f);
+        clear.setScaleX(1f);
+        clear.setScaleY(1f);
+      } else {
+        if (clear.getAlpha() <= .05f) {
+          clear.setScaleX(.6f);
+          clear.setScaleY(.6f);
+        }
+        clear
+            .animate()
+            .alpha(1f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(dur)
+            .setInterpolator(Motion.EMPHASIZED_DECELERATE)
+            .start();
+      }
+    } else if (dur == 0) {
+      clear.setAlpha(0f);
+      clear.setScaleX(.6f);
+      clear.setScaleY(.6f);
+      clear.setVisibility(View.GONE);
+    } else {
+      clear
+          .animate()
+          .alpha(0f)
+          .scaleX(.6f)
+          .scaleY(.6f)
+          .setDuration(dur)
+          .setInterpolator(Motion.EMPHASIZED_ACCELERATE)
+          .withEndAction(
+              () -> {
+                if (!clear.isClickable()) clear.setVisibility(View.GONE);
+              })
+          .start();
+    }
+  }
+
   void setEnabled(boolean enabled) {
     field.setEnabled(enabled);
     clear.setEnabled(enabled);
     mediaType.setEnabled(enabled);
-    view.setAlpha(enabled ? 1f : .55f);
+    float targetAlpha = enabled ? 1f : .55f;
+    view.animate().cancel();
+    int dur = a.settings.duration(150);
+    if (dur == 0 || Math.abs(view.getAlpha() - targetAlpha) < .005f) {
+      view.setAlpha(targetAlpha);
+    } else {
+      view.animate().alpha(targetAlpha).setDuration(dur).setInterpolator(Motion.DECELERATE).start();
+    }
   }
 
   void finishEditing() {

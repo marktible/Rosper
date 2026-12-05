@@ -13,11 +13,8 @@ import android.os.*;
 import android.text.TextUtils;
 import android.text.format.Formatter;
 import android.view.*;
-import android.view.animation.Interpolator;
-import android.view.animation.PathInterpolator;
 import android.widget.*;
 import androidx.exifinterface.media.ExifInterface;
-import androidx.interpolator.view.animation.FastOutSlowInInterpolator;
 import androidx.media3.common.*;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.exoplayer.ExoPlayer;
@@ -42,8 +39,6 @@ final class Viewer {
   private static final int VIDEO_FRAME_TIMEOUT_MS = 48;
   private static final int VIDEO_FRAME_MAX_EDGE = 1440;
   private static final int ANIM_BUFFERS = 3;
-  private static final Interpolator CHROME_INTERPOLATOR = new FastOutSlowInInterpolator();
-  private static final Interpolator EXIT_INTERPOLATOR = new PathInterpolator(.18f, .35f, .25f, 1f);
 
   private static final class CachedEntry {
     final Bitmap bitmap;
@@ -98,15 +93,15 @@ final class Viewer {
 
   private final FrameLayout stage;
   private final SwipeStage swipe;
-  private final LinearLayout bar, bottom, actions;
+  private final LinearLayout bar, headerLabels, bottom, actions;
   private final MaterialButton restoreButton, trashDeleteButton, motionButton;
   private final ImageButton favoriteButton, shareButton, deleteButton;
   private final ColorStateList primaryTint, inkTint;
-  private final int dp8, dp10, dp18, dp46, dp54;
+  private final int dp4, dp8, dp10, dp14, dp18, dp46, dp54;
   private final ColorDrawable backdrop;
   private PlayerControlView playback;
   private ImageView poster;
-  private boolean dismissing, firstVideoFrame, chromeLayered, swipeLayered;
+  private boolean dismissing, firstVideoFrame, chromeLayered, swipeLayered, hasShownItem;
   private androidx.core.graphics.Insets safeArea = androidx.core.graphics.Insets.NONE;
   private ZoomVideo videoZoom;
   private PlayerView video;
@@ -181,8 +176,10 @@ final class Viewer {
     metadata.allowCoreThreadTimeOut(true);
     primaryTint = ColorStateList.valueOf(a.color(R.color.primary));
     inkTint = ColorStateList.valueOf(a.color(R.color.ink));
+    dp4 = a.dp(4);
     dp8 = a.dp(8);
     dp10 = a.dp(10);
+    dp14 = a.dp(14);
     dp18 = a.dp(18);
     dp46 = a.dp(46);
     dp54 = a.dp(54);
@@ -202,15 +199,15 @@ final class Viewer {
         Ui.icon(a, R.drawable.ic_back, "Back to library", a.color(R.color.ink), a::returnToLibrary),
         a.dp(48),
         a.dp(48));
-    LinearLayout labels = Ui.column(a);
-    Ui.pad(labels, 6, 0, 0, 0);
+    headerLabels = Ui.column(a);
+    Ui.pad(headerLabels, 6, 0, 0, 0);
     name = Ui.label(a, "", 17, a.color(R.color.ink));
     name.setSingleLine();
     name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
     caption = Ui.label(a, "", 12, a.color(R.color.muted));
-    labels.addView(name);
-    labels.addView(caption);
-    bar.addView(labels, Ui.weight());
+    headerLabels.addView(name);
+    headerLabels.addView(caption);
+    bar.addView(headerLabels, Ui.weight());
     bar.addView(
         Ui.icon(a, R.drawable.ic_info, "File details", a.color(R.color.ink), this::details),
         a.dp(48),
@@ -289,6 +286,7 @@ final class Viewer {
             () -> {
               a.toggleFavorite(item());
               controls();
+              animateFavoritePulse(a.isFavorite(item()));
             });
     motionButton =
         Ui.button(
@@ -356,8 +354,8 @@ final class Viewer {
     controls.animate().cancel();
     if (showChrome) controls.setVisibility(View.VISIBLE);
     float alpha = showChrome ? 1f : 0f;
-    float translation = showChrome ? 0 : direction * dp10;
-    int duration = a.settings.duration(190);
+    float translation = showChrome ? 0 : direction * dp14;
+    int duration = a.settings.duration(showChrome ? 220 : 170);
     if (duration == 0) {
       controls.setAlpha(alpha);
       controls.setTranslationY(translation);
@@ -369,12 +367,51 @@ final class Viewer {
         .withLayer()
         .alpha(alpha)
         .translationY(translation)
-        .setInterpolator(CHROME_INTERPOLATOR)
+        .setInterpolator(showChrome ? Motion.EMPHASIZED_DECELERATE : Motion.EMPHASIZED_ACCELERATE)
         .setDuration(duration)
         .withEndAction(
             () -> {
               if (!showChrome) hideChrome(controls);
             })
+        .start();
+  }
+
+  private void animateFavoritePulse(boolean favorited) {
+    favoriteButton.animate().cancel();
+    int dur = a.settings.duration(favorited ? 240 : 160);
+    if (dur == 0) {
+      favoriteButton.setScaleX(1f);
+      favoriteButton.setScaleY(1f);
+      return;
+    }
+    float startScale = favorited ? .72f : .86f;
+    favoriteButton.setScaleX(startScale);
+    favoriteButton.setScaleY(startScale);
+    favoriteButton
+        .animate()
+        .scaleX(1f)
+        .scaleY(1f)
+        .setDuration(dur)
+        .setInterpolator(favorited ? Motion.SPRING_POP : Motion.EMPHASIZED_DECELERATE)
+        .start();
+  }
+
+  private void animateHeaderCrossfade() {
+    headerLabels.animate().cancel();
+    int dur = a.settings.duration(160);
+    if (dur == 0) {
+      headerLabels.setAlpha(1f);
+      headerLabels.setTranslationY(0f);
+      return;
+    }
+    headerLabels.setAlpha(.35f);
+    headerLabels.setTranslationY(dp4);
+    headerLabels
+        .animate()
+        .alpha(1f)
+        .translationY(0f)
+        .setDuration(dur)
+        .setInterpolator(Motion.EMPHASIZED_DECELERATE)
         .start();
   }
 
@@ -485,7 +522,8 @@ final class Viewer {
             labels,
             selected,
             (dialog, position) -> {
-              if (player == active && video != null) active.setPlaybackSpeed(VIDEO_SPEEDS[position]);
+              if (player == active && video != null)
+                active.setPlaybackSpeed(VIDEO_SPEEDS[position]);
               dialog.dismiss();
             })
         .show();
@@ -604,7 +642,7 @@ final class Viewer {
     if (!videoSurface) setSwipeHardwareLayer(true);
     exit = ValueAnimator.ofFloat(0f, 1f);
     exit.setDuration(duration);
-    exit.setInterpolator(EXIT_INTERPOLATOR);
+    exit.setInterpolator(Motion.EMPHASIZED);
     exit.addUpdateListener(
         animation -> {
           float t = (float) animation.getAnimatedValue(), remaining = 1f - t;
@@ -707,9 +745,7 @@ final class Viewer {
                           Images.source(a, candidate),
                           (dec, im, src) -> Images.scale(dec, im.getSize(), edge));
                 }
-                if (!closed
-                    && b != null
-                    && b.getAllocationByteCount() <= nearby.maxSize() / 2) {
+                if (!closed && b != null && b.getAllocationByteCount() <= nearby.maxSize() / 2) {
                   b.prepareToDraw();
                   if (nearby.get(candidate) == null) {
                     nearby.put(candidate, new CachedEntry(b, false, 0, 0, false));
@@ -760,7 +796,7 @@ final class Viewer {
     transition.start();
   }
 
-  void closeTo(ImageView tile, float velocity, Runnable finished) {
+  void closeTo(ImageView tile, float velocityX, float velocityY, Runnable finished) {
     if (closing) return;
     closing = true;
     if (transition != null) {
@@ -786,13 +822,14 @@ final class Viewer {
     float background = backdrop.getAlpha() / 255f;
     float chrome = bar.getVisibility() == View.VISIBLE ? bar.getAlpha() : 0f;
     if (video != null && video.getVideoSurfaceView() instanceof SurfaceView surface) {
-      closeVideo(surface, tile, duration, background, chrome, velocity, finished);
+      closeVideo(surface, tile, duration, background, chrome, velocityX, velocityY, finished);
     } else if (image.getParent() == stage && image.getDrawable() != null) {
       RectF bounds = new RectF();
       image.imageBounds(bounds);
-      closeMedia(tile, image, bounds, null, duration, background, chrome, velocity, finished);
+      closeMedia(
+          tile, image, bounds, null, duration, background, chrome, velocityX, velocityY, finished);
     } else {
-      fadeOut(background, chrome, velocity, finished);
+      fadeOut(background, chrome, velocityX, velocityY, finished);
     }
   }
 
@@ -802,14 +839,16 @@ final class Viewer {
       int duration,
       float background,
       float chrome,
-      float velocity,
+      float velocityX,
+      float velocityY,
       Runnable finished) {
-    Runnable fallback = () -> fadeOut(background, chrome, velocity, finished);
+    Runnable fallback = () -> fadeOut(background, chrome, velocityX, velocityY, finished);
     if (!firstVideoFrame || !surface.getHolder().getSurface().isValid()) {
       if (poster != null && poster.getDrawable() != null) {
         RectF bounds = new RectF(poster.getDrawable().getBounds());
         poster.getImageMatrix().mapRect(bounds);
-        closeVideoFrame(tile, poster, bounds, duration, background, chrome, velocity, finished);
+        closeVideoFrame(
+            tile, poster, bounds, duration, background, chrome, velocityX, velocityY, finished);
       } else {
         fallback.run();
       }
@@ -866,7 +905,8 @@ final class Viewer {
             still.setImageMatrix(transform);
             still.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             stage.addView(still, -1, -1);
-            closeVideoFrame(tile, still, bounds, duration, background, chrome, velocity, finished);
+            closeVideoFrame(
+                tile, still, bounds, duration, background, chrome, velocityX, velocityY, finished);
           },
           main);
     } catch (IllegalArgumentException | OutOfMemoryError ignored) {
@@ -882,14 +922,25 @@ final class Viewer {
       int duration,
       float background,
       float chrome,
-      float velocity,
+      float velocityX,
+      float velocityY,
       Runnable finished) {
     // Use the visible crop as the starting rectangle, including any zoom and pan.
     if (!bounds.intersect(0, 0, stage.getWidth(), stage.getHeight())) bounds.setEmpty();
     Bitmap thumbnail =
         tile != null && tile.getDrawable() instanceof BitmapDrawable b ? b.getBitmap() : null;
     video.setVisibility(View.INVISIBLE);
-    closeMedia(tile, still, bounds, thumbnail, duration, background, chrome, velocity, finished);
+    closeMedia(
+        tile,
+        still,
+        bounds,
+        thumbnail,
+        duration,
+        background,
+        chrome,
+        velocityX,
+        velocityY,
+        finished);
   }
 
   private void closeMedia(
@@ -900,12 +951,13 @@ final class Viewer {
       int duration,
       float background,
       float chrome,
-      float velocity,
+      float velocityX,
+      float velocityY,
       Runnable finished) {
     if (tile != null
         && tile.isAttachedToWindow()
         && tile.getLocalVisibleRect(new Rect())
-        && stage.getTranslationX() == 0f
+        && !swipe.isPaging()
         && !bounds.isEmpty()) {
       if (chrome > 0f) setChromeHardwareLayer(true);
       transition =
@@ -923,13 +975,14 @@ final class Viewer {
                 setChromeHardwareLayer(false);
                 finished.run();
               });
-      transition.startFrom(media, bounds, background, chrome, velocity);
+      transition.startFrom(media, bounds, background, chrome, velocityX, velocityY);
     } else {
-      fadeOut(background, chrome, velocity, finished);
+      fadeOut(background, chrome, velocityX, velocityY, finished);
     }
   }
 
-  private void fadeOut(float background, float chrome, float velocity, Runnable finished) {
+  private void fadeOut(
+      float background, float chrome, float velocityX, float velocityY, Runnable finished) {
     int duration = a.settings.duration(230);
     if (duration == 0) {
       setChromeHardwareLayer(false);
@@ -941,14 +994,15 @@ final class Viewer {
         video != null
             && video.getVisibility() == View.VISIBLE
             && video.getVideoSurfaceView() instanceof SurfaceView;
-    float travel =
-        swipe.dismissFraction() > 0 ? dp54 + Math.min(dp46, velocity * .024f) : dp18;
+    boolean fromDismiss = swipe.dismissFraction() > 0f;
+    float travelX = fromDismiss ? Math.max(-dp46, Math.min(dp46, velocityX * .020f)) : 0f;
+    float travelY = fromDismiss ? dp54 + Math.min(dp46, Math.max(0f, velocityY) * .024f) : dp18;
     float dragX = stage.getTranslationX(), dragY = stage.getTranslationY();
     if (chrome > 0f) setChromeHardwareLayer(true);
     if (!videoSurface) setSwipeHardwareLayer(true);
     exit = ValueAnimator.ofFloat(0f, 1f);
     exit.setDuration(duration);
-    exit.setInterpolator(EXIT_INTERPOLATOR);
+    exit.setInterpolator(Motion.EMPHASIZED);
     exit.addUpdateListener(
         animation -> {
           float t = (float) animation.getAnimatedValue(), remaining = 1f - t;
@@ -957,8 +1011,8 @@ final class Viewer {
           swipe.setScaleX(scale);
           swipe.setScaleY(scale);
           // Preserve the drag offset in screen coordinates as the outer viewport shrinks.
-          swipe.setTranslationX(dragX * (1f - scale));
-          swipe.setTranslationY(dragY * (1f - scale) + travel * t);
+          swipe.setTranslationX(dragX * (1f - scale) + travelX * t);
+          swipe.setTranslationY(dragY * (1f - scale) + travelY * t);
           if (!videoSurface) swipe.setAlpha(remaining);
           backdrop.setAlpha(Math.round(255 * background * remaining));
           transitionChrome(chrome * remaining);
@@ -1128,8 +1182,17 @@ final class Viewer {
     int token = generation;
     if (!opening) warmNeighbors();
     burst.show(stack.members(), member);
-    name.setText(item.name());
-    caption.setText(captionFor(item));
+    String nextName = item.name();
+    String nextCaption = captionFor(item);
+    boolean headerChanged =
+        hasShownItem
+            && !opening
+            && (!nextName.contentEquals(name.getText())
+                || !nextCaption.contentEquals(caption.getText()));
+    name.setText(nextName);
+    caption.setText(nextCaption);
+    hasShownItem = true;
+    if (headerChanged && showChrome) animateHeaderCrossfade();
     controls();
     if (item.video()) {
       play(item, false);
@@ -1156,13 +1219,25 @@ final class Viewer {
       }
       return;
     }
-    Bitmap preferred = cachedEntry != null ? cachedEntry.bitmap : a.images.cached(item, a.tileEdge());
+    Bitmap preferred =
+        cachedEntry != null ? cachedEntry.bitmap : a.images.cached(item, a.tileEdge());
     Bitmap cached = preferred == null ? stripPreview : preferred;
     if (cached != null) image.display(new BitmapDrawable(a.getResources(), cached), true);
     ProgressBar spinner = null;
     if (cached == null) {
       spinner = new ProgressBar(a);
       stage.addView(spinner, new FrameLayout.LayoutParams(a.dp(38), a.dp(38), Gravity.CENTER));
+      int fadeIn = a.settings.duration(140);
+      if (fadeIn > 0) {
+        spinner.setAlpha(0f);
+        spinner
+            .animate()
+            .alpha(1f)
+            .setStartDelay(80)
+            .setDuration(fadeIn)
+            .setInterpolator(Motion.DECELERATE)
+            .start();
+      }
     }
     final ProgressBar loadingSpinner = spinner;
     var metrics = a.getResources().getDisplayMetrics();
@@ -1420,8 +1495,7 @@ final class Viewer {
     boolean hasMotion = embedded || stack.motion() != null;
     motionButton.setVisibility(hasMotion ? View.VISIBLE : View.GONE);
     if (hasMotion) motionButton.setText(motionPlaying ? "Show photo" : "Play live");
-    String deleteDescription =
-        a.canMoveToTrash(item()) ? "Move to Trash" : "Delete permanently";
+    String deleteDescription = a.canMoveToTrash(item()) ? "Move to Trash" : "Delete permanently";
     deleteButton.setContentDescription(deleteDescription);
     deleteButton.setTooltipText(deleteDescription);
   }
@@ -1491,6 +1565,7 @@ final class Viewer {
           .withLayer()
           .alpha(0f)
           .setDuration(duration)
+          .setInterpolator(Motion.DECELERATE)
           .withEndAction(() -> stage.removeView(placeholder))
           .start();
   }
@@ -1547,10 +1622,7 @@ final class Viewer {
   }
 
   private void reset(
-      boolean keepImage,
-      Library.Item nextCurrent,
-      Library.Item nextLeft,
-      Library.Item nextRight) {
+      boolean keepImage, Library.Item nextCurrent, Library.Item nextLeft, Library.Item nextRight) {
     swipe.reset();
     image.stopMotion();
     detailRequest++;
@@ -1643,6 +1715,8 @@ final class Viewer {
       exit = null;
     }
     if (transition != null) transition.cancel();
+    favoriteButton.animate().cancel();
+    headerLabels.animate().cancel();
     setChromeHardwareLayer(false);
     setSwipeHardwareLayer(false);
     reset(false, null, null, null);

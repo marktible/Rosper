@@ -6,8 +6,6 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.text.TextUtils;
 import android.view.*;
-import android.view.animation.Interpolator;
-import android.view.animation.PathInterpolator;
 import android.widget.*;
 import androidx.core.view.ViewCompat;
 import androidx.recyclerview.widget.*;
@@ -18,7 +16,11 @@ import java.util.concurrent.Future;
 
 final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
   record TrashBanner(
-      String summary, String policy, int expiredCount, String expiredSize, boolean showEnableSilent) {}
+      String summary,
+      String policy,
+      int expiredCount,
+      String expiredSize,
+      boolean showEnableSilent) {}
 
   record Row(
       String title,
@@ -35,8 +37,6 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
 
   private static final Typeface HEADING_TYPEFACE =
       Typeface.create("sans-serif-medium", Typeface.NORMAL);
-  private static final Interpolator SELECTION_INTERPOLATOR =
-      new PathInterpolator(.2f, 0f, 0f, 1f);
   private static final int URGENT_BADGE_COLOR = 0xd9b3261e;
   private static final int NORMAL_BADGE_COLOR = 0xb8221c18;
   private static Locale cachedLocale;
@@ -177,14 +177,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
       for (var stack : stacks) {
         var cover = stack.cover();
         next.add(
-            new Row(
-                "",
-                "",
-                stack,
-                false,
-                null,
-                a.trashShortExpiry(cover),
-                a.isTrashUrgent(cover)));
+            new Row("", "", stack, false, null, a.trashShortExpiry(cover), a.isTrashUrgent(cover)));
       }
     } else {
       ensureFormatters();
@@ -397,7 +390,12 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     Row row;
     String badgeText, captionText, expiryText;
     int token, edge;
-    boolean hasOpaqueBitmap, clearedBg, selectedState, animatingSelection, expiryUrgentState;
+    boolean hasOpaqueBitmap,
+        clearedBg,
+        selectedState,
+        animatingSelection,
+        fadingThumb,
+        expiryUrgentState;
     boolean hasStateDescription;
 
     Holder(View v) {
@@ -559,7 +557,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
           if (r.album) a.openAlbum(item.folder());
           else if (a.selecting()) a.toggleSelection(item);
           else {
-            if (h.animatingSelection) {
+            if (h.animatingSelection || h.fadingThumb) {
               h.image.animate().cancel();
               h.check.animate().cancel();
               h.image.setAlpha(1f);
@@ -567,6 +565,8 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
               h.image.setScaleY(1f);
               h.check.setVisibility(View.GONE);
               h.animatingSelection = false;
+              h.fadingThumb = false;
+              updateTileBackground(h);
             }
             a.openFromTile(r.stack, h.image);
           }
@@ -583,7 +583,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
 
   private void updateTileBackground(Holder h) {
     if (h.tile == null) return;
-    boolean clearBg = h.hasOpaqueBitmap && !h.selectedState;
+    boolean clearBg = h.hasOpaqueBitmap && !h.selectedState && !h.fadingThumb;
     if (h.clearedBg == clearBg) return;
     h.clearedBg = clearBg;
     h.tile.setBackground(clearBg ? null : h.tileBg);
@@ -614,6 +614,8 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     boolean reuse = item.equals(h.item) && edge == h.edge;
     if (!reuse) {
       h.release();
+      h.fadingThumb = false;
+      h.image.animate().cancel();
       h.item = item;
       h.edge = edge;
       h.image.setImageDrawable(null);
@@ -684,6 +686,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     bindSelection(h, row, false);
     if (reuse) return;
     int token = h.token;
+    boolean[] sync = {true};
     h.job =
         images.thumbnail(
             item,
@@ -693,14 +696,39 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
               if (bitmap != null) {
                 h.image.setImageBitmap(bitmap);
                 h.hasOpaqueBitmap = !bitmap.hasAlpha();
-                updateTileBackground(h);
+                int fadeDur = !sync[0] && !h.animatingSelection ? a.settings.duration(140) : 0;
+                if (fadeDur > 0) {
+                  float targetAlpha = h.selectedState ? .72f : 1f;
+                  h.fadingThumb = true;
+                  updateTileBackground(h);
+                  h.image.animate().cancel();
+                  h.image.setAlpha(0f);
+                  h.image
+                      .animate()
+                      .alpha(targetAlpha)
+                      .setDuration(fadeDur)
+                      .setInterpolator(Motion.DECELERATE)
+                      .withEndAction(
+                          () -> {
+                            if (h.token == token) {
+                              h.fadingThumb = false;
+                              updateTileBackground(h);
+                            }
+                          })
+                      .start();
+                } else {
+                  h.fadingThumb = false;
+                  updateTileBackground(h);
+                }
               } else {
                 h.hasOpaqueBitmap = false;
+                h.fadingThumb = false;
                 updateTileBackground(h);
                 h.fallback.setText(item.name());
                 h.fallback.setVisibility(View.VISIBLE);
               }
             });
+    sync[0] = false;
   }
 
   void updateSelection() {
@@ -726,9 +754,9 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     holder.selectedState = selected;
     if (holder.itemView.isSelected() != selected) holder.itemView.setSelected(selected);
     updateTileBackground(holder);
-    float targetAlpha = selected ? .65f : 1f;
-    float targetScale = selected ? .92f : 1f;
-    if (!changed && !animate && !holder.animatingSelection) {
+    float targetAlpha = selected ? .72f : 1f;
+    float targetScale = selected ? .89f : 1f;
+    if (!changed && !animate && !holder.animatingSelection && !holder.fadingThumb) {
       if (holder.image.getAlpha() != targetAlpha) holder.image.setAlpha(targetAlpha);
       if (holder.image.getScaleX() != targetScale) {
         holder.image.setScaleX(targetScale);
@@ -738,9 +766,10 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
       if (holder.check.getVisibility() != checkVis) holder.check.setVisibility(checkVis);
       return;
     }
+    holder.fadingThumb = false;
     holder.image.animate().cancel();
     holder.check.animate().cancel();
-    int dur = animate && changed ? a.settings.duration(150) : 0;
+    int dur = animate && changed ? a.settings.duration(180) : 0;
     if (dur == 0) {
       holder.animatingSelection = false;
       holder.image.setAlpha(targetAlpha);
@@ -748,40 +777,43 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
       holder.image.setScaleY(targetScale);
       holder.check.setVisibility(selected ? View.VISIBLE : View.GONE);
       holder.check.setAlpha(selected ? 1f : 0f);
-      holder.check.setScaleX(selected ? 1f : .6f);
-      holder.check.setScaleY(selected ? 1f : .6f);
+      holder.check.setScaleX(selected ? 1f : .45f);
+      holder.check.setScaleY(selected ? 1f : .45f);
     } else {
       holder.animatingSelection = true;
-      holder.image
+      holder
+          .image
           .animate()
           .alpha(targetAlpha)
           .scaleX(targetScale)
           .scaleY(targetScale)
           .setDuration(dur)
-          .setInterpolator(SELECTION_INTERPOLATOR)
+          .setInterpolator(Motion.EMPHASIZED)
           .withEndAction(() -> holder.animatingSelection = false)
           .start();
       if (selected) {
         holder.check.setVisibility(View.VISIBLE);
         holder.check.setAlpha(0f);
-        holder.check.setScaleX(.6f);
-        holder.check.setScaleY(.6f);
-        holder.check
+        holder.check.setScaleX(.45f);
+        holder.check.setScaleY(.45f);
+        holder
+            .check
             .animate()
             .alpha(1f)
             .scaleX(1f)
             .scaleY(1f)
-            .setDuration(dur)
-            .setInterpolator(SELECTION_INTERPOLATOR)
+            .setDuration(a.settings.duration(210))
+            .setInterpolator(Motion.SPRING_POP)
             .start();
       } else {
-        holder.check
+        holder
+            .check
             .animate()
             .alpha(0f)
-            .scaleX(.6f)
-            .scaleY(.6f)
-            .setDuration(dur)
-            .setInterpolator(SELECTION_INTERPOLATOR)
+            .scaleX(.45f)
+            .scaleY(.45f)
+            .setDuration(a.settings.duration(130))
+            .setInterpolator(Motion.EMPHASIZED_ACCELERATE)
             .withEndAction(
                 () -> {
                   if (!holder.selectedState) holder.check.setVisibility(View.GONE);
@@ -849,6 +881,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     }
     h.selectedState = false;
     h.animatingSelection = false;
+    h.fadingThumb = false;
     updateTileBackground(h);
   }
 }

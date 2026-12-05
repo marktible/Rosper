@@ -5,12 +5,9 @@ import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.view.*;
 import android.view.animation.AnimationUtils;
-import android.view.animation.Interpolator;
-import androidx.interpolator.view.animation.FastOutSlowInInterpolator;
 
 final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     implements MediaGestures.Viewport {
-  private static final Interpolator FADE_INTERPOLATOR = new FastOutSlowInInterpolator();
   private final Matrix transform = new Matrix();
   private final Matrix inverseTransform = new Matrix();
   private final RectF drawBounds = new RectF();
@@ -135,7 +132,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
       return;
     }
     float fraction = Math.max(0f, (float) elapsed / fadeDurationMs);
-    int alpha = Math.round(255f * (1f - FADE_INTERPOLATOR.getInterpolation(fraction)));
+    int alpha = Math.round(255f * (1f - Motion.DECELERATE.getInterpolation(fraction)));
     if (alpha <= 0) {
       endPreviewFade();
       return;
@@ -169,7 +166,8 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     inverseTransform.mapRect(dstBounds);
     int w = d.getIntrinsicWidth(), h = d.getIntrinsicHeight();
     if (!dstBounds.intersect(0, 0, w, h)) return null;
-    return new RectF(dstBounds.left / w, dstBounds.top / h, dstBounds.right / w, dstBounds.bottom / h);
+    return new RectF(
+        dstBounds.left / w, dstBounds.top / h, dstBounds.right / w, dstBounds.bottom / h);
   }
 
   void detail(Bitmap bitmap, RectF normalized) {
@@ -302,6 +300,19 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     transform.postTranslate(dx, dy);
     zoom = next;
     constrain();
+  }
+
+  @Override
+  public void overscale(float factor, float pivotX, float pivotY) {
+    if (factor == 1f) {
+      setScaleX(1f);
+      setScaleY(1f);
+    } else {
+      setPivotX(pivotX);
+      setPivotY(pivotY);
+      setScaleX(factor);
+      setScaleY(factor);
+    }
   }
 
   @Override

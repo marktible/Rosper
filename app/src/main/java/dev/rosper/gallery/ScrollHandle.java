@@ -21,7 +21,7 @@ final class ScrollHandle extends View {
   private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
   private final Rect hit = new Rect();
   private final Runnable fade = this::fade;
-  private final int dp1, dp3, dp4, dp8, dp12, dp16, dp24, dp56;
+  private final int dp1, dp3, dp4, dp6, dp8, dp12, dp18, dp24, dp56;
   private final int primaryColor, onPrimaryColor;
   private boolean dragging, revealed, fadingOut, hasExclusion;
   private float grab, dragTop, fraction, dragVisual;
@@ -54,9 +54,10 @@ final class ScrollHandle extends View {
     dp1 = a.dp(1);
     dp3 = a.dp(3);
     dp4 = a.dp(4);
+    dp6 = a.dp(6);
     dp8 = a.dp(8);
     dp12 = a.dp(12);
-    dp16 = a.dp(16);
+    dp18 = a.dp(18);
     dp24 = a.dp(24);
     dp56 = a.dp(56);
     primaryColor = a.color(R.color.primary);
@@ -108,10 +109,23 @@ final class ScrollHandle extends View {
     if (!usable()) return;
     removeCallbacks(fade);
     if (!revealed || fadingOut || getAlpha() < 1f) {
+      boolean wasHidden = !revealed && getAlpha() <= .02f;
       fadingOut = false;
       revealed = true;
       animate().cancel();
-      setAlpha(1f);
+      int dur = dragging ? 0 : a.settings.duration(140);
+      if (dur == 0) {
+        setAlpha(1f);
+        setTranslationX(0f);
+      } else {
+        if (wasHidden) setTranslationX(dp6);
+        animate()
+            .alpha(1f)
+            .translationX(0f)
+            .setDuration(dur)
+            .setInterpolator(Motion.EMPHASIZED_DECELERATE)
+            .start();
+      }
       forceExclusion = true;
     }
     invalidateThumb(forceExclusion);
@@ -135,15 +149,18 @@ final class ScrollHandle extends View {
     if (dragging || a.settings.pinnedScrollbar()) return;
     clearExclusion();
     revealed = false;
-    int dur = a.settings.duration(200);
+    int dur = a.settings.duration(210);
     if (dur == 0) {
       fadingOut = false;
       setAlpha(0f);
+      setTranslationX(0f);
     } else {
       fadingOut = true;
       animate()
           .alpha(0f)
+          .translationX(dp6)
           .setDuration(dur)
+          .setInterpolator(Motion.DECELERATE)
           .withEndAction(() -> fadingOut = false)
           .start();
     }
@@ -154,7 +171,7 @@ final class ScrollHandle extends View {
       widthAnimator.cancel();
       widthAnimator = null;
     }
-    int dur = a.settings.duration(110);
+    int dur = a.settings.duration(140);
     if (dur == 0 || Math.abs(dragVisual - target) < .001f) {
       dragVisual = target;
       invalidate();
@@ -162,6 +179,7 @@ final class ScrollHandle extends View {
     }
     widthAnimator = ValueAnimator.ofFloat(dragVisual, target);
     widthAnimator.setDuration(dur);
+    widthAnimator.setInterpolator(Motion.EMPHASIZED);
     widthAnimator.addUpdateListener(
         animation -> {
           dragVisual = (float) animation.getAnimatedValue();
@@ -191,6 +209,7 @@ final class ScrollHandle extends View {
     revealed = pinned;
     fadingOut = false;
     setAlpha(pinned ? 1f : 0f);
+    setTranslationX(0f);
     invalidateThumb(true);
   }
 
@@ -213,7 +232,7 @@ final class ScrollHandle extends View {
 
   private void invalidateThumb(boolean forceExclusion) {
     invalidate();
-    if (getAlpha() < 1f || !usable()) {
+    if (!revealed || !usable()) {
       clearExclusion();
       return;
     }
@@ -228,13 +247,14 @@ final class ScrollHandle extends View {
   }
 
   private void updateExclusion(boolean exact) {
-    if (getAlpha() < 1f || !usable()) {
+    if (!revealed || !usable()) {
       clearExclusion();
       return;
     }
     float topTrack = trackTop();
     float height = thumbHeight(topTrack);
-    float top = topTrack + travel(topTrack, height) * (dragging ? fraction : timeline.scrollFraction());
+    float top =
+        topTrack + travel(topTrack, height) * (dragging ? fraction : timeline.scrollFraction());
     int hitTop = Math.max(0, (int) top - dp4);
     int hitBottom = Math.min(getHeight(), (int) Math.ceil(top + height) + dp4);
     if (hasExclusion
@@ -265,15 +285,18 @@ final class ScrollHandle extends View {
     float height = thumbHeight(topTrack);
     float top =
         topTrack + travel(topTrack, height) * (dragging ? fraction : timeline.scrollFraction());
-    float bottom = top + height;
-    float width = dp12 + (dp16 - dp12) * dragVisual;
+    float extraH = dp6 * .5f * dragVisual;
+    float drawTop = Math.max(topTrack, top - extraH);
+    float drawBottom = Math.min(getHeight() - dp4, top + height + extraH);
+    float width = dp12 + (dp18 - dp12) * dragVisual;
     float right = getWidth() - dp3;
     float left = right - width;
+    float radius = Math.min(dp8 + dp1 * dragVisual, width * .5f);
     paint.setColor(primaryColor);
-    c.drawRoundRect(left, top, right, bottom, dp8, dp8, paint);
+    c.drawRoundRect(left, drawTop, right, drawBottom, radius, radius, paint);
     paint.setColor(onPrimaryColor);
     float midX = (left + right) * .5f;
-    float midY = (top + bottom) * .5f;
+    float midY = (drawTop + drawBottom) * .5f;
     c.drawCircle(midX, midY - dp4, dp1, paint);
     c.drawCircle(midX, midY, dp1, paint);
     c.drawCircle(midX, midY + dp4, dp1, paint);

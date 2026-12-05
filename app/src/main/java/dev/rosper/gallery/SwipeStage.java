@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Matrix;
+import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.view.*;
@@ -27,23 +28,40 @@ final class SwipeStage extends FrameLayout {
     Bitmap get(int direction);
   }
 
+  interface Dismiss {
+    void onDismiss(float velocityX, float velocityY);
+  }
+
   NeighborPreview neighborPreview;
   Consumer<Float> dismissProgress;
   private final PreviewView behind;
   private final BooleanSupplier zoomed;
   private final IntPredicate available;
   private final IntConsumer page;
-  private final Consumer<Float> dismiss;
-  private final int slop, flingVelocity, maxFlingVelocity, pageThresholdDp, dismissThresholdDp;
+  private final Dismiss dismiss;
+  private final int slop,
+      flingVelocity,
+      maxFlingVelocity,
+      pageThresholdDp,
+      dismissThresholdDp,
+      pageGap,
+      dismissCornerMax;
   private final GallerySettings settings;
   private final Runnable settleTick = this::stepSettle;
+  private final RectF dismissOutlineBounds = new RectF();
   private VelocityTracker velocity;
   private Bitmap preview;
   private int previewDirection;
-  private float startX, startY, offsetX, offsetY;
+  private float startX, startY, offsetX, offsetY, dismissCornerRadius;
   private int axis, targetPage;
   private int activePointerId = MotionEvent.INVALID_POINTER_ID;
-  private boolean blocked, hasPrevious, hasNext, caughtSettle, resettingFromBegin, settling;
+  private boolean blocked,
+      hasPrevious,
+      hasNext,
+      caughtSettle,
+      resettingFromBegin,
+      settling,
+      dismissDrag;
   private long settleStartMs;
   private float settleToX, settleDx0, settleVx0, settleOmegaX;
   private float settleDy0, settleVy0, settleOmegaY;
@@ -53,7 +71,7 @@ final class SwipeStage extends FrameLayout {
       BooleanSupplier zoomed,
       IntPredicate available,
       IntConsumer page,
-      Consumer<Float> dismiss) {
+      Dismiss dismiss) {
     super(c);
     settings = c.settings;
     this.zoomed = zoomed;
@@ -66,14 +84,56 @@ final class SwipeStage extends FrameLayout {
     maxFlingVelocity = config.getScaledMaximumFlingVelocity();
     pageThresholdDp = Ui.dp(c, 72);
     dismissThresholdDp = Ui.dp(c, 88);
+    pageGap = Ui.dp(c, 16);
+    dismissCornerMax = Ui.dp(c, 16);
     behind = new PreviewView(c);
     behind.setVisibility(INVISIBLE);
     addView(behind, -1, -1);
     content = new FrameLayout(c);
+    content.setOutlineProvider(
+        new ViewOutlineProvider() {
+          @Override
+          public void getOutline(View view, Outline outline) {
+            int w = view.getWidth(), h = view.getHeight();
+            if (view instanceof ViewGroup group
+                && group.getChildCount() > 0
+                && group.getChildAt(0) instanceof ZoomImage img
+                && img.getDrawable() != null) {
+              img.imageBounds(dismissOutlineBounds);
+              if (dismissOutlineBounds.intersect(0f, 0f, w, h)) {
+                outline.setRoundRect(
+                    Math.round(dismissOutlineBounds.left),
+                    Math.round(dismissOutlineBounds.top),
+                    Math.round(dismissOutlineBounds.right),
+                    Math.round(dismissOutlineBounds.bottom),
+                    dismissCornerRadius);
+                return;
+              }
+            }
+            outline.setRoundRect(0, 0, w, h, dismissCornerRadius);
+          }
+        });
     addView(content, -1, -1);
     androidx.core.view.ViewCompat.addAccessibilityAction(
         this, "Previous item", (v, args) -> access(-1));
     androidx.core.view.ViewCompat.addAccessibilityAction(this, "Next item", (v, args) -> access(1));
+  }
+
+  private int pageStride() {
+    return getWidth() + pageGap;
+  }
+
+  private float edgePullLimit() {
+    return Math.max(1f, getWidth() * .28f);
+  }
+
+  private boolean canClipDismissCorners() {
+    return content.getChildCount() > 0 && content.getChildAt(0) instanceof ZoomImage;
+  }
+
+  boolean isPaging() {
+    return !dismissDrag
+        && (axis == 1 || (settling && targetPage != 0) || content.getTranslationX() != 0f);
   }
 
   private boolean access(int direction) {
@@ -97,6 +157,7 @@ final class SwipeStage extends FrameLayout {
   void reset() {
     if (resettingFromBegin) return;
     stopMotion();
+    dismissDrag = false;
     previewDirection = 0;
     move(0, 0);
   }
@@ -107,7 +168,7 @@ final class SwipeStage extends FrameLayout {
     behind.setBitmap(null);
     hasPrevious = available.test(-1);
     hasNext = available.test(1);
-    if (content.getTranslationX() != 0f) {
+    if (!dismissDrag && content.getTranslationX() != 0f) {
       move(content.getTranslationX(), content.getTranslationY());
     } else if (behind.getVisibility() != INVISIBLE) {
       behind.setVisibility(INVISIBLE);
@@ -140,6 +201,19 @@ final class SwipeStage extends FrameLayout {
     return direction < 0 ? hasPrevious : hasNext;
   }
 
+  private void updateDismissOutline(float progress) {
+    float radius = progress > 0f && canClipDismissCorners() ? dismissCornerMax * progress : 0f;
+    boolean clip = radius >= .5f;
+    if (clip) {
+      dismissCornerRadius = radius;
+      if (!content.getClipToOutline()) content.setClipToOutline(true);
+      content.invalidateOutline();
+    } else if (dismissCornerRadius != 0f || content.getClipToOutline()) {
+      dismissCornerRadius = 0f;
+      content.setClipToOutline(false);
+    }
+  }
+
   private void move(float x, float y) {
     if (content.getTranslationX() != x) content.setTranslationX(x);
     if (content.getTranslationY() != y) {
@@ -148,17 +222,20 @@ final class SwipeStage extends FrameLayout {
       float scale = 1f - .24f * progress;
       content.setScaleX(scale);
       content.setScaleY(scale);
+      updateDismissOutline(progress);
       if (dismissProgress != null) dismissProgress.accept(progress);
+    } else if (y == 0f && (dismissCornerRadius != 0f || content.getClipToOutline())) {
+      updateDismissOutline(0f);
     }
     int direction = direction(x);
-    boolean show = x != 0f && canPage(direction) && neighborPreview != null;
+    boolean show = !dismissDrag && x != 0f && canPage(direction) && neighborPreview != null;
     if (show) {
       if (direction != previewDirection || preview == null) {
         previewDirection = direction;
         preview = neighborPreview.get(direction);
         behind.setBitmap(preview);
       }
-      behind.setTranslationX(x + direction * getWidth());
+      behind.setTranslationX(x + direction * pageStride());
       if (behind.getVisibility() != VISIBLE) behind.setVisibility(VISIBLE);
     } else {
       if (behind.getVisibility() != INVISIBLE) behind.setVisibility(INVISIBLE);
@@ -181,10 +258,12 @@ final class SwipeStage extends FrameLayout {
       resettingFromBegin = false;
       if (switched) {
         // The arriving item becomes the active item at its current on-screen position.
-        x += target * getWidth();
+        x += target * pageStride();
         y = 0f;
+        dismissDrag = false;
       }
     }
+    if (y == 0f && x == 0f) dismissDrag = false;
     caughtSettle = wasSettling || x != 0f || y != 0f;
     axis = 0;
     activePointerId = e.getPointerId(0);
@@ -194,7 +273,7 @@ final class SwipeStage extends FrameLayout {
     hasNext = available.test(1);
     previewDirection = 0;
     preview = null;
-    offsetX = canPage(direction(x)) ? x : x / .24f;
+    offsetX = dismissDrag || canPage(direction(x)) ? x : Motion.unRubberBand(x, edgePullLimit());
     offsetY = y;
     move(x, y);
     releaseVelocity();
@@ -210,7 +289,7 @@ final class SwipeStage extends FrameLayout {
     if (action == MotionEvent.ACTION_POINTER_DOWN) {
       blocked = true;
       if (axis != 0) {
-        settle(0, 0f);
+        settle(0, 0f, 0f);
         return true;
       }
     }
@@ -229,10 +308,15 @@ final class SwipeStage extends FrameLayout {
     if (pointerIndex < 0) pointerIndex = 0;
     float dx = e.getX(pointerIndex) - startX, dy = e.getY(pointerIndex) - startY;
     if (!blocked && axis == 0 && action == MotionEvent.ACTION_MOVE) {
-      if (Math.abs(dx) > slop && Math.abs(dx) > Math.abs(dy) * 1.25f) axis = 1;
-      else if (Math.abs(dy) > slop
+      if (Math.abs(dx) > slop && Math.abs(dx) > Math.abs(dy) * 1.25f && !dismissDrag) {
+        axis = 1;
+        dismissDrag = false;
+      } else if (Math.abs(dy) > slop
           && Math.abs(dy) > Math.abs(dx) * 1.25f
-          && (dy > 0 || offsetY > 0)) axis = 2;
+          && (dy > 0 || offsetY > 0)) {
+        axis = 2;
+        dismissDrag = true;
+      }
       if (axis != 0 && !caughtSettle) {
         MotionEvent cancel = MotionEvent.obtain(e);
         cancel.setAction(MotionEvent.ACTION_CANCEL);
@@ -245,7 +329,7 @@ final class SwipeStage extends FrameLayout {
       if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
         caughtSettle = false;
         activePointerId = MotionEvent.INVALID_POINTER_ID;
-        if (content.getTranslationX() != 0 || content.getTranslationY() != 0) settle(0, 0f);
+        if (content.getTranslationX() != 0 || content.getTranslationY() != 0) settle(0, 0f, 0f);
         else releaseVelocity();
       }
       return true;
@@ -254,11 +338,16 @@ final class SwipeStage extends FrameLayout {
       if (axis == 1) {
         float travel = dx - Math.copySign(Math.min(Math.abs(dx), slop), dx);
         float x = offsetX + travel;
-        float shown = canPage(direction(x)) ? x : x * .24f;
-        move(Math.max(-getWidth(), Math.min(getWidth(), shown)), 0);
+        float shown = canPage(direction(x)) ? x : Motion.rubberBand(x, edgePullLimit());
+        int stride = pageStride();
+        move(Math.max(-stride, Math.min(stride, shown)), 0);
       } else {
-        float travel = dy - Math.copySign(Math.min(Math.abs(dy), slop), dy);
-        move(0, Math.min(getHeight(), Math.max(0, offsetY + travel)));
+        float travelY = dy - Math.copySign(Math.min(Math.abs(dy), slop), dy);
+        float y = Math.min(getHeight(), Math.max(0f, offsetY + travelY));
+        float lateralBlend = Math.min(1f, y / Math.max(1f, slop * 2f));
+        float x = offsetX + dx * 0.85f * lateralBlend;
+        float maxX = getWidth() * .55f;
+        move(Math.max(-maxX, Math.min(maxX, x)), y);
       }
     }
     if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
@@ -299,19 +388,19 @@ final class SwipeStage extends FrameLayout {
       activePointerId = MotionEvent.INVALID_POINTER_ID;
       if (close) {
         stopMotion();
-        dismiss.accept(Math.max(0f, speedY));
-      } else settle(next, axis == 1 ? speedX : speedY);
+        dismiss.onDismiss(speedX, Math.max(0f, speedY));
+      } else settle(next, speedX, axis == 2 ? speedY : 0f);
     }
     return true;
   }
 
-  private void settle(int next, float releaseVelocity) {
+  private void settle(int next, float velocityX, float velocityY) {
     stopSettle();
     releaseVelocity();
     int settledAxis = axis;
     axis = 0;
     float fromX = content.getTranslationX(), fromY = content.getTranslationY();
-    float toX = -next * getWidth();
+    float toX = -next * pageStride();
     if (settings.duration(1) == 0 || (fromX == toX && fromY == 0f)) {
       finish(next);
       return;
@@ -320,8 +409,8 @@ final class SwipeStage extends FrameLayout {
     settleToX = toX;
     settleDx0 = fromX - toX;
     settleDy0 = fromY;
-    settleVx0 = settledAxis == 1 ? releaseVelocity : 0f;
-    settleVy0 = settledAxis == 2 ? releaseVelocity : 0f;
+    settleVx0 = settledAxis == 1 || dismissDrag ? velocityX : 0f;
+    settleVy0 = settledAxis == 2 || fromY != 0f ? velocityY : 0f;
     settleOmegaX = springOmega(settleDx0, settleVx0);
     settleOmegaY = springOmega(settleDy0, settleVy0);
     settleStartMs = AnimationUtils.currentAnimationTimeMillis();
@@ -365,18 +454,23 @@ final class SwipeStage extends FrameLayout {
       int next = targetPage;
       settling = false;
       targetPage = 0;
+      if (next == 0) dismissDrag = false;
       move(settleToX, 0f);
       finish(next);
       return;
     }
-    float x = Math.max(-getWidth(), Math.min(getWidth(), settleToX + dx));
+    int stride = pageStride();
+    float x = Math.max(-stride, Math.min(stride, settleToX + dx));
     float y = Math.max(0f, Math.min(getHeight(), dy));
     move(x, y);
     postOnAnimation(settleTick);
   }
 
   private void finish(int next) {
-    if (next == 0 || !access(next)) move(0, 0);
+    if (next == 0 || !access(next)) {
+      dismissDrag = false;
+      move(0, 0);
+    }
   }
 
   @Override

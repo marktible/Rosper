@@ -1,6 +1,7 @@
 package dev.rosper.gallery;
 
 import android.graphics.Bitmap;
+import android.graphics.Outline;
 import android.graphics.drawable.BitmapDrawable;
 import android.view.*;
 import android.widget.ImageView;
@@ -14,10 +15,13 @@ final class BurstStrip extends RecyclerView.Adapter<BurstStrip.Frame> {
   }
 
   private static final Object SELECTION = new Object();
+  private static final float UNSELECTED_SCALE = .88f;
+  private static final float UNSELECTED_ALPHA = .74f;
   final RecyclerView view;
   final MainActivity activity;
   final Choose choose;
-  private final int thumbEdge, pad, selectedColor, tileColor;
+  private final int thumbEdge, pad, cornerRadius, selectedColor, tileColor;
+  private final ViewOutlineProvider frameOutline;
   List<Library.Item> frames = List.of();
   int selected;
 
@@ -26,8 +30,16 @@ final class BurstStrip extends RecyclerView.Adapter<BurstStrip.Frame> {
     this.choose = choose;
     thumbEdge = a.dp(58);
     pad = a.dp(3);
+    cornerRadius = a.dp(6);
     selectedColor = a.color(R.color.primary);
     tileColor = a.color(R.color.tile);
+    frameOutline =
+        new ViewOutlineProvider() {
+          @Override
+          public void getOutline(View v, Outline outline) {
+            outline.setRoundRect(0, 0, v.getWidth(), v.getHeight(), cornerRadius);
+          }
+        };
     view = new RecyclerView(a);
     view.setLayoutManager(new LinearLayoutManager(a, RecyclerView.HORIZONTAL, false));
     view.setAdapter(this);
@@ -79,6 +91,11 @@ final class BurstStrip extends RecyclerView.Adapter<BurstStrip.Frame> {
     image.setScaleType(ImageView.ScaleType.CENTER_CROP);
     image.setPadding(pad, pad, pad, pad);
     image.setBackgroundColor(tileColor);
+    image.setOutlineProvider(frameOutline);
+    image.setClipToOutline(true);
+    image.setScaleX(UNSELECTED_SCALE);
+    image.setScaleY(UNSELECTED_SCALE);
+    image.setAlpha(UNSELECTED_ALPHA);
     Frame h = new Frame(image);
     image.setOnClickListener(
         v -> {
@@ -96,23 +113,42 @@ final class BurstStrip extends RecyclerView.Adapter<BurstStrip.Frame> {
 
   @Override
   public void onBindViewHolder(Frame h, int index, List<Object> payloads) {
-    if (payloads.contains(SELECTION)) markSelected(h, index);
+    if (payloads.contains(SELECTION)) markSelected(h, index, true);
     else onBindViewHolder(h, index);
   }
 
-  private void markSelected(Frame h, int index) {
+  private void markSelected(Frame h, int index, boolean animate) {
     boolean isSelected = index == selected;
-    if (h.selectedState != isSelected) {
-      h.selectedState = isSelected;
+    boolean changed = h.selectedState != isSelected;
+    h.selectedState = isSelected;
+    if (changed) {
       h.image.setBackgroundColor(isSelected ? selectedColor : tileColor);
       h.image.setSelected(isSelected);
+    }
+    float targetScale = isSelected ? 1f : UNSELECTED_SCALE;
+    float targetAlpha = isSelected ? 1f : UNSELECTED_ALPHA;
+    int dur = animate && changed ? activity.settings.duration(170) : 0;
+    h.image.animate().cancel();
+    if (dur == 0) {
+      h.image.setScaleX(targetScale);
+      h.image.setScaleY(targetScale);
+      h.image.setAlpha(targetAlpha);
+    } else {
+      h.image
+          .animate()
+          .scaleX(targetScale)
+          .scaleY(targetScale)
+          .alpha(targetAlpha)
+          .setDuration(dur)
+          .setInterpolator(Motion.EMPHASIZED)
+          .start();
     }
   }
 
   public void onBindViewHolder(Frame h, int index) {
     var item = frames.get(index);
     boolean reuse = item.equals(h.item) && h.image.getDrawable() != null;
-    markSelected(h, index);
+    markSelected(h, index, false);
     h.image.setContentDescription("Burst frame " + (index + 1) + " of " + frames.size());
     if (reuse) return;
     h.token++;
@@ -135,11 +171,13 @@ final class BurstStrip extends RecyclerView.Adapter<BurstStrip.Frame> {
     h.item = null;
     activity.images.cancel(h.job);
     h.job = null;
+    h.image.animate().cancel();
     h.image.setImageDrawable(null);
-    if (h.selectedState) {
-      h.selectedState = false;
-      h.image.setBackgroundColor(tileColor);
-      h.image.setSelected(false);
-    }
+    h.selectedState = false;
+    h.image.setBackgroundColor(tileColor);
+    h.image.setSelected(false);
+    h.image.setScaleX(UNSELECTED_SCALE);
+    h.image.setScaleY(UNSELECTED_SCALE);
+    h.image.setAlpha(UNSELECTED_ALPHA);
   }
 }

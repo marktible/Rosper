@@ -5,12 +5,10 @@ import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.View;
 import android.view.animation.AnimationUtils;
-import android.view.animation.Interpolator;
 import android.widget.OverScroller;
-import androidx.interpolator.view.animation.FastOutSlowInInterpolator;
 
 final class MediaGestures {
-  private static final Interpolator ZOOM_INTERPOLATOR = new FastOutSlowInInterpolator();
+  private static final float BOUNCE_OMEGA = 28f;
 
   interface Viewport {
     float zoom();
@@ -25,6 +23,9 @@ final class MediaGestures {
     void scale(float zoom, float x, float y, float dx, float dy);
 
     boolean pan(float dx, float dy);
+
+    /** Applies transient visual rubber-band scale during an active pinch past zoom bounds. */
+    default void overscale(float factor, float pivotX, float pivotY) {}
   }
 
   private final View view;
@@ -35,10 +36,12 @@ final class MediaGestures {
   private final OverScroller scroller;
   private final Runnable flingTick = this::stepFling;
   private final Runnable zoomTick = this::stepZoom;
-  private boolean pinchGesture, flinging, zooming;
+  private final Runnable bounceTick = this::stepBounce;
+  private boolean pinchGesture, flinging, zooming, bouncing;
   private int lastFlingX, lastFlingY, zoomDurationMs;
-  private long zoomStartMs;
-  private float focusX, focusY;
+  private long zoomStartMs, bounceStartMs;
+  private float focusX, focusY, rawPinchZoom = 1f, overscale = 1f;
+  private float bounceFrom = 1f, bouncePivotX, bouncePivotY;
   private float zoomStart, zoomTarget, zoomRatio, zoomFocusX, zoomFocusY;
 
   MediaGestures(MainActivity activity, View view, Viewport viewport) {
@@ -52,19 +55,40 @@ final class MediaGestures {
             new ScaleGestureDetector.SimpleOnScaleGestureListener() {
               @Override
               public boolean onScaleBegin(ScaleGestureDetector d) {
+                cancelBounce(true);
                 focusX = d.getFocusX();
                 focusY = d.getFocusY();
+                rawPinchZoom = viewport.zoom();
                 return true;
               }
 
               @Override
               public boolean onScale(ScaleGestureDetector d) {
                 float x = d.getFocusX(), y = d.getFocusY();
-                viewport.scale(
-                    viewport.zoom() * d.getScaleFactor(), focusX, focusY, x - focusX, y - focusY);
+                rawPinchZoom *= d.getScaleFactor();
+                float max = viewport.maxZoom();
+                viewport.scale(rawPinchZoom, focusX, focusY, x - focusX, y - focusY);
+                float nextOver = 1f;
+                if (rawPinchZoom < 1f) {
+                  nextOver = 1f - Motion.rubberBand(1f - rawPinchZoom, .20f);
+                } else if (rawPinchZoom > max && max > 0f) {
+                  nextOver = 1f + Motion.rubberBand((rawPinchZoom - max) / max, .14f);
+                }
+                if (nextOver != overscale || nextOver != 1f) {
+                  overscale = nextOver;
+                  bouncePivotX = x;
+                  bouncePivotY = y;
+                  viewport.overscale(overscale, x, y);
+                }
                 focusX = x;
                 focusY = y;
                 return true;
+              }
+
+              @Override
+              public void onScaleEnd(ScaleGestureDetector d) {
+                rawPinchZoom = viewport.zoom();
+                if (Math.abs(overscale - 1f) > .001f) startBounce();
               }
             });
     pinch.setQuickScaleEnabled(false);
@@ -121,6 +145,11 @@ final class MediaGestures {
     }
     pinch.onTouchEvent(e);
     gestures.onTouchEvent(e);
+    if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)
+        && !bouncing
+        && Math.abs(overscale - 1f) > .001f) {
+      startBounce();
+    }
     return true;
   }
 
@@ -134,6 +163,48 @@ final class MediaGestures {
       scroller.forceFinished(true);
       view.removeCallbacks(flingTick);
     }
+    cancelBounce(true);
+  }
+
+  private void cancelBounce(boolean reset) {
+    if (bouncing) {
+      bouncing = false;
+      view.removeCallbacks(bounceTick);
+    }
+    if (reset && overscale != 1f) {
+      overscale = 1f;
+      viewport.overscale(1f, bouncePivotX, bouncePivotY);
+    }
+  }
+
+  private void startBounce() {
+    cancelBounce(false);
+    if (settings.duration(1) == 0 || Math.abs(overscale - 1f) <= .001f) {
+      overscale = 1f;
+      viewport.overscale(1f, bouncePivotX, bouncePivotY);
+      return;
+    }
+    bounceFrom = overscale;
+    bounceStartMs = AnimationUtils.currentAnimationTimeMillis();
+    bouncing = true;
+    view.postOnAnimation(bounceTick);
+  }
+
+  private void stepBounce() {
+    if (!bouncing) return;
+    float t = Math.max(0f, (AnimationUtils.currentAnimationTimeMillis() - bounceStartMs) / 1000f);
+    float d0 = bounceFrom - 1f;
+    float exp = (float) Math.exp(-BOUNCE_OMEGA * t);
+    float displacement = d0 * (1f + BOUNCE_OMEGA * t) * exp;
+    if (t >= 0.45f || Math.abs(displacement) < .001f) {
+      bouncing = false;
+      overscale = 1f;
+      viewport.overscale(1f, bouncePivotX, bouncePivotY);
+      return;
+    }
+    overscale = 1f + displacement;
+    viewport.overscale(overscale, bouncePivotX, bouncePivotY);
+    view.postOnAnimation(bounceTick);
   }
 
   private void fling(float vx, float vy) {
@@ -179,7 +250,7 @@ final class MediaGestures {
     target = Math.max(1f, Math.min(target, viewport.maxZoom()));
     float current = viewport.zoom();
     if (Math.abs(target - current) < .0005f) return;
-    int duration = settings.duration(260);
+    int duration = settings.duration(290);
     if (duration == 0) {
       viewport.scale(target, x, y, 0f, 0f);
       return;
@@ -204,7 +275,7 @@ final class MediaGestures {
       return;
     }
     float fraction = Math.max(0f, (float) elapsed / zoomDurationMs);
-    float eased = ZOOM_INTERPOLATOR.getInterpolation(fraction);
+    float eased = Motion.EMPHASIZED.getInterpolation(fraction);
     // Interpolate logarithmically so magnification rate feels uniform across 1x..4x+.
     float next = zoomStart * (float) Math.pow(zoomRatio, eased);
     viewport.scale(next, zoomFocusX, zoomFocusY, 0f, 0f);
