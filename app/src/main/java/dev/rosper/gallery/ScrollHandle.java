@@ -7,6 +7,7 @@ import android.os.SystemClock;
 import android.view.*;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.SeekBar;
+import android.widget.TextView;
 import androidx.recyclerview.widget.RecyclerView;
 import com.google.android.material.appbar.AppBarLayout;
 import java.util.List;
@@ -18,6 +19,8 @@ final class ScrollHandle extends View {
   private Timeline timeline;
   private final AppBarLayout header;
   private final View stage;
+  private TextView bubble;
+  private String lastBubbleText = "";
   private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
   private final Rect hit = new Rect();
   private final Runnable fade = this::fade;
@@ -69,6 +72,89 @@ final class ScrollHandle extends View {
         (AppBarLayout.OnOffsetChangedListener) (bar, offset) -> invalidateThumb(false));
   }
 
+  void setBubble(TextView bubble) {
+    this.bubble = bubble;
+  }
+
+  private boolean isRtl() {
+    return getLayoutDirection() == LAYOUT_DIRECTION_RTL;
+  }
+
+  private float slideOffset() {
+    return isRtl() ? -dp6 : dp6;
+  }
+
+  private void updateBubble(boolean visible) {
+    if (bubble == null) return;
+    if (!visible || timeline == null || !usable()) {
+      lastBubbleText = "";
+      if (bubble.getVisibility() == VISIBLE) {
+        bubble.animate().cancel();
+        int dur = a.settings.duration(170);
+        if (dur == 0) {
+          bubble.setAlpha(0f);
+          bubble.setVisibility(INVISIBLE);
+        } else {
+          bubble
+              .animate()
+              .alpha(0f)
+              .scaleX(.92f)
+              .scaleY(.92f)
+              .setDuration(dur)
+              .setInterpolator(Motion.DECELERATE)
+              .withEndAction(
+                  () -> {
+                    if (!dragging) bubble.setVisibility(INVISIBLE);
+                  })
+              .start();
+        }
+      }
+      return;
+    }
+    String label = timeline.sectionLabelAt(fraction);
+    if (label.isEmpty()) {
+      if (bubble.getVisibility() == VISIBLE) bubble.setVisibility(INVISIBLE);
+      return;
+    }
+    boolean changed = !label.equals(lastBubbleText);
+    if (changed) {
+      if (!lastBubbleText.isEmpty()) a.haptic(this, HapticFeedbackConstants.CLOCK_TICK);
+      lastBubbleText = label;
+      bubble.setText(label);
+    }
+    float topTrack = trackTop();
+    float height = thumbHeight(topTrack);
+    float thumbMid = topTrack + travel(topTrack, height) * fraction + height * .5f;
+    float bubbleHeight = bubble.getHeight() > 0 ? bubble.getHeight() : a.dp(36);
+    float y =
+        Math.max(
+            topTrack, Math.min(getHeight() - dp4 - bubbleHeight, thumbMid - bubbleHeight * .5f));
+    bubble.setTranslationY(y);
+    if (bubble.getVisibility() != VISIBLE || bubble.getAlpha() < .99f) {
+      bubble.animate().cancel();
+      bubble.setVisibility(VISIBLE);
+      int dur = a.settings.duration(150);
+      if (dur == 0) {
+        bubble.setAlpha(1f);
+        bubble.setScaleX(1f);
+        bubble.setScaleY(1f);
+      } else {
+        if (bubble.getAlpha() <= .05f) {
+          bubble.setScaleX(.92f);
+          bubble.setScaleY(.92f);
+        }
+        bubble
+            .animate()
+            .alpha(1f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(dur)
+            .setInterpolator(Motion.EMPHASIZED_DECELERATE)
+            .start();
+      }
+    }
+  }
+
   private boolean usable() {
     return timeline != null
         && getVisibility() == VISIBLE
@@ -118,7 +204,7 @@ final class ScrollHandle extends View {
         setAlpha(1f);
         setTranslationX(0f);
       } else {
-        if (wasHidden) setTranslationX(dp6);
+        if (wasHidden) setTranslationX(slideOffset());
         animate()
             .alpha(1f)
             .translationX(0f)
@@ -158,7 +244,7 @@ final class ScrollHandle extends View {
       fadingOut = true;
       animate()
           .alpha(0f)
-          .translationX(dp6)
+          .translationX(slideOffset())
           .setDuration(dur)
           .setInterpolator(Motion.DECELERATE)
           .withEndAction(() -> fadingOut = false)
@@ -210,6 +296,7 @@ final class ScrollHandle extends View {
     fadingOut = false;
     setAlpha(pinned ? 1f : 0f);
     setTranslationX(0f);
+    updateBubble(false);
     invalidateThumb(true);
   }
 
@@ -226,6 +313,10 @@ final class ScrollHandle extends View {
     if (widthAnimator != null) {
       widthAnimator.cancel();
       widthAnimator = null;
+    }
+    if (bubble != null) {
+      bubble.animate().cancel();
+      bubble.setVisibility(INVISIBLE);
     }
     super.onDetachedFromWindow();
   }
@@ -289,8 +380,14 @@ final class ScrollHandle extends View {
     float drawTop = Math.max(topTrack, top - extraH);
     float drawBottom = Math.min(getHeight() - dp4, top + height + extraH);
     float width = dp12 + (dp18 - dp12) * dragVisual;
-    float right = getWidth() - dp3;
-    float left = right - width;
+    float left, right;
+    if (isRtl()) {
+      left = dp3;
+      right = left + width;
+    } else {
+      right = getWidth() - dp3;
+      left = right - width;
+    }
     float radius = Math.min(dp8 + dp1 * dragVisual, width * .5f);
     paint.setColor(primaryColor);
     c.drawRoundRect(left, drawTop, right, drawBottom, radius, radius, paint);
@@ -311,7 +408,8 @@ final class ScrollHandle extends View {
         float top = thumbTop();
         float height = thumbHeight();
         boolean onThumb = getAlpha() > .05f && y >= top - dp8 && y <= top + height + dp8;
-        if (!onThumb && event.getX() < getWidth() - dp12) return false;
+        boolean nearEdge = isRtl() ? event.getX() <= dp12 : event.getX() >= getWidth() - dp12;
+        if (!onThumb && !nearEdge) return false;
         timeline.view.stopScroll();
         dragTop = trackTop();
         fraction = timeline.scrollFraction();
@@ -322,6 +420,7 @@ final class ScrollHandle extends View {
         animateWidth(1f);
         reveal(false);
         if (!onThumb) move(y);
+        else updateBubble(true);
         return true;
       case MotionEvent.ACTION_MOVE:
         if (dragging) move(y);
@@ -343,6 +442,7 @@ final class ScrollHandle extends View {
   private void move(float y) {
     fraction = Math.max(0, Math.min(1, (y - trackTop() - grab) / travel()));
     timeline.scrollToFraction(fraction);
+    updateBubble(true);
     invalidate();
   }
 
@@ -350,6 +450,7 @@ final class ScrollHandle extends View {
     dragging = false;
     if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
     animateWidth(0f);
+    updateBubble(false);
     invalidateThumb(true);
     scheduleFade();
   }

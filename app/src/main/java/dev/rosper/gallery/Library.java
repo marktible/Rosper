@@ -19,7 +19,8 @@ final class Library {
       long size,
       long modified,
       boolean video,
-      long expires) {
+      long expires,
+      long duration) {
     Item(
         Uri uri,
         String name,
@@ -29,7 +30,20 @@ final class Library {
         long size,
         long modified,
         boolean video) {
-      this(uri, name, mime, folder, time, size, modified, video, 0L);
+      this(uri, name, mime, folder, time, size, modified, video, 0L, 0L);
+    }
+
+    Item(
+        Uri uri,
+        String name,
+        String mime,
+        String folder,
+        long time,
+        long size,
+        long modified,
+        boolean video,
+        long expires) {
+      this(uri, name, mime, folder, time, size, modified, video, expires, 0L);
     }
 
     boolean cameraRaw() {
@@ -121,6 +135,52 @@ final class Library {
     return total;
   }
 
+  static String formatDuration(long durationMs) {
+    if (durationMs <= 0L) return "";
+    long totalSeconds = Math.max(1L, (durationMs + 500L) / 1000L);
+    long hours = totalSeconds / 3600L;
+    long minutes = (totalSeconds % 3600L) / 60L;
+    long seconds = totalSeconds % 60L;
+    if (hours > 0) {
+      return String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds);
+    }
+    return String.format(Locale.US, "%d:%02d", minutes, seconds);
+  }
+
+  static Comparator<Stack> stackComparator(int sortMode) {
+    return switch (sortMode) {
+      case GallerySettings.SORT_OLDEST ->
+          (a, b) -> {
+            int cmp = Long.compare(a.cover().time(), b.cover().time());
+            return cmp != 0 ? cmp : a.cover().name().compareToIgnoreCase(b.cover().name());
+          };
+      case GallerySettings.SORT_NAME ->
+          (a, b) -> {
+            int cmp = a.cover().name().compareToIgnoreCase(b.cover().name());
+            return cmp != 0 ? cmp : Long.compare(b.cover().time(), a.cover().time());
+          };
+      case GallerySettings.SORT_SIZE ->
+          (a, b) -> {
+            int cmp = Long.compare(b.cover().size(), a.cover().size());
+            return cmp != 0 ? cmp : Long.compare(b.cover().time(), a.cover().time());
+          };
+      default ->
+          (a, b) -> {
+            int cmp = Long.compare(b.cover().time(), a.cover().time());
+            return cmp != 0 ? cmp : a.cover().name().compareToIgnoreCase(b.cover().name());
+          };
+    };
+  }
+
+  static long mediaStoreGeneration(Context c) {
+    if (Build.VERSION.SDK_INT < 30) return -1L;
+    try {
+      return MediaStore.getGeneration(c, MediaStore.VOLUME_EXTERNAL);
+    } catch (RuntimeException ignored) {
+      return -1L;
+    }
+  }
+
   private static final String[] MEDIA_COLUMNS = {
     "_id",
     "_display_name",
@@ -130,7 +190,8 @@ final class Library {
     "date_modified",
     "_size",
     "media_type",
-    "volume_name"
+    "volume_name",
+    "duration"
   };
 
   private static final String[] TRASH_COLUMNS = {
@@ -143,7 +204,8 @@ final class Library {
     "_size",
     "media_type",
     "volume_name",
-    "date_expires"
+    "date_expires",
+    "duration"
   };
 
   private static final String[] TREE_COLUMNS = {
@@ -233,6 +295,7 @@ final class Library {
           if (expiresSec <= 0L) expiresSec = parseTrashedExpirySeconds(rawName);
           if (expiresSec > 0L) expires = expiresSec * 1000L;
         }
+        long duration = video ? Math.max(0L, cur.getLong(trashed ? 10 : 9)) : 0L;
         items.add(
             new Item(
                 uri,
@@ -243,7 +306,8 @@ final class Library {
                 cur.getLong(6),
                 modified,
                 video,
-                expires));
+                expires,
+                duration));
       }
       return items;
     } catch (SecurityException ignored) {
@@ -402,7 +466,8 @@ final class Library {
           ('p' << 16) | ('e' << 8) | 'f',
           ('s' << 16) | ('r' << 8) | 'w',
           ('r' << 16) | ('a' << 8) | 'f',
-          ('r' << 16) | ('w' << 8) | '2' -> true;
+          ('r' << 16) | ('w' << 8) | '2' ->
+          true;
       default -> false;
     };
   }

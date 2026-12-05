@@ -34,6 +34,7 @@ final class SwipeStage extends FrameLayout {
 
   NeighborPreview neighborPreview;
   Consumer<Float> dismissProgress;
+  Runnable onSwipeUp;
   private final PreviewView behind;
   private final BooleanSupplier zoomed;
   private final IntPredicate available;
@@ -44,6 +45,8 @@ final class SwipeStage extends FrameLayout {
       maxFlingVelocity,
       pageThresholdDp,
       dismissThresholdDp,
+      swipeUpThresholdDp,
+      swipeUpPullLimit,
       pageGap,
       dismissCornerMax;
   private final GallerySettings settings;
@@ -84,6 +87,8 @@ final class SwipeStage extends FrameLayout {
     maxFlingVelocity = config.getScaledMaximumFlingVelocity();
     pageThresholdDp = Ui.dp(c, 72);
     dismissThresholdDp = Ui.dp(c, 88);
+    swipeUpThresholdDp = Ui.dp(c, 52);
+    swipeUpPullLimit = Ui.dp(c, 44);
     pageGap = Ui.dp(c, 16);
     dismissCornerMax = Ui.dp(c, 16);
     behind = new PreviewView(c);
@@ -176,7 +181,7 @@ final class SwipeStage extends FrameLayout {
   }
 
   float dismissFraction() {
-    return Math.min(1f, content.getTranslationY() / Math.max(1, getHeight() * .55f));
+    return Math.max(0f, Math.min(1f, content.getTranslationY() / Math.max(1, getHeight() * .55f)));
   }
 
   private void stopSettle() {
@@ -316,6 +321,12 @@ final class SwipeStage extends FrameLayout {
           && (dy > 0 || offsetY > 0)) {
         axis = 2;
         dismissDrag = true;
+      } else if (dy < -slop
+          && -dy > Math.abs(dx) * 1.35f
+          && offsetY == 0f
+          && content.getTranslationX() == 0f
+          && onSwipeUp != null) {
+        axis = 3;
       }
       if (axis != 0 && !caughtSettle) {
         MotionEvent cancel = MotionEvent.obtain(e);
@@ -341,13 +352,16 @@ final class SwipeStage extends FrameLayout {
         float shown = canPage(direction(x)) ? x : Motion.rubberBand(x, edgePullLimit());
         int stride = pageStride();
         move(Math.max(-stride, Math.min(stride, shown)), 0);
-      } else {
+      } else if (axis == 2) {
         float travelY = dy - Math.copySign(Math.min(Math.abs(dy), slop), dy);
         float y = Math.min(getHeight(), Math.max(0f, offsetY + travelY));
         float lateralBlend = Math.min(1f, y / Math.max(1f, slop * 2f));
         float x = offsetX + dx * 0.85f * lateralBlend;
         float maxX = getWidth() * .55f;
         move(Math.max(-maxX, Math.min(maxX, x)), y);
+      } else if (axis == 3) {
+        float pull = Math.max(0f, -(dy + slop));
+        move(0f, -Motion.rubberBand(pull, swipeUpPullLimit));
       }
     }
     if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
@@ -377,11 +391,15 @@ final class SwipeStage extends FrameLayout {
               && Math.abs(speedX) > flingVelocity
               && Math.abs(speedX) > Math.abs(speedY)
               && canPage(direction(speedX))) next = direction(speedX);
-        } else {
+        } else if (axis == 2) {
           float travel = content.getTranslationY();
           close =
               travel > Math.min(getHeight() * .22f, dismissThresholdDp)
                   || (travel > slop && speedY > flingVelocity && speedY > Math.abs(speedX));
+        } else if (axis == 3 && onSwipeUp != null) {
+          if (-dy > swipeUpThresholdDp || (-dy > slop && -speedY > flingVelocity)) {
+            onSwipeUp.run();
+          }
         }
       }
       caughtSettle = false;
@@ -389,7 +407,7 @@ final class SwipeStage extends FrameLayout {
       if (close) {
         stopMotion();
         dismiss.onDismiss(speedX, Math.max(0f, speedY));
-      } else settle(next, speedX, axis == 2 ? speedY : 0f);
+      } else settle(next, axis == 3 ? 0f : speedX, axis == 2 ? speedY : 0f);
     }
     return true;
   }
@@ -461,7 +479,7 @@ final class SwipeStage extends FrameLayout {
     }
     int stride = pageStride();
     float x = Math.max(-stride, Math.min(stride, settleToX + dx));
-    float y = Math.max(0f, Math.min(getHeight(), dy));
+    float y = Math.max(-swipeUpPullLimit, Math.min(getHeight(), dy));
     move(x, y);
     postOnAnimation(settleTick);
   }

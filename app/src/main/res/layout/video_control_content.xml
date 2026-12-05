@@ -32,10 +32,24 @@
             android:layout_width="match_parent"
             android:layout_height="56dp"
             android:gravity="center_vertical">
-            <Space
+            <LinearLayout
                 android:layout_width="0dp"
-                android:layout_height="1dp"
-                android:layout_weight="1" />
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:gravity="start|center_vertical"
+                android:orientation="horizontal">
+                <ImageButton
+                    android:id="@+id/video_mute"
+                    style="@style/Widget.Rosper.VideoButton"
+                    android:src="@drawable/ic_volume_on"
+                    android:contentDescription="@string/video_mute" />
+                <ImageButton
+                    android:id="@+id/video_loop"
+                    style="@style/Widget.Rosper.VideoButton"
+                    android:src="@drawable/ic_loop"
+                    android:alpha="0.48"
+                    android:contentDescription="@string/video_loop_off" />
+            </LinearLayout>
             <ImageButton
                 android:id="@id/exo_rew"
                 style="@style/Widget.Rosper.VideoButton"

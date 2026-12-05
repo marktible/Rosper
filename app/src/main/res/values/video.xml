@@ -4,6 +4,10 @@
     <string name="video_speed">Playback speed</string>
     <string name="video_speed_description">Playback speed, %1$s</string>
     <string name="video_speed_format">%1$s×</string>
+    <string name="video_mute">Mute video</string>
+    <string name="video_unmute">Unmute video</string>
+    <string name="video_loop_on">Disable loop</string>
+    <string name="video_loop_off">Loop video</string>
 
     <style name="Widget.Rosper.VideoTime" parent="">
         <item name="android:layout_width">wrap_content</item>

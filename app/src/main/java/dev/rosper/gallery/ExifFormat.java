@@ -1,0 +1,143 @@
+package dev.rosper.gallery;
+
+import androidx.exifinterface.media.ExifInterface;
+import java.util.LinkedHashMap;
+import java.util.Locale;
+import java.util.Map;
+
+/** Formats raw EXIF metadata into human-readable camera summaries and detail rows. */
+final class ExifFormat {
+  record Details(String cameraSummary, Map<String, String> fields, double[] latLong) {}
+
+  private ExifFormat() {}
+
+  static Details read(ExifInterface ex) {
+    Map<String, String> fields = new LinkedHashMap<>();
+    int width = ex.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, 0);
+    int height = ex.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, 0);
+    int orientation = ex.getAttributeInt(ExifInterface.TAG_ORIENTATION, 0);
+    if (orientation == ExifInterface.ORIENTATION_ROTATE_90
+        || orientation == ExifInterface.ORIENTATION_ROTATE_270
+        || orientation == ExifInterface.ORIENTATION_TRANSPOSE
+        || orientation == ExifInterface.ORIENTATION_TRANSVERSE) {
+      int tmp = width;
+      width = height;
+      height = tmp;
+    }
+    String mp = "";
+    if (width > 0 && height > 0) {
+      double megapixels = (width * (double) height) / 1_000_000.0;
+      mp =
+          megapixels >= 1.0
+              ? String.format(Locale.US, "%.1f MP", megapixels)
+              : String.format(Locale.US, "%.2f MP", megapixels);
+      fields.put("Dimensions", width + " × " + height + " (" + mp + ")");
+    }
+
+    String make = trim(ex.getAttribute(ExifInterface.TAG_MAKE));
+    String model = trim(ex.getAttribute(ExifInterface.TAG_MODEL));
+    String camera = combineCamera(make, model);
+    String lens = trim(ex.getAttribute(ExifInterface.TAG_LENS_MODEL));
+    String focal = formatFocal(ex.getAttributeDouble(ExifInterface.TAG_FOCAL_LENGTH, -1));
+    String aperture = formatAperture(ex.getAttributeDouble(ExifInterface.TAG_F_NUMBER, -1));
+    String shutter = formatExposure(ex.getAttributeDouble(ExifInterface.TAG_EXPOSURE_TIME, -1));
+    String iso = formatIso(ex.getAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY));
+    String captured = formatDate(trim(ex.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)));
+    String colorSpace = formatColorSpace(ex.getAttributeInt(ExifInterface.TAG_COLOR_SPACE, -1));
+    String description = trim(ex.getAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION));
+    String copyright = trim(ex.getAttribute(ExifInterface.TAG_COPYRIGHT));
+
+    if (!camera.isEmpty()) fields.put("Camera", camera);
+    if (!lens.isEmpty()) fields.put("Lens", lens);
+    if (!captured.isEmpty()) fields.put("Captured", captured);
+    if (!focal.isEmpty()) fields.put("Focal length", focal);
+    if (!aperture.isEmpty()) fields.put("Aperture", aperture);
+    if (!shutter.isEmpty()) fields.put("Shutter speed", shutter);
+    if (!iso.isEmpty()) fields.put("ISO", iso);
+    if (!colorSpace.isEmpty()) fields.put("Color space", colorSpace);
+    if (!description.isEmpty()) fields.put("Description", description);
+    if (!copyright.isEmpty()) fields.put("Copyright", copyright);
+
+    double[] latLong = ex.getLatLong();
+    if (latLong != null) {
+      fields.put("Location", String.format(Locale.US, "%.5f, %.5f", latLong[0], latLong[1]));
+    }
+
+    StringBuilder summary = new StringBuilder();
+    appendPart(summary, !camera.isEmpty() ? camera : lens);
+    appendPart(summary, focal);
+    appendPart(summary, aperture);
+    appendPart(summary, shutter);
+    if (!iso.isEmpty()) appendPart(summary, "ISO " + iso);
+    appendPart(summary, mp);
+    return new Details(summary.toString(), fields, latLong);
+  }
+
+  private static void appendPart(StringBuilder sb, String part) {
+    if (part == null || part.isEmpty()) return;
+    if (sb.length() > 0) sb.append(" · ");
+    sb.append(part);
+  }
+
+  private static String trim(String value) {
+    return value == null ? "" : value.trim();
+  }
+
+  private static String combineCamera(String make, String model) {
+    if (model.isEmpty()) return make;
+    if (make.isEmpty()) return model;
+    if (model.toLowerCase(Locale.ROOT).startsWith(make.toLowerCase(Locale.ROOT))) return model;
+    return make + " " + model;
+  }
+
+  private static String formatFocal(double mm) {
+    if (mm <= 0 || Double.isNaN(mm)) return "";
+    long rounded = Math.round(mm);
+    if (Math.abs(mm - rounded) < 0.05) return rounded + " mm";
+    return String.format(Locale.US, "%.1f mm", mm);
+  }
+
+  private static String formatAperture(double fNumber) {
+    if (fNumber <= 0 || Double.isNaN(fNumber)) return "";
+    long rounded = Math.round(fNumber);
+    if (Math.abs(fNumber - rounded) < 0.04) return "f/" + rounded;
+    return String.format(Locale.US, "f/%.1f", fNumber);
+  }
+
+  private static String formatExposure(double seconds) {
+    if (seconds <= 0 || Double.isNaN(seconds)) return "";
+    if (seconds >= 0.5) {
+      long whole = Math.round(seconds);
+      if (Math.abs(seconds - whole) < 0.05) return whole + " s";
+      return String.format(Locale.US, "%.1f s", seconds);
+    }
+    long denom = Math.max(2, Math.round(1.0 / seconds));
+    return "1/" + denom + " s";
+  }
+
+  private static String formatIso(String raw) {
+    String clean = trim(raw);
+    if (clean.isEmpty()) return "";
+    int space = clean.indexOf(' ');
+    return space > 0 ? clean.substring(0, space) : clean;
+  }
+
+  private static String formatDate(String raw) {
+    if (raw.length() >= 19 && raw.charAt(4) == ':' && raw.charAt(7) == ':') {
+      return raw.substring(0, 4)
+          + "-"
+          + raw.substring(5, 7)
+          + "-"
+          + raw.substring(8, 10)
+          + " "
+          + raw.substring(11);
+    }
+    return raw;
+  }
+
+  private static String formatColorSpace(int value) {
+    if (value == ExifInterface.COLOR_SPACE_S_RGB) return "sRGB";
+    if (value == ExifInterface.COLOR_SPACE_UNCALIBRATED) return "Uncalibrated / Wide gamut";
+    return "";
+  }
+}

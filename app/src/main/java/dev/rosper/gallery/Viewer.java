@@ -3,10 +3,12 @@ package dev.rosper.gallery;
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
+import android.content.Context;
 import android.content.pm.ActivityInfo;
 import android.content.res.ColorStateList;
 import android.graphics.*;
 import android.graphics.drawable.*;
+import android.media.MediaFormat;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.*;
@@ -17,8 +19,13 @@ import android.widget.*;
 import androidx.exifinterface.media.ExifInterface;
 import androidx.media3.common.*;
 import androidx.media3.datasource.DefaultDataSource;
+import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.Renderer;
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
 import androidx.media3.exoplayer.source.ProgressiveMediaSource;
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer;
+import androidx.media3.exoplayer.video.VideoRendererEventListener;
 import androidx.media3.extractor.jpeg.JpegExtractor;
 import androidx.media3.ui.PlayerControlView;
 import androidx.media3.ui.PlayerView;
@@ -95,13 +102,29 @@ final class Viewer {
   private final SwipeStage swipe;
   private final LinearLayout bar, headerLabels, bottom, actions;
   private final MaterialButton restoreButton, trashDeleteButton, motionButton;
-  private final ImageButton favoriteButton, shareButton, deleteButton;
+  private final ImageButton favoriteButton, shareButton, deleteButton, animToggleButton, moreButton;
   private final ColorStateList primaryTint, inkTint;
+  private final int viewerSurfaceColor, viewerInkColor, viewerMutedColor;
+  private final boolean pureBlackBackdrop;
   private final int dp4, dp8, dp10, dp14, dp18, dp46, dp54;
   private final ColorDrawable backdrop;
   private PlayerControlView playback;
+  private ImageButton muteButton, loopButton;
   private ImageView poster;
-  private boolean dismissing, firstVideoFrame, chromeLayered, swipeLayered, hasShownItem;
+  private boolean dismissing,
+      firstVideoFrame,
+      chromeLayered,
+      swipeLayered,
+      hasShownItem,
+      videoMuted,
+      videoLooping,
+      userPausedAnimation,
+      backPreviewing,
+      playerHdrDisabled;
+  private int renderedHdrMode;
+  private SurfaceHolder.Callback surfaceHdrCallback;
+  private long pendingSeekMs = -1L;
+  private Boolean pendingPlayWhenReady;
   private androidx.core.graphics.Insets safeArea = androidx.core.graphics.Insets.NONE;
   private ZoomVideo videoZoom;
   private PlayerView video;
@@ -174,8 +197,14 @@ final class Viewer {
             new LinkedBlockingQueue<>(),
             threadFactory("rosper-meta", android.os.Process.THREAD_PRIORITY_BACKGROUND));
     metadata.allowCoreThreadTimeOut(true);
+    pureBlackBackdrop = a.settings.blackViewer();
+    viewerSurfaceColor = pureBlackBackdrop ? 0xFF000000 : a.color(R.color.surface);
+    viewerInkColor = pureBlackBackdrop ? 0xFFF2ECE6 : a.color(R.color.ink);
+    viewerMutedColor = pureBlackBackdrop ? 0xFFB8AEA6 : a.color(R.color.muted);
     primaryTint = ColorStateList.valueOf(a.color(R.color.primary));
-    inkTint = ColorStateList.valueOf(a.color(R.color.ink));
+    inkTint = ColorStateList.valueOf(viewerInkColor);
+    videoMuted = a.settings.startVideosMuted();
+    videoLooping = a.settings.loopVideos();
     dp4 = a.dp(4);
     dp8 = a.dp(8);
     dp10 = a.dp(10);
@@ -191,27 +220,29 @@ final class Viewer {
             return closing || super.dispatchTouchEvent(event);
           }
         };
-    backdrop = new ColorDrawable(a.color(R.color.surface));
+    backdrop = new ColorDrawable(viewerSurfaceColor);
     view.setBackground(backdrop);
     bar = Ui.row(a);
     bar.setBackground(shade(GradientDrawable.Orientation.TOP_BOTTOM));
     bar.addView(
-        Ui.icon(a, R.drawable.ic_back, "Back to library", a.color(R.color.ink), a::returnToLibrary),
+        Ui.icon(a, R.drawable.ic_back, "Back to library", viewerInkColor, a::returnToLibrary),
         a.dp(48),
         a.dp(48));
     headerLabels = Ui.column(a);
     Ui.pad(headerLabels, 6, 0, 0, 0);
-    name = Ui.label(a, "", 17, a.color(R.color.ink));
+    name = Ui.label(a, "", 17, viewerInkColor);
     name.setSingleLine();
     name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-    caption = Ui.label(a, "", 12, a.color(R.color.muted));
+    caption = Ui.label(a, "", 12, viewerMutedColor);
     headerLabels.addView(name);
     headerLabels.addView(caption);
     bar.addView(headerLabels, Ui.weight());
     bar.addView(
-        Ui.icon(a, R.drawable.ic_info, "File details", a.color(R.color.ink), this::details),
+        Ui.icon(a, R.drawable.ic_info, "File details", viewerInkColor, this::details),
         a.dp(48),
         a.dp(48));
+    moreButton = Ui.icon(a, R.drawable.ic_more, "More options", viewerInkColor, this::showMoreMenu);
+    bar.addView(moreButton, a.dp(48), a.dp(48));
     image = new ZoomImage(a);
     image.setOnClickListener(v -> toggleChrome());
     swipe =
@@ -226,6 +257,7 @@ final class Viewer {
             a::returnToLibrary);
     stage = swipe.content;
     swipe.dismissProgress = this::dismissProgress;
+    swipe.onSwipeUp = this::details;
     swipe.neighborPreview = d -> previewFor(d < 0 ? leftItem : rightItem);
     image.onViewportChanged =
         () -> {
@@ -261,7 +293,7 @@ final class Viewer {
     bottom.addView(burst.view, -1, a.dp(58));
     actions = Ui.row(a);
     actions.setGravity(Gravity.CENTER);
-    int ink = a.color(R.color.ink);
+    int ink = viewerInkColor;
     restoreButton = Ui.button(a, "Restore", () -> a.restore(item()));
     trashDeleteButton = Ui.button(a, "Delete permanently", () -> a.delete(stack, item()));
     int errorColor = MaterialColors.getColor(a, androidx.appcompat.R.attr.colorError, 0xFFB3261E);
@@ -285,9 +317,15 @@ final class Viewer {
             ink,
             () -> {
               a.toggleFavorite(item());
+              boolean nowFav = a.isFavorite(item());
+              if (nowFav) a.hapticConfirm(actions);
+              else a.haptic(actions, HapticFeedbackConstants.CLOCK_TICK);
               controls();
-              animateFavoritePulse(a.isFavorite(item()));
+              animateFavoritePulse(nowFav);
             });
+    animToggleButton =
+        Ui.icon(a, R.drawable.ic_video_pause, "Pause animation", ink, this::toggleImageAnimation);
+    animToggleButton.setVisibility(View.GONE);
     motionButton =
         Ui.button(
             a,
@@ -305,15 +343,31 @@ final class Viewer {
     actions.addView(restoreButton);
     actions.addView(trashDeleteButton, trashDeleteParams);
     actions.addView(favoriteButton, a.dp(58), a.dp(48));
+    actions.addView(animToggleButton, a.dp(48), a.dp(48));
     actions.addView(motionButton);
     actions.addView(shareButton, a.dp(48), a.dp(48));
     actions.addView(deleteButton, a.dp(48), a.dp(48));
     bottom.addView(actions, -1, dp54);
     view.addView(bottom, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+    applyViewerBrightness(true);
+  }
+
+  boolean usesDarkBars() {
+    return pureBlackBackdrop;
+  }
+
+  private void applyViewerBrightness(boolean boost) {
+    if (!a.settings.maxViewerBrightness() && boost) return;
+    WindowManager.LayoutParams lp = a.getWindow().getAttributes();
+    float target = boost ? 1.0f : WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+    if (lp.screenBrightness != target) {
+      lp.screenBrightness = target;
+      a.getWindow().setAttributes(lp);
+    }
   }
 
   private GradientDrawable shade(GradientDrawable.Orientation direction) {
-    int surface = a.color(R.color.surface);
+    int surface = viewerSurfaceColor;
     var shade = new GradientDrawable();
     shade.setOrientation(direction);
     shade.setColors(new int[] {surface, surface, surface & 0x00ffffff}, new float[] {0f, .55f, 1f});
@@ -459,7 +513,7 @@ final class Viewer {
 
   void finishOpening() {
     opening = false;
-    a.getWindow().setColorMode(colorMode);
+    applyWindowHdr();
     if (firstVideoFrame) revealVideoFrame();
     if (drawable != null && image.getParent() == stage) {
       image.upgrade(drawable);
@@ -468,7 +522,71 @@ final class Viewer {
     warmNeighbors();
   }
 
+  void previewBack(float progress) {
+    if (opening || closing || closed || transition != null || swipe.moving()) return;
+    boolean zoomed = videoZoom != null ? videoZoom.isZoomed() : image.isZoomed();
+    if (zoomed) return;
+    float clamped = Math.max(0f, Math.min(1f, progress));
+    if (!backPreviewing) {
+      backPreviewing = true;
+      a.showLibraryBehindViewer(true);
+      bar.animate().cancel();
+      bottom.animate().cancel();
+      if (showChrome) setChromeHardwareLayer(true);
+    }
+    float scale = 1f - .12f * clamped;
+    stage.setScaleX(scale);
+    stage.setScaleY(scale);
+    backdrop.setAlpha(Math.round(255 * (1f - .45f * clamped)));
+    transitionChrome((1f - clamped) * (1f - clamped));
+  }
+
+  void cancelBackPreview() {
+    if (!backPreviewing) return;
+    backPreviewing = false;
+    setChromeHardwareLayer(false);
+    a.showLibraryBehindViewer(false);
+    int dur = a.settings.duration(180);
+    if (dur == 0) {
+      stage.setScaleX(1f);
+      stage.setScaleY(1f);
+      backdrop.setAlpha(255);
+      transitionChrome(showChrome ? 1f : 0f);
+      return;
+    }
+    stage
+        .animate()
+        .scaleX(1f)
+        .scaleY(1f)
+        .setDuration(dur)
+        .setInterpolator(Motion.EMPHASIZED_DECELERATE)
+        .start();
+    backdrop.setAlpha(255);
+    transitionChrome(showChrome ? 1f : 0f);
+  }
+
+  private boolean isAnimatedImage() {
+    if (motionPlaying || item().video()) return false;
+    return drawable instanceof Animatable || (info != null && info.optInt("frames", 1) >= 2);
+  }
+
+  private void toggleImageAnimation() {
+    if (!isAnimatedImage()) return;
+    userPausedAnimation = !userPausedAnimation;
+    if (userPausedAnimation) {
+      animationEpoch++;
+      cancelPendingFrame();
+      nextFrameDeadline = 0L;
+      if (drawable instanceof Animatable anim) anim.stop();
+    } else {
+      animationFinished = false;
+      startImageAnimation();
+    }
+    controls();
+  }
+
   private void startImageAnimation() {
+    if (userPausedAnimation) return;
     if (!paused && drawable instanceof Animatable anim) anim.start();
     if (session != null) {
       frameDelay = session.delay;
@@ -479,7 +597,55 @@ final class Viewer {
 
   private void updateColorMode(int requested) {
     colorMode = requested;
-    if (!opening) a.getWindow().setColorMode(requested);
+    if (!opening) applyWindowHdr();
+  }
+
+  private void applyWindowHdr() {
+    int effective = a.settings.hdrDisabled() ? ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT : colorMode;
+    a.getWindow().setColorMode(effective);
+    if (Build.VERSION.SDK_INT >= 35) {
+      a.getWindow().setDesiredHdrHeadroom(a.settings.hdrHeadroomCap());
+    }
+  }
+
+  private void applyVideoSurfaceHdr() {
+    if (Build.VERSION.SDK_INT < 35 || video == null) return;
+    View surfaceView = video.getVideoSurfaceView();
+    if (surfaceView instanceof SurfaceView sv) {
+      SurfaceControl sc = sv.getSurfaceControl();
+      if (sc != null && sc.isValid()) {
+        try (SurfaceControl.Transaction tx = new SurfaceControl.Transaction()) {
+          tx.setDesiredHdrHeadroom(sc, a.settings.hdrHeadroomCap()).apply();
+        } catch (RuntimeException ignored) {
+        }
+      }
+    }
+  }
+
+  void onHdrModeChanged() {
+    if (closed) return;
+    nearby.evictAll();
+    if (!opening) applyWindowHdr();
+    applyVideoSurfaceHdr();
+    if (video != null && player != null) {
+      if (playerHdrDisabled != a.settings.hdrDisabled()) {
+        long pos = videoPositionMs();
+        boolean wasPlaying = videoPlaying();
+        boolean wasMotion = motionPlaying;
+        Library.Item media =
+            wasMotion ? (stack.motion() == null ? item() : stack.motion()) : item();
+        boolean embeddedFile = wasMotion && embedded && stack.motion() == null;
+        releasePlayer();
+        restoreVideoState(pos, wasPlaying);
+        play(media, embeddedFile);
+      }
+    } else if (image.getParent() == stage) {
+      boolean toggledDisable =
+          (renderedHdrMode == GallerySettings.HDR_OFF) != a.settings.hdrDisabled();
+      if (toggledDisable || Build.VERSION.SDK_INT == 34) {
+        show();
+      }
+    }
   }
 
   private void bindPlayback() {
@@ -488,11 +654,60 @@ final class Viewer {
           (PlayerControlView) a.getLayoutInflater().inflate(R.layout.video_controls, bottom, false);
       bottom.addView(playback, 0);
       playback.findViewById(R.id.video_speed).setOnClickListener(v -> chooseSpeed());
+      muteButton = playback.findViewById(R.id.video_mute);
+      if (muteButton != null) muteButton.setOnClickListener(v -> toggleMute());
+      loopButton = playback.findViewById(R.id.video_loop);
+      if (loopButton != null) loopButton.setOnClickListener(v -> toggleLoop());
     }
     playback.setPlayer(player);
     if (showChrome) playback.show();
     else playback.hide();
     updateSpeedLabel(player.getPlaybackParameters().speed);
+    updateAudioControls();
+  }
+
+  private void toggleMute() {
+    videoMuted = !videoMuted;
+    if (player != null) player.setVolume(videoMuted ? 0f : 1f);
+    a.haptic(muteButton, HapticFeedbackConstants.CLOCK_TICK);
+    updateAudioControls();
+  }
+
+  private void toggleLoop() {
+    videoLooping = !videoLooping;
+    if (player != null) {
+      player.setRepeatMode(videoLooping ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF);
+    }
+    a.haptic(loopButton, HapticFeedbackConstants.CLOCK_TICK);
+    updateAudioControls();
+  }
+
+  private void updateAudioControls() {
+    if (muteButton != null) {
+      muteButton.setImageResource(videoMuted ? R.drawable.ic_volume_off : R.drawable.ic_volume_on);
+      String desc = a.getString(videoMuted ? R.string.video_unmute : R.string.video_mute);
+      muteButton.setContentDescription(desc);
+      muteButton.setTooltipText(desc);
+    }
+    if (loopButton != null) {
+      loopButton.setAlpha(videoLooping ? 1f : .48f);
+      String desc = a.getString(videoLooping ? R.string.video_loop_on : R.string.video_loop_off);
+      loopButton.setContentDescription(desc);
+      loopButton.setTooltipText(desc);
+    }
+  }
+
+  long videoPositionMs() {
+    return player != null && video != null ? Math.max(0L, player.getCurrentPosition()) : -1L;
+  }
+
+  boolean videoPlaying() {
+    return player != null && video != null && player.getPlayWhenReady();
+  }
+
+  void restoreVideoState(long positionMs, boolean playWhenReady) {
+    pendingSeekMs = positionMs;
+    pendingPlayWhenReady = playWhenReady;
   }
 
   private String formatSpeed(float speed) {
@@ -746,6 +961,7 @@ final class Viewer {
                           (dec, im, src) -> Images.scale(dec, im.getSize(), edge));
                 }
                 if (!closed && b != null && b.getAllocationByteCount() <= nearby.maxSize() / 2) {
+                  Images.applyHdrCap(b, a.settings.hdrMode(), a.settings.hdrHeadroomCap());
                   b.prepareToDraw();
                   if (nearby.get(candidate) == null) {
                     nearby.put(candidate, new CachedEntry(b, false, 0, 0, false));
@@ -876,7 +1092,8 @@ final class Viewer {
     int width = Math.max(1, Math.round(frameSize.width() * scale));
     int height = Math.max(1, Math.round(frameSize.height() * scale));
     Format format = player.getVideoFormat();
-    boolean hdr = format != null && ColorInfo.isTransferHdr(format.colorInfo);
+    boolean hdr =
+        !a.settings.hdrDisabled() && format != null && ColorInfo.isTransferHdr(format.colorInfo);
     try {
       Bitmap frame =
           Bitmap.createBitmap(
@@ -1101,6 +1318,7 @@ final class Viewer {
                             new Rect(left, top, Math.min(tw, left + w), Math.min(th, top + h)));
                       });
             if (task != detailRequest || token != generation) return;
+            Images.applyHdrCap(b, a.settings.hdrMode(), a.settings.hdrHeadroomCap());
             boolean opaque = active != null ? jxlOpaque : !b.hasAlpha();
             b.prepareToDraw();
             RectF drawn =
@@ -1245,7 +1463,12 @@ final class Viewer {
     int viewportHeight = swipe.getHeight() > 0 ? swipe.getHeight() : metrics.heightPixels;
     int edge = Math.min(4096, Math.round(1.35f * Math.max(viewportWidth, viewportHeight)));
     boolean wide = a.getResources().getConfiguration().isScreenWideColorGamut();
-    boolean hdr = a.getWindowManager().getDefaultDisplay().isHdr() && Build.VERSION.SDK_INT >= 34;
+    int hdrModeSnapshot = a.settings.hdrMode();
+    float hdrCapSnapshot = a.settings.hdrHeadroomCap();
+    boolean hdr =
+        hdrModeSnapshot != GallerySettings.HDR_OFF
+            && a.getWindowManager().getDefaultDisplay().isHdr()
+            && Build.VERSION.SDK_INT >= 34;
     int display = hdr ? 2 : wide ? 1 : 3;
     if (closed || worker.isShutdown()) return;
     worker.execute(
@@ -1300,7 +1523,10 @@ final class Viewer {
               if (decoder != null) decoder.close();
               return;
             }
-            if (d instanceof BitmapDrawable still) still.getBitmap().prepareToDraw();
+            if (d instanceof BitmapDrawable still) {
+              Images.applyHdrCap(still.getBitmap(), hdrModeSnapshot, hdrCapSnapshot);
+              still.getBitmap().prepareToDraw();
+            }
             Images.Session ready = decoder;
             Drawable result = d;
             main.post(
@@ -1311,6 +1537,7 @@ final class Viewer {
                   }
                   session = ready;
                   if (closing) return;
+                  renderedHdrMode = hdrModeSnapshot;
                   info = ready == null ? null : ready.info;
                   drawable = result;
                   sourceWidth = info != null ? info.optInt("width") : dimensions[0];
@@ -1339,6 +1566,7 @@ final class Viewer {
                   if (loadingSpinner != null) stage.removeView(loadingSpinner);
                   if (!opening || image.getDrawable() == null) image.upgrade(result);
                   if (!opening) startImageAnimation();
+                  if (isAnimatedImage()) controls();
                   probeMotionPhoto(item, token, storedEntry);
                 });
           } catch (Exception | OutOfMemoryError e) {
@@ -1385,6 +1613,7 @@ final class Viewer {
 
   private void scheduleFrame() {
     if (paused
+        || userPausedAnimation
         || closing
         || session == null
         || session.channel >= 0
@@ -1482,6 +1711,15 @@ final class Viewer {
     favoriteButton.setVisibility(trash ? View.GONE : View.VISIBLE);
     shareButton.setVisibility(trash ? View.GONE : View.VISIBLE);
     deleteButton.setVisibility(trash ? View.GONE : View.VISIBLE);
+    boolean animated = isAnimatedImage();
+    animToggleButton.setVisibility(animated ? View.VISIBLE : View.GONE);
+    if (animated) {
+      animToggleButton.setImageResource(
+          userPausedAnimation ? R.drawable.ic_video_play : R.drawable.ic_video_pause);
+      String animDesc = userPausedAnimation ? "Play animation" : "Pause animation";
+      animToggleButton.setContentDescription(animDesc);
+      animToggleButton.setTooltipText(animDesc);
+    }
     if (trash) {
       motionButton.setVisibility(View.GONE);
       return;
@@ -1513,14 +1751,88 @@ final class Viewer {
     motionPlaying = !item().video();
     updateColorMode(ActivityInfo.COLOR_MODE_HDR);
     video = (PlayerView) a.getLayoutInflater().inflate(R.layout.video_player, stage, false);
-    video.setShutterBackgroundColor(a.color(R.color.surface));
+    video.setShutterBackgroundColor(viewerSurfaceColor);
     video.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
     videoZoom = new ZoomVideo(a, video, this::toggleChrome);
     stage.addView(video, -1, -1);
+    if (Build.VERSION.SDK_INT >= 35 && video.getVideoSurfaceView() instanceof SurfaceView sv) {
+      surfaceHdrCallback =
+          new SurfaceHolder.Callback() {
+            @Override
+            public void surfaceCreated(SurfaceHolder holder) {
+              applyVideoSurfaceHdr();
+            }
+
+            @Override
+            public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+              applyVideoSurfaceHdr();
+            }
+
+            @Override
+            public void surfaceDestroyed(SurfaceHolder holder) {}
+          };
+      sv.getHolder().addCallback(surfaceHdrCallback);
+      applyVideoSurfaceHdr();
+    }
     if (preview != null) showVideoPoster(preview);
+    boolean disableVideoHdr = a.settings.hdrDisabled();
+    if (player != null && playerHdrDisabled != disableVideoHdr) {
+      releasePlayer();
+    }
     if (player == null) {
+      playerHdrDisabled = disableVideoHdr;
+      DefaultRenderersFactory renderers =
+          new DefaultRenderersFactory(a) {
+            @Override
+            protected void buildVideoRenderers(
+                Context context,
+                int extensionRendererMode,
+                MediaCodecSelector mediaCodecSelector,
+                boolean enableDecoderFallback,
+                Handler eventHandler,
+                VideoRendererEventListener eventListener,
+                long allowedVideoJoiningTimeMs,
+                ArrayList<Renderer> out) {
+              out.add(
+                  new MediaCodecVideoRenderer(
+                      context,
+                      getCodecAdapterFactory(),
+                      mediaCodecSelector,
+                      allowedVideoJoiningTimeMs,
+                      enableDecoderFallback,
+                      eventHandler,
+                      eventListener,
+                      MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY) {
+                    @Override
+                    protected MediaFormat getMediaFormat(
+                        Format format,
+                        String codecMimeType,
+                        CodecMaxValues codecMaxValues,
+                        float codecOperatingRate,
+                        boolean deviceNeedsNoPostProcessWorkaround,
+                        int tunnelingAudioSessionId) {
+                      MediaFormat mf =
+                          super.getMediaFormat(
+                              format,
+                              codecMimeType,
+                              codecMaxValues,
+                              codecOperatingRate,
+                              deviceNeedsNoPostProcessWorkaround,
+                              tunnelingAudioSessionId);
+                      if (Build.VERSION.SDK_INT >= 31
+                          && disableVideoHdr
+                          && ColorInfo.isTransferHdr(format.colorInfo)) {
+                        mf.setInteger(
+                            MediaFormat.KEY_COLOR_TRANSFER_REQUEST,
+                            MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
+                      }
+                      return mf;
+                    }
+                  });
+            }
+          };
       player =
-          new ExoPlayer.Builder(a)
+          new ExoPlayer.Builder(a, renderers)
               .setSeekBackIncrementMs(10_000)
               .setSeekForwardIncrementMs(10_000)
               .build();
@@ -1529,6 +1841,9 @@ final class Viewer {
     } else {
       player.setPlaybackSpeed(1f);
     }
+    player.setVolume(videoMuted ? 0f : 1f);
+    player.setRepeatMode(
+        !motionPlaying && videoLooping ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF);
     video.setPlayer(player);
     bindPlayback();
     MediaItem source = MediaItem.fromUri(media.uri());
@@ -1538,8 +1853,17 @@ final class Viewer {
                   new DefaultDataSource.Factory(a), () -> new JpegExtractor[] {new JpegExtractor()})
               .createMediaSource(source));
     else player.setMediaItem(source);
+    if (pendingSeekMs > 0L) {
+      player.seekTo(pendingSeekMs);
+      pendingSeekMs = -1L;
+    }
+    boolean shouldPlay =
+        pendingPlayWhenReady != null
+            ? pendingPlayWhenReady
+            : (motionPlaying || a.settings.autoplayVideos());
+    pendingPlayWhenReady = null;
     player.prepare();
-    player.setPlayWhenReady(!paused);
+    player.setPlayWhenReady(!paused && shouldPlay);
     controls();
   }
 
@@ -1578,6 +1902,10 @@ final class Viewer {
       playback.hide();
     }
     if (video != null) {
+      if (surfaceHdrCallback != null && video.getVideoSurfaceView() instanceof SurfaceView sv) {
+        sv.getHolder().removeCallback(surfaceHdrCallback);
+      }
+      surfaceHdrCallback = null;
       video.setPlayer(null);
       video = null;
     }
@@ -1664,6 +1992,8 @@ final class Viewer {
     embedded = false;
     motionPlaying = false;
     animationFinished = false;
+    userPausedAnimation = false;
+    backPreviewing = false;
     frame = 0;
     loops = 0;
     clearStage(keepImage);
@@ -1684,7 +2014,7 @@ final class Viewer {
       }
     } else {
       if (player != null && video != null && resumePlayer) player.play();
-      if (!opening) {
+      if (!opening && !userPausedAnimation) {
         if (drawable instanceof Animatable anim) anim.start();
         nextFrameDeadline = 0L;
         scheduleFrame();
@@ -1694,11 +2024,13 @@ final class Viewer {
 
   void pause() {
     lifecyclePaused = true;
+    applyViewerBrightness(false);
     updatePaused();
   }
 
   void resume() {
     lifecyclePaused = false;
+    applyViewerBrightness(true);
     updatePaused();
   }
 
@@ -1709,6 +2041,8 @@ final class Viewer {
 
   void close() {
     closed = true;
+    applyViewerBrightness(false);
+    stage.animate().cancel();
     if (exit != null) {
       exit.removeAllListeners();
       exit.cancel();
@@ -1727,6 +2061,70 @@ final class Viewer {
     worker.shutdown();
   }
 
+  private void showMoreMenu() {
+    Library.Item selected = item();
+    var menu = new androidx.appcompat.widget.PopupMenu(a, moreButton, Gravity.END);
+    if (!selected.video() && !motionPlaying && image.getParent() == stage) {
+      menu.getMenu().add(0, 1, 0, "Rotate 90°");
+    }
+    menu.getMenu().add(0, 2, 1, "Open with / Edit");
+    if (!selected.video()) {
+      menu.getMenu().add(0, 3, 2, "Set as wallpaper");
+    }
+    menu.getMenu().add(0, 5, 3, "HDR brightness: " + a.settings.hdrLabel());
+    menu.getMenu().add(0, 4, 4, "File details");
+    menu.setOnMenuItemClickListener(
+        mi -> {
+          switch (mi.getItemId()) {
+            case 1 -> {
+              image.rotate90();
+              a.haptic(moreButton, HapticFeedbackConstants.CLOCK_TICK);
+            }
+            case 2 -> openWithExternal(selected);
+            case 3 -> setAsWallpaper(selected);
+            case 4 -> details();
+            case 5 ->
+                a.settings.showHdrDialog(
+                    () -> a.haptic(moreButton, HapticFeedbackConstants.CLOCK_TICK));
+            default -> {}
+          }
+          return true;
+        });
+    menu.show();
+  }
+
+  private void openWithExternal(Library.Item item) {
+    String mime = item.jxl() ? "image/jxl" : item.mime();
+    if (mime.isEmpty() || "application/octet-stream".equals(mime)) {
+      mime = item.video() ? "video/*" : "image/*";
+    }
+    try {
+      android.content.Intent intent =
+          new android.content.Intent(android.content.Intent.ACTION_EDIT)
+              .setDataAndType(item.uri(), mime)
+              .addFlags(
+                  android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                      | android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+      a.startActivity(android.content.Intent.createChooser(intent, "Open with"));
+    } catch (android.content.ActivityNotFoundException | SecurityException e) {
+      a.toast("No compatible app found to edit this file.");
+    }
+  }
+
+  private void setAsWallpaper(Library.Item item) {
+    String mime = item.mime().isEmpty() ? "image/*" : item.mime();
+    try {
+      android.content.Intent intent =
+          new android.content.Intent(android.content.Intent.ACTION_ATTACH_DATA)
+              .setDataAndType(item.uri(), mime)
+              .putExtra("mimeType", mime)
+              .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
+      a.startActivity(android.content.Intent.createChooser(intent, "Set as wallpaper"));
+    } catch (android.content.ActivityNotFoundException | SecurityException e) {
+      a.toast("Unable to set this image as wallpaper.");
+    }
+  }
+
   private void details() {
     Library.Item selected = item();
     JSONObject nativeInfo = info;
@@ -1736,8 +2134,32 @@ final class Viewer {
     Ui.pad(list, 24, 20, 24, 28);
     scroll.addView(list);
     dialog.setContentView(scroll);
+    var headerRow = Ui.row(a);
     TextView title = Ui.label(a, "File details", 26, a.color(R.color.ink));
-    list.addView(title);
+    headerRow.addView(title, Ui.weight());
+    var copyButton =
+        Ui.button(
+            a,
+            "Copy name",
+            () -> {
+              var clipboard =
+                  (android.content.ClipboardManager)
+                      a.getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+              if (clipboard != null) {
+                clipboard.setPrimaryClip(
+                    android.content.ClipData.newPlainText("File name", selected.name()));
+                a.toast("File name copied");
+              }
+            });
+    headerRow.addView(copyButton);
+    list.addView(headerRow, -1, -2);
+    TextView cameraCard = Ui.label(a, "", 13, a.color(R.color.ink));
+    cameraCard.setBackground(Ui.shape(a.color(R.color.tile), a.dp(12)));
+    Ui.pad(cameraCard, 14, 10, 14, 10);
+    cameraCard.setVisibility(View.GONE);
+    var cardParams = new LinearLayout.LayoutParams(-1, -2);
+    cardParams.topMargin = a.dp(12);
+    list.addView(cameraCard, cardParams);
     boolean inTrash = a.inTrash();
     field(list, "Name", selected.name());
     if (inTrash) {
@@ -1768,7 +2190,13 @@ final class Viewer {
       field(list, "Date", DateFormat.getDateTimeInstance().format(new Date(selected.time())));
     if (!selected.mime().isEmpty()) field(list, "Media type", selected.mime());
     if (nativeInfo != null) {
-      field(list, "Dimensions", nativeInfo.optInt("width") + " × " + nativeInfo.optInt("height"));
+      int nw = nativeInfo.optInt("width"), nh = nativeInfo.optInt("height");
+      double mp = (nw * (double) nh) / 1_000_000.0;
+      String dimText =
+          nw > 0 && nh > 0
+              ? String.format(Locale.US, "%d × %d (%.1f MP)", nw, nh, mp)
+              : nw + " × " + nh;
+      field(list, "Dimensions", dimText);
       JSONArray rows = nativeInfo.optJSONArray("details");
       if (rows != null)
         for (int i = 0; i < rows.length(); i++) {
@@ -1804,50 +2232,72 @@ final class Viewer {
       metadata.execute(
           () -> {
             Map<String, String> fields = new LinkedHashMap<>();
+            String[] summaryHolder = {""};
+            double[][] gpsHolder = {null};
             try {
               if (selected.video()) {
                 try (MediaMetadataRetriever r = new MediaMetadataRetriever()) {
                   r.setDataSource(a, selected.uri());
-                  fields.put("Dimensions", r.extractMetadata(18) + " × " + r.extractMetadata(19));
+                  String vw = r.extractMetadata(18), vh = r.extractMetadata(19);
+                  if (vw != null && vh != null) fields.put("Dimensions", vw + " × " + vh);
                   String ms = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
                   if (ms != null)
                     fields.put(
                         "Duration",
                         android.text.format.DateUtils.formatElapsedTime(Long.parseLong(ms) / 1000));
-                  fields.put(
-                      "Frame rate",
-                      r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE));
+                  String fps =
+                      r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE);
+                  if (fps != null && !fps.isEmpty()) fields.put("Frame rate", fps + " fps");
                 }
-              } else
+              } else {
                 try (InputStream in = a.getContentResolver().openInputStream(selected.uri())) {
                   ExifInterface ex = new ExifInterface(Objects.requireNonNull(in));
-                  for (String tag :
-                      new String[] {
-                        "ImageWidth",
-                        "ImageLength",
-                        "Make",
-                        "Model",
-                        "LensModel",
-                        "DateTimeOriginal",
-                        "FNumber",
-                        "ExposureTime",
-                        "PhotographicSensitivity",
-                        "FocalLength",
-                        "Orientation",
-                        "ColorSpace",
-                        "ImageDescription",
-                        "Copyright"
-                      }) fields.put(tag, ex.getAttribute(tag));
+                  ExifFormat.Details details = ExifFormat.read(ex);
+                  summaryHolder[0] = details.cameraSummary();
+                  fields.putAll(details.fields());
+                  gpsHolder[0] = details.latLong();
                 }
+              }
             } catch (Exception ignored) {
             }
             main.post(
                 () -> {
-                  if (dialog.isShowing())
-                    fields.forEach(
-                        (k, v) -> {
-                          if (v != null && !v.isEmpty()) field(list, k, v);
-                        });
+                  if (!dialog.isShowing()) return;
+                  if (!summaryHolder[0].isEmpty()) {
+                    cameraCard.setText(summaryHolder[0]);
+                    cameraCard.setVisibility(View.VISIBLE);
+                  }
+                  fields.forEach(
+                      (k, v) -> {
+                        if (v != null && !v.isEmpty()) field(list, k, v);
+                      });
+                  double[] latLong = gpsHolder[0];
+                  if (latLong != null) {
+                    var mapBtn =
+                        Ui.button(
+                            a,
+                            "Open in Maps",
+                            () -> {
+                              try {
+                                String uri =
+                                    String.format(
+                                        Locale.US,
+                                        "geo:%.6f,%.6f?q=%.6f,%.6f",
+                                        latLong[0],
+                                        latLong[1],
+                                        latLong[0],
+                                        latLong[1]);
+                                a.startActivity(
+                                    new android.content.Intent(
+                                        android.content.Intent.ACTION_VIEW, Uri.parse(uri)));
+                              } catch (android.content.ActivityNotFoundException e) {
+                                a.toast("No maps app installed.");
+                              }
+                            });
+                    var btnParams = new LinearLayout.LayoutParams(-2, -2);
+                    btnParams.topMargin = a.dp(12);
+                    list.addView(mapBtn, btnParams);
+                  }
                 });
           });
     }

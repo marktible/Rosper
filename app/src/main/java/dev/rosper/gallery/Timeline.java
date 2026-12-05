@@ -40,19 +40,34 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
   private static final int URGENT_BADGE_COLOR = 0xd9b3261e;
   private static final int NORMAL_BADGE_COLOR = 0xb8221c18;
   private static Locale cachedLocale;
-  private static DateTimeFormatter cachedPast, cachedRecent;
+  private static DateTimeFormatter cachedPast, cachedRecent, cachedMonth;
 
   private final MainActivity a;
   private final Images images;
   private final List<Row> rows = new ArrayList<>();
   final RecyclerView view;
   private final GridLayoutManager layout;
-  private final int pad2, pad3, pad5, pad6, pad7, pad8, pad12, pad14, pad20, pad22;
-  private final int tileRadius, badgeRadius, checkRadius, checkSize, checkMargin, badgeMargin;
+  private final int pad1, pad2, pad3, pad5, pad6, pad7, pad8, pad12, pad14, pad20, pad22;
+  private final int badgeRadius,
+      checkRadius,
+      checkSize,
+      checkMargin,
+      badgeMargin,
+      favSize,
+      autoScrollEdge;
   private final int inkColor, mutedColor, tileColor, primaryColor, onPrimaryColor, selectedColor;
+  private int currentTileRadius, currentTilePad;
   private final ViewOutlineProvider tileOutline;
+  private Holder bannerMeasureHolder;
   private DefaultItemAnimator removalAnimator;
   private final Runnable detachAnimator = this::detachAnimatorWhenIdle;
+  private final ScaleGestureDetector gridPinch;
+  private float pinchAccum = 1f;
+  private boolean pinchingGrid;
+  private boolean dragSelecting, dragSelectTarget;
+  private int dragSelectLast = RecyclerView.NO_POSITION;
+  private float dragSelectY;
+  private final Runnable dragAutoScroll = this::stepDragAutoScroll;
   private int columns;
   private int[] rowPositions = {}, rowTops = {};
   private int rowCount, extent, measuredWidth = -1, headingHeight = -1;
@@ -65,6 +80,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
   Timeline(MainActivity a, Images images, RecyclerView.RecycledViewPool sharedPool) {
     this.a = a;
     this.images = images;
+    pad1 = a.dp(1);
     pad2 = a.dp(2);
     pad3 = a.dp(3);
     pad5 = a.dp(5);
@@ -75,12 +91,15 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     pad14 = a.dp(14);
     pad20 = a.dp(20);
     pad22 = a.dp(22);
-    tileRadius = a.dp(9);
+    currentTileRadius = a.dp(a.settings.tileCornerRadiusDp());
+    currentTilePad = a.dp(a.settings.tilePaddingDp());
     badgeRadius = a.dp(10);
     checkRadius = a.dp(16);
     checkSize = a.dp(25);
     checkMargin = a.dp(5);
     badgeMargin = a.dp(6);
+    favSize = a.dp(20);
+    autoScrollEdge = a.dp(56);
     inkColor = a.color(R.color.ink);
     mutedColor = a.color(R.color.muted);
     tileColor = a.color(R.color.tile);
@@ -91,10 +110,45 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
         new ViewOutlineProvider() {
           @Override
           public void getOutline(View v, Outline outline) {
-            outline.setRoundRect(0, 0, v.getWidth(), v.getHeight(), tileRadius);
+            outline.setRoundRect(0, 0, v.getWidth(), v.getHeight(), currentTileRadius);
           }
         };
     view = new RecyclerView(a);
+    gridPinch =
+        new ScaleGestureDetector(
+            a,
+            new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+              @Override
+              public boolean onScaleBegin(ScaleGestureDetector d) {
+                if (albumGrid || trashGrid || a.selecting() || rows.size() <= 1) return false;
+                pinchingGrid = true;
+                pinchAccum = 1f;
+                return true;
+              }
+
+              @Override
+              public boolean onScale(ScaleGestureDetector d) {
+                if (!pinchingGrid) return false;
+                pinchAccum *= d.getScaleFactor();
+                if (pinchAccum >= 1.24f || pinchAccum <= 0.80f) {
+                  boolean zoomIn = pinchAccum >= 1.24f;
+                  pinchAccum = 1f;
+                  int widthDp = a.getResources().getConfiguration().screenWidthDp;
+                  if (a.settings.stepGridDensity(zoomIn, widthDp)) {
+                    a.haptic(view, HapticFeedbackConstants.CLOCK_TICK);
+                    a.onLibraryPreferencesChanged();
+                  }
+                }
+                return true;
+              }
+
+              @Override
+              public void onScaleEnd(ScaleGestureDetector d) {
+                pinchingGrid = false;
+                pinchAccum = 1f;
+              }
+            });
+    gridPinch.setQuickScaleEnabled(false);
     columns = a.settings.columns(a.getResources().getConfiguration().screenWidthDp, false);
     layout = new GridLayoutManager(a, columns);
     layout.setInitialPrefetchItemCount(columns * 2);
@@ -122,13 +176,146 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
             if (state == RecyclerView.SCROLL_STATE_IDLE) a.prefetchTiles(Timeline.this);
           }
         });
+    view.addOnItemTouchListener(
+        new RecyclerView.SimpleOnItemTouchListener() {
+          @Override
+          public boolean onInterceptTouchEvent(RecyclerView rv, MotionEvent e) {
+            int action = e.getActionMasked();
+            if (dragSelecting) {
+              if (action == MotionEvent.ACTION_MOVE) {
+                handleDragSelectMove(e.getX(), e.getY());
+                return true;
+              }
+              if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                endDragSelect();
+                return true;
+              }
+            }
+            if (!albumGrid && !trashGrid && !a.selecting() && e.getPointerCount() >= 2) {
+              gridPinch.onTouchEvent(e);
+              if (pinchingGrid) return true;
+            }
+            return false;
+          }
+
+          @Override
+          public void onTouchEvent(RecyclerView rv, MotionEvent e) {
+            int action = e.getActionMasked();
+            if (dragSelecting) {
+              if (action == MotionEvent.ACTION_MOVE) {
+                handleDragSelectMove(e.getX(), e.getY());
+              } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                endDragSelect();
+              }
+              return;
+            }
+            gridPinch.onTouchEvent(e);
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+              pinchingGrid = false;
+              pinchAccum = 1f;
+            }
+          }
+        });
   }
 
   void clearAnimations() {
+    endDragSelect();
     view.removeCallbacks(detachAnimator);
     if (removalAnimator != null) {
       removalAnimator.endAnimations();
       if (view.getItemAnimator() == removalAnimator) view.setItemAnimator(null);
+    }
+  }
+
+  private void startDragSelect(int pos, boolean target) {
+    dragSelecting = true;
+    dragSelectTarget = target;
+    dragSelectLast = pos;
+    if (view.getParent() != null) view.getParent().requestDisallowInterceptTouchEvent(true);
+  }
+
+  private void endDragSelect() {
+    if (!dragSelecting) return;
+    dragSelecting = false;
+    dragSelectLast = RecyclerView.NO_POSITION;
+    view.removeCallbacks(dragAutoScroll);
+    if (view.getParent() != null) view.getParent().requestDisallowInterceptTouchEvent(false);
+  }
+
+  private void handleDragSelectMove(float x, float y) {
+    dragSelectY = y;
+    View child = view.findChildViewUnder(x, y);
+    if (child != null) {
+      int pos = view.getChildAdapterPosition(child);
+      if (pos != RecyclerView.NO_POSITION && pos != dragSelectLast) {
+        int from = dragSelectLast == RecyclerView.NO_POSITION ? pos : Math.min(dragSelectLast, pos);
+        int to = dragSelectLast == RecyclerView.NO_POSITION ? pos : Math.max(dragSelectLast, pos);
+        boolean changed = false;
+        for (int i = from; i <= to && i < rows.size(); i++) {
+          Row r = rows.get(i);
+          if (r.stack != null && !r.album && a.setItemSelected(r.stack.cover(), dragSelectTarget)) {
+            changed = true;
+          }
+        }
+        dragSelectLast = pos;
+        if (changed) {
+          a.haptic(view, HapticFeedbackConstants.CLOCK_TICK);
+          a.onBatchSelectionChanged();
+        }
+      }
+    }
+    int h = view.getHeight();
+    if (h > 0 && (y < autoScrollEdge || y > h - autoScrollEdge)) {
+      view.removeCallbacks(dragAutoScroll);
+      view.postOnAnimation(dragAutoScroll);
+    } else {
+      view.removeCallbacks(dragAutoScroll);
+    }
+  }
+
+  private void stepDragAutoScroll() {
+    if (!dragSelecting) return;
+    int h = view.getHeight();
+    if (h <= 0) return;
+    int dy = 0;
+    if (dragSelectY < autoScrollEdge) {
+      float ratio = Math.max(0f, (autoScrollEdge - dragSelectY) / autoScrollEdge);
+      dy = -Math.max(4, Math.round(ratio * a.dp(14)));
+    } else if (dragSelectY > h - autoScrollEdge) {
+      float ratio = Math.max(0f, (dragSelectY - (h - autoScrollEdge)) / autoScrollEdge);
+      dy = Math.max(4, Math.round(ratio * a.dp(14)));
+    }
+    if (dy != 0 && view.canScrollVertically(dy)) {
+      view.scrollBy(0, dy);
+      handleDragSelectMove(view.getWidth() * .5f, dragSelectY);
+      view.postOnAnimation(dragAutoScroll);
+    }
+  }
+
+  void refreshAppearance() {
+    currentTileRadius = a.dp(a.settings.tileCornerRadiusDp());
+    currentTilePad = a.dp(a.settings.tilePaddingDp());
+    for (int i = 0; i < view.getChildCount(); i++) {
+      Holder h = (Holder) view.getChildViewHolder(view.getChildAt(i));
+      int p = h.getBindingAdapterPosition();
+      if (p < 0 || p >= rows.size() || rows.get(p).stack == null) continue;
+      if (h.itemView.getPaddingLeft() != currentTilePad) {
+        h.itemView.setPadding(currentTilePad, currentTilePad, currentTilePad, currentTilePad);
+      }
+      if (h.tile != null) {
+        h.tile.setClipToOutline(currentTileRadius > 0);
+        h.tile.invalidateOutline();
+      }
+      bindBadgesAndFavorite(h, rows.get(p));
+    }
+  }
+
+  void updateFavorites() {
+    for (int i = 0; i < view.getChildCount(); i++) {
+      Holder h = (Holder) view.getChildViewHolder(view.getChildAt(i));
+      int p = h.getBindingAdapterPosition();
+      if (p < 0 || p >= rows.size() || rows.get(p).stack == null) continue;
+      bindFavoriteHeart(h, rows.get(p));
     }
   }
 
@@ -146,6 +333,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
       cachedLocale = locale;
       cachedPast = DateTimeFormatter.ofPattern("MMM d, yyyy", locale);
       cachedRecent = DateTimeFormatter.ofPattern("EEEE, MMM d", locale);
+      cachedMonth = DateTimeFormatter.ofPattern("MMMM yyyy", locale);
     }
   }
 
@@ -161,7 +349,24 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
       Map<String, List<Library.Stack>> folders = new LinkedHashMap<>();
       for (var stack : stacks)
         folders.computeIfAbsent(stack.cover().folder(), k -> new ArrayList<>()).add(stack);
-      for (var group : folders.values()) {
+      var groups = new ArrayList<>(folders.values());
+      int albumSort = a.settings.albumSort();
+      if (albumSort == GallerySettings.ALBUM_SORT_NAME) {
+        groups.sort(
+            (g1, g2) ->
+                Library.album(g1.get(0).cover())
+                    .compareToIgnoreCase(Library.album(g2.get(0).cover())));
+      } else if (albumSort == GallerySettings.ALBUM_SORT_COUNT) {
+        groups.sort(
+            (g1, g2) -> {
+              int cmp = Integer.compare(g2.size(), g1.size());
+              return cmp != 0
+                  ? cmp
+                  : Library.album(g1.get(0).cover())
+                      .compareToIgnoreCase(Library.album(g2.get(0).cover()));
+            });
+      }
+      for (var group : groups) {
         Library.Stack first = group.get(0);
         next.add(
             new Row(
@@ -180,35 +385,55 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
             new Row("", "", stack, false, null, a.trashShortExpiry(cover), a.isTrashUrgent(cover)));
       }
     } else {
-      ensureFormatters();
-      LocalDate last = null;
-      boolean undated = false;
-      ZoneId zone = ZoneId.systemDefault();
-      DateTimeFormatter past = cachedPast;
-      DateTimeFormatter format = cachedRecent;
-      LocalDate today = LocalDate.now();
-      LocalDate yesterday = today.minusDays(1);
-      int thisYear = today.getYear();
-      for (var stack : stacks) {
-        var item = stack.cover();
-        boolean isUndated = item.time() == 0;
-        LocalDate day =
-            isUndated ? null : Instant.ofEpochMilli(item.time()).atZone(zone).toLocalDate();
-        if (undated != isUndated || (!isUndated && !day.equals(last))) {
-          String section =
-              isUndated
-                  ? "Date unknown"
-                  : day.equals(today)
-                      ? "Today"
-                      : day.equals(yesterday)
-                          ? "Yesterday"
-                          : day.format(day.getYear() == thisYear ? format : past);
-
-          next.add(new Row(section, "", null, false));
-          last = day;
-          undated = isUndated;
+      int sortMode = a.settings.photoSort();
+      boolean showDateHeaders =
+          sortMode == GallerySettings.SORT_NEWEST || sortMode == GallerySettings.SORT_OLDEST;
+      if (!showDateHeaders) {
+        for (var stack : stacks) next.add(new Row("", "", stack, false));
+      } else {
+        ensureFormatters();
+        boolean byMonth = a.settings.groupByMonth();
+        LocalDate lastDay = null;
+        YearMonth lastMonth = null;
+        boolean undated = false;
+        ZoneId zone = ZoneId.systemDefault();
+        DateTimeFormatter past = cachedPast;
+        DateTimeFormatter format = cachedRecent;
+        DateTimeFormatter monthFmt = cachedMonth;
+        LocalDate today = LocalDate.now();
+        LocalDate yesterday = today.minusDays(1);
+        int thisYear = today.getYear();
+        for (var stack : stacks) {
+          var item = stack.cover();
+          boolean isUndated = item.time() == 0;
+          if (byMonth) {
+            YearMonth ym =
+                isUndated ? null : YearMonth.from(Instant.ofEpochMilli(item.time()).atZone(zone));
+            if (undated != isUndated || (!isUndated && !ym.equals(lastMonth))) {
+              String section = isUndated ? "Date unknown" : ym.format(monthFmt);
+              next.add(new Row(section, "", null, false));
+              lastMonth = ym;
+              undated = isUndated;
+            }
+          } else {
+            LocalDate day =
+                isUndated ? null : Instant.ofEpochMilli(item.time()).atZone(zone).toLocalDate();
+            if (undated != isUndated || (!isUndated && !day.equals(lastDay))) {
+              String section =
+                  isUndated
+                      ? "Date unknown"
+                      : day.equals(today)
+                          ? "Today"
+                          : day.equals(yesterday)
+                              ? "Yesterday"
+                              : day.format(day.getYear() == thisYear ? format : past);
+              next.add(new Row(section, "", null, false));
+              lastDay = day;
+              undated = isUndated;
+            }
+          }
+          next.add(new Row("", "", stack, false));
         }
-        next.add(new Row("", "", stack, false));
       }
     }
     if (albums == albumGrid && trash == trashGrid && nextColumns == columns && next.equals(rows)) {
@@ -332,12 +557,50 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
   }
 
   private int measureBannerHeight(TrashBanner banner, int widthPx) {
-    Holder h = createBannerHolder();
-    bindBanner(h, banner);
-    h.itemView.measure(
+    if (bannerMeasureHolder == null) bannerMeasureHolder = createBannerHolder();
+    bindBanner(bannerMeasureHolder, banner);
+    bannerMeasureHolder.itemView.measure(
         View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
         View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-    return h.itemView.getMeasuredHeight();
+    return bannerMeasureHolder.itemView.getMeasuredHeight();
+  }
+
+  String sectionLabelAt(float fraction) {
+    int distance = scrollDistance();
+    if (rowCount == 0 || rows.isEmpty()) return "";
+    int offset = Math.round(Math.max(0f, Math.min(1f, fraction)) * distance);
+    int row = Arrays.binarySearch(rowTops, 0, rowCount, offset);
+    if (row < 0) row = -row - 2;
+    row = Math.max(0, Math.min(rowCount - 1, row));
+    int pos = rowPositions[row];
+    if (pos < 0 || pos >= rows.size()) return "";
+    if (albumGrid) {
+      Row r = rows.get(pos);
+      return r.title != null ? r.title : "";
+    }
+    for (int i = pos; i >= 0; i--) {
+      Row r = rows.get(i);
+      if (r.stack == null && r.banner == null && !r.title.isEmpty()) return r.title;
+    }
+    Row r = rows.get(pos);
+    if (r.stack != null) {
+      var cover = r.stack.cover();
+      int sortMode = a.settings.photoSort();
+      if (!trashGrid && sortMode == GallerySettings.SORT_NAME && !cover.name().isEmpty()) {
+        return cover.name().substring(0, 1).toUpperCase(Locale.getDefault());
+      }
+      if (!trashGrid && sortMode == GallerySettings.SORT_SIZE && cover.size() > 0L) {
+        return android.text.format.Formatter.formatShortFileSize(a, cover.size());
+      }
+      if (cover.time() > 0L) {
+        ensureFormatters();
+        return Instant.ofEpochMilli(cover.time())
+            .atZone(ZoneId.systemDefault())
+            .toLocalDate()
+            .format(cachedMonth);
+      }
+    }
+    return "";
   }
 
   int scrollDistance() {
@@ -382,7 +645,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     FrameLayout tile;
     ColorDrawable tileBg;
     GradientDrawable expiryNormalBg, expiryUrgentBg;
-    ImageView image;
+    ImageView image, favHeart;
     TextView badge, caption, fallback, check, expiry;
     TextView bannerTitle, bannerPolicy, bannerAction, bannerSchedule, bannerSilent;
     Future<?> job;
@@ -494,12 +757,12 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     if (type == 2) return createBannerHolder();
     FrameLayout cell = new FrameLayout(a);
     cell.setLayoutParams(new RecyclerView.LayoutParams(-1, 1));
-    cell.setPadding(pad2, pad2, pad2, pad2);
+    cell.setPadding(currentTilePad, currentTilePad, currentTilePad, currentTilePad);
     FrameLayout tile = new FrameLayout(a);
     ColorDrawable tileBg = new ColorDrawable(tileColor);
     tile.setBackground(tileBg);
     tile.setOutlineProvider(tileOutline);
-    tile.setClipToOutline(true);
+    tile.setClipToOutline(currentTileRadius > 0);
     cell.addView(tile, -1, -1);
     Holder h = new Holder(cell);
     h.tile = tile;
@@ -549,6 +812,17 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
         new FrameLayout.LayoutParams(checkSize, checkSize, Gravity.TOP | Gravity.END);
     flag.setMargins(0, checkMargin, checkMargin, 0);
     tile.addView(h.check, flag);
+    h.favHeart = new ImageView(a);
+    h.favHeart.setImageResource(R.drawable.ic_heart);
+    h.favHeart.setImageTintList(android.content.res.ColorStateList.valueOf(0xffffffff));
+    h.favHeart.setBackground(Ui.shape(NORMAL_BADGE_COLOR, favSize));
+    h.favHeart.setPadding(pad3, pad3, pad3, pad3);
+    h.favHeart.setVisibility(View.GONE);
+    h.favHeart.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    FrameLayout.LayoutParams heartParams =
+        new FrameLayout.LayoutParams(favSize, favSize, Gravity.TOP | Gravity.START);
+    heartParams.setMargins(badgeMargin, badgeMargin, 0, 0);
+    tile.addView(h.favHeart, heartParams);
     cell.setOnClickListener(
         v -> {
           Row r = h.row;
@@ -574,8 +848,17 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     cell.setOnLongClickListener(
         v -> {
           Row r = h.row;
-          if (r == null || r.stack == null || r.album) return false;
-          a.toggleSelection(r.stack.cover());
+          if (r == null || r.stack == null) return false;
+          if (r.album) {
+            a.haptic(v, HapticFeedbackConstants.LONG_PRESS);
+            a.promptHideAlbum(r.stack.cover().folder(), r.title);
+            return true;
+          }
+          a.haptic(v, HapticFeedbackConstants.LONG_PRESS);
+          var cover = r.stack.cover();
+          a.toggleSelection(cover);
+          int pos = h.getBindingAdapterPosition();
+          if (pos != RecyclerView.NO_POSITION) startDragSelect(pos, a.selected(cover));
           return true;
         });
     return h;
@@ -625,31 +908,18 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
         h.fallback.setText("");
       }
     }
+    if (h.itemView.getPaddingLeft() != currentTilePad) {
+      h.itemView.setPadding(currentTilePad, currentTilePad, currentTilePad, currentTilePad);
+    }
+    boolean clip = currentTileRadius > 0;
+    if (h.tile.getClipToOutline() != clip) h.tile.setClipToOutline(clip);
     int targetHeight = row.album ? (int) (edge * 1.12f) : edge;
     ViewGroup.LayoutParams lp = h.itemView.getLayoutParams();
     if (lp.height != targetHeight) {
       lp.height = targetHeight;
       h.itemView.setLayoutParams(lp);
     }
-    String badge =
-        row.album
-            ? ""
-            : item.video()
-                ? "▶  Video"
-                : stack.motion() != null
-                    ? "Live"
-                    : stack.members().size() > 1
-                        ? "Burst · " + stack.members().size()
-                        : item.jxl() ? "JXL" : "";
-    if (!badge.isEmpty()) {
-      if (!badge.equals(h.badgeText)) {
-        h.badgeText = badge;
-        h.badge.setText(badge);
-      }
-      if (h.badge.getVisibility() != View.VISIBLE) h.badge.setVisibility(View.VISIBLE);
-    } else if (h.badge.getVisibility() != View.GONE) {
-      h.badge.setVisibility(View.GONE);
-    }
+    String a11yBadge = bindBadgesAndFavorite(h, row);
     if (!row.expiryShort.isEmpty()) {
       if (!row.expiryShort.equals(h.expiryText)) {
         h.expiryText = row.expiryShort;
@@ -680,9 +950,9 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     } else if (h.caption.getVisibility() != View.GONE) {
       h.caption.setVisibility(View.GONE);
     }
-    if (h.itemView.isLongClickable() != !row.album) h.itemView.setLongClickable(!row.album);
+    if (!h.itemView.isLongClickable()) h.itemView.setLongClickable(true);
     h.itemView.setContentDescription(
-        row.album ? row.title + ", " + row.subtitle : item.name() + " " + badge);
+        row.album ? row.title + ", " + row.subtitle : item.name() + " " + a11yBadge);
     bindSelection(h, row, false);
     if (reuse) return;
     int token = h.token;
@@ -729,6 +999,49 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
               }
             });
     sync[0] = false;
+  }
+
+  private String bindBadgesAndFavorite(Holder h, Row row) {
+    var stack = row.stack;
+    var item = stack.cover();
+    String a11yBadge =
+        row.album
+            ? ""
+            : item.video()
+                ? "▶  Video"
+                : stack.motion() != null
+                    ? "Live"
+                    : stack.members().size() > 1
+                        ? "Burst · " + stack.members().size()
+                        : item.jxl() ? "JXL" : "";
+    String visualBadge = a11yBadge;
+    if (!row.album && item.video() && item.duration() > 0L) {
+      String formatted = Library.formatDuration(item.duration());
+      if (!formatted.isEmpty()) visualBadge = "▶ " + formatted;
+    }
+    if (!visualBadge.isEmpty() && a.settings.showBadges()) {
+      if (!visualBadge.equals(h.badgeText)) {
+        h.badgeText = visualBadge;
+        h.badge.setText(visualBadge);
+      }
+      if (h.badge.getVisibility() != View.VISIBLE) h.badge.setVisibility(View.VISIBLE);
+    } else if (h.badge.getVisibility() != View.GONE) {
+      h.badge.setVisibility(View.GONE);
+    }
+    bindFavoriteHeart(h, row);
+    return a11yBadge;
+  }
+
+  private void bindFavoriteHeart(Holder h, Row row) {
+    if (h.favHeart == null) return;
+    boolean showFav =
+        !row.album
+            && !trashGrid
+            && row.expiryShort.isEmpty()
+            && a.settings.showFavoriteHearts()
+            && a.isFavorite(row.stack.cover());
+    int vis = showFav ? View.VISIBLE : View.GONE;
+    if (h.favHeart.getVisibility() != vis) h.favHeart.setVisibility(vis);
   }
 
   void updateSelection() {
@@ -875,6 +1188,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
       h.check.setScaleY(1f);
     }
     if (h.expiry != null) h.expiry.setVisibility(View.GONE);
+    if (h.favHeart != null) h.favHeart.setVisibility(View.GONE);
     if (h.hasStateDescription) {
       ViewCompat.setStateDescription(h.itemView, null);
       h.hasStateDescription = false;

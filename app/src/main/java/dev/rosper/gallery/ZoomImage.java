@@ -19,6 +19,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
   private final Paint detailPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
   Runnable onViewportChanged;
   private float zoom = 1;
+  private int viewRotation;
   private int sourceWidth, sourceHeight;
   private final MediaGestures gestures;
   private final GallerySettings settings;
@@ -64,9 +65,51 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     transform.mapRect(bounds);
   }
 
+  void rotate90() {
+    viewRotation = (viewRotation + 90) % 360;
+    animate().cancel();
+    int dur = settings.duration(220);
+    float targetScale = rotationFitScale(viewRotation);
+    if (dur == 0) {
+      setRotation(viewRotation);
+      setScaleX(targetScale);
+      setScaleY(targetScale);
+    } else {
+      setPivotX(getWidth() * .5f);
+      setPivotY(getHeight() * .5f);
+      animate()
+          .rotationBy(90f)
+          .scaleX(targetScale)
+          .scaleY(targetScale)
+          .setDuration(dur)
+          .setInterpolator(Motion.EMPHASIZED)
+          .withEndAction(() -> setRotation(viewRotation))
+          .start();
+    }
+  }
+
+  private float rotationFitScale(int degrees) {
+    if (degrees % 180 == 0 || getWidth() <= 0 || getHeight() <= 0 || getDrawable() == null) {
+      return 1f;
+    }
+    imageBounds(drawBounds);
+    if (drawBounds.isEmpty()) return 1f;
+    return Math.min(
+        1f, Math.min(getWidth() / drawBounds.height(), getHeight() / drawBounds.width()));
+  }
+
+  void resetRotation() {
+    animate().cancel();
+    viewRotation = 0;
+    setRotation(0f);
+    setScaleX(1f);
+    setScaleY(1f);
+  }
+
   void display(Drawable d, boolean reset) {
     setImageDrawable(d);
     if (reset) {
+      resetRotation();
       endPreviewFade();
       clearDetail();
       fit();

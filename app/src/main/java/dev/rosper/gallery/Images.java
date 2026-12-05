@@ -61,7 +61,12 @@ final class Images {
                     task.run();
                   },
                   "rosper-thumb-" + threadId.incrementAndGet()));
-  private final Semaphore jxlPermits = new Semaphore(1);
+  private static final int JXL_PERMITS =
+      Runtime.getRuntime().availableProcessors() >= 6
+              && Runtime.getRuntime().maxMemory() >= 256L * 1024 * 1024
+          ? 2
+          : 1;
+  private final Semaphore jxlPermits = new Semaphore(JXL_PERMITS);
   private final ConcurrentHashMap<CacheKey, DecodeJob> inFlight = new ConcurrentHashMap<>();
   private final ThreadPoolExecutor diskWriter =
       new ThreadPoolExecutor(
@@ -132,6 +137,35 @@ final class Images {
     pool.shutdownNow();
     diskWriter.shutdown();
     cache.evictAll();
+  }
+
+  long diskCacheSizeBytes() {
+    if (!diskDir.isDirectory()) return 0L;
+    File[] files = diskDir.listFiles();
+    if (files == null) return 0L;
+    long total = 0L;
+    for (File file : files) {
+      if (file.isFile()) total += file.length();
+    }
+    return total;
+  }
+
+  void clearDiskCache(Runnable done) {
+    cache.evictAll();
+    if (closed) {
+      if (done != null) done.run();
+      return;
+    }
+    diskWriter.execute(
+        () -> {
+          if (diskDir.isDirectory()) {
+            File[] files = diskDir.listFiles();
+            if (files != null) {
+              for (File file : files) file.delete();
+            }
+          }
+          if (done != null && !closed) main.post(done);
+        });
   }
 
   void cancel(Future<?> task) {
@@ -308,7 +342,7 @@ final class Images {
       return null;
     }
     if (closed) return null;
-    for (;;) {
+    for (; ; ) {
       DecodeJob existing = inFlight.get(key);
       if (existing != null) {
         RequestHandle joined = existing.tryJoin(done, priority);
@@ -383,7 +417,8 @@ final class Images {
         if (acquired) jxlPermits.release();
       }
     }
-    if (b == null && "content".equals(i.uri().getScheme())) {
+    boolean preferDirectTile = !i.video() && edge >= 360;
+    if (b == null && "content".equals(i.uri().getScheme()) && !preferDirectTile) {
       if (closed || job.cancelled) return null;
       int requestEdge = i.video() ? edge : Math.min(1280, Math.round(edge * 4f / 3f));
       try {
@@ -416,9 +451,7 @@ final class Images {
         if (i.video()) {
           try (MediaMetadataRetriever r = new MediaMetadataRetriever()) {
             r.setDataSource(ctx, i.uri());
-            b =
-                r.getScaledFrameAtTime(
-                    -1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, edge, edge);
+            b = r.getScaledFrameAtTime(-1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, edge, edge);
           }
         } else {
           try {
@@ -617,14 +650,68 @@ final class Images {
   }
 
   private Bitmap tileBitmap(Library.Item i, int edge) throws IOException {
-    return ImageDecoder.decodeBitmap(
-        source(ctx, i),
-        (dec, im, src) -> {
-          Size size = im.getSize();
-          int large = Math.max(size.getWidth(), size.getHeight()),
-              small = Math.min(size.getWidth(), size.getHeight());
-          scale(dec, size, (int) Math.min(4L * edge, ((long) edge * large + small - 1) / small));
-        });
+    Bitmap b =
+        ImageDecoder.decodeBitmap(
+            source(ctx, i),
+            (dec, im, src) -> {
+              Size size = im.getSize();
+              int large = Math.max(size.getWidth(), size.getHeight()),
+                  small = Math.min(size.getWidth(), size.getHeight());
+              scale(
+                  dec, size, (int) Math.min(4L * edge, ((long) edge * large + small - 1) / small));
+            });
+    stripGainmap(b);
+    return b;
+  }
+
+  static void stripGainmap(Bitmap bitmap) {
+    if (Build.VERSION.SDK_INT >= 34 && bitmap != null && bitmap.hasGainmap()) {
+      try {
+        bitmap.setGainmap(null);
+      } catch (RuntimeException ignored) {
+      }
+    }
+  }
+
+  static void applyHdrCap(Bitmap bitmap, int hdrMode, float headroomCap) {
+    if (Build.VERSION.SDK_INT < 34 || bitmap == null || !bitmap.hasGainmap()) return;
+    if (hdrMode == GallerySettings.HDR_OFF) {
+      stripGainmap(bitmap);
+      return;
+    }
+    // On API 35+, Window.setDesiredHdrHeadroom scales HDR gainmaps natively and losslessly.
+    // On API 34, clamp the Gainmap peak ratio directly so reduced HDR levels take visible effect.
+    if (Build.VERSION.SDK_INT == 34 && headroomCap > 1f) {
+      try {
+        Gainmap src = bitmap.getGainmap();
+        if (src == null) return;
+        float[] rMax = src.getRatioMax();
+        float[] rMin = src.getRatioMin();
+        float[] gamma = src.getGamma();
+        float[] eSdr = src.getEpsilonSdr();
+        float[] eHdr = src.getEpsilonHdr();
+        float minDisp = src.getMinDisplayRatioForHdrTransition();
+        float fullDisp = src.getDisplayRatioForFullHdr();
+        float maxR0 = Math.min(rMax[0], headroomCap);
+        float maxR1 = Math.min(rMax[1], headroomCap);
+        float maxR2 = Math.min(rMax[2], headroomCap);
+        float minR0 = Math.min(rMin[0], maxR0);
+        float minR1 = Math.min(rMin[1], maxR1);
+        float minR2 = Math.min(rMin[2], maxR2);
+        float clampedMinDisp = Math.max(1f, Math.min(minDisp, headroomCap - 0.05f));
+        float clampedFullDisp = Math.max(clampedMinDisp + 0.01f, Math.min(fullDisp, headroomCap));
+        Gainmap capped = new Gainmap(src.getGainmapContents());
+        capped.setRatioMin(minR0, minR1, minR2);
+        capped.setRatioMax(maxR0, maxR1, maxR2);
+        capped.setGamma(gamma[0], gamma[1], gamma[2]);
+        capped.setEpsilonSdr(eSdr[0], eSdr[1], eSdr[2]);
+        capped.setEpsilonHdr(eHdr[0], eHdr[1], eHdr[2]);
+        capped.setMinDisplayRatioForHdrTransition(clampedMinDisp);
+        capped.setDisplayRatioForFullHdr(clampedFullDisp);
+        bitmap.setGainmap(capped);
+      } catch (RuntimeException ignored) {
+      }
+    }
   }
 
   static Bitmap rawPreview(Context ctx, Library.Item item) throws IOException {
