@@ -37,12 +37,16 @@ public final class MainActivity extends AppCompatActivity {
       SORT_LIBRARY = 50;
   private final Handler main = new Handler(Looper.getMainLooper());
   private final ExecutorService indexer = Executors.newSingleThreadExecutor();
+  private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
   private final Runnable refresh = this::reload;
   private final Runnable renderInactivePages = this::renderPendingPages;
+  private long lastSelfReloadMs;
+  private boolean observerRegistered, lastManageMedia, imeVisible;
   private final ContentObserver observer =
       new ContentObserver(main) {
         @Override
         public void onChange(boolean self) {
+          if (SystemClock.uptimeMillis() - lastSelfReloadMs < 600L) return;
           libraryDirty = true;
           main.removeCallbacks(refresh);
           main.postDelayed(refresh, 400);
@@ -55,6 +59,7 @@ public final class MainActivity extends AppCompatActivity {
   private final Runnable applySearch = this::applySearch;
   private String folder, restoreUri, loadError;
   private long restoreVideoPos = -1L, lastMediaStoreGen = -1L;
+  private int restoreScrollPos = -1, restoreScrollOffset;
   private Boolean restoreVideoPlaying;
   private boolean loaded, libraryDirty = true;
   private int predictiveBackMode;
@@ -68,7 +73,8 @@ public final class MainActivity extends AppCompatActivity {
   private Set<String> restoreSelection = new HashSet<>();
   private LinearLayout libraryBar, standaloneBar, selectionBar, homeContainer;
   private TextView selectionCount, selectionSelectAll;
-  private View selectionFavorite, selectionShare, selectionRestore;
+  private ImageButton selectionFavorite;
+  private View selectionShare, selectionRestore;
   private ImageButton selectionDelete, trashRestoreAll, trashDeleteAll;
   private AppBarLayout header, standaloneHeader;
   private final ArrayList<Uri> pendingBatch = new ArrayList<>();
@@ -172,6 +178,8 @@ public final class MainActivity extends AppCompatActivity {
       if (state.containsKey("viewerVideoPlaying")) {
         restoreVideoPlaying = state.getBoolean("viewerVideoPlaying");
       }
+      restoreScrollPos = state.getInt("scrollPos", -1);
+      restoreScrollOffset = state.getInt("scrollOffset", 0);
       pendingExport = state.getString("export");
       if (state.getString("delete") != null) pendingDelete = Uri.parse(state.getString("delete"));
     }
@@ -188,9 +196,11 @@ public final class MainActivity extends AppCompatActivity {
           safeArea =
               insets.getInsetsIgnoringVisibility(
                   WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
-          int bottom =
-              Math.max(safeArea.bottom, insets.getInsets(WindowInsetsCompat.Type.ime()).bottom);
+          int imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom;
+          imeVisible = imeBottom > safeArea.bottom;
+          int bottom = Math.max(safeArea.bottom, imeBottom);
           library.setPadding(safeArea.left, safeArea.top, safeArea.right, bottom);
+          updateNavVisibility();
           if (viewer != null) viewer.insets(safeArea);
           return WindowInsetsCompat.CONSUMED;
         });
@@ -224,11 +234,26 @@ public final class MainActivity extends AppCompatActivity {
     setContentView(root);
     getWindow().setBackgroundDrawable(null);
     bars(false);
-    getContentResolver()
-        .registerContentObserver(MediaStore.Files.getContentUri("external"), true, observer);
+    lastManageMedia = canManageMediaSilently();
     if (state == null
         && Intent.ACTION_VIEW.equals(getIntent().getAction())
         && getIntent().getData() != null) openExternal(getIntent().getData());
+  }
+
+  int safeAreaWidth() {
+    int total = getResources().getDisplayMetrics().widthPixels;
+    return Math.max(1, total - safeArea.left - safeArea.right);
+  }
+
+  HashSet<Uri> selectionSnapshot() {
+    return new HashSet<>(selection.keySet());
+  }
+
+  private void updateNavVisibility() {
+    if (nav == null) return;
+    boolean show = homeTabs.size() > 1 && !imeVisible;
+    int vis = show ? View.VISIBLE : View.GONE;
+    if (nav.getVisibility() != vis) nav.setVisibility(vis);
   }
 
   private void onPredictiveBackStarted() {
@@ -337,6 +362,8 @@ public final class MainActivity extends AppCompatActivity {
         dp(48),
         dp(48));
     selectionCount = Ui.label(this, "", 17, color(R.color.ink));
+    selectionCount.setSingleLine();
+    selectionCount.setEllipsize(android.text.TextUtils.TruncateAt.END);
     selectionBar.addView(selectionCount, Ui.weight());
     selectionSelectAll = Ui.label(this, "All", 14, color(R.color.primary));
     selectionSelectAll.setTypeface(
@@ -398,7 +425,12 @@ public final class MainActivity extends AppCompatActivity {
     Ui.pad(libraryBar, 12, 0, 4, 0);
     headerColumn.addView(libraryBar, -1, dp(48));
     libraryBack =
-        Ui.icon(this, R.drawable.ic_back, "Back to albums", color(R.color.ink), this::back);
+        Ui.icon(
+            this,
+            R.drawable.ic_back,
+            "Back to albums",
+            color(R.color.ink),
+            this::closeAlbumOrBack);
     libraryBar.addView(libraryBack, dp(48), dp(48));
     title = Ui.label(this, "Photos", 22, color(R.color.ink));
     title.setSingleLine();
@@ -638,6 +670,7 @@ public final class MainActivity extends AppCompatActivity {
     pager.setCurrentItem(homeTabs.indexOf(homeTab), false);
     nav.setSelectedItemId(homeTab.id);
     syncingTabs = false;
+    updateNavVisibility();
     updateHeader();
   }
 
@@ -651,9 +684,11 @@ public final class MainActivity extends AppCompatActivity {
   private void selectTab(Destination destination) {
     if (tab != destination) {
       Timeline previous = activePage().timeline;
+      boolean clearedSelection = false;
       if (selecting()) {
         selection.clear();
         if (previous != null) previous.updateSelection();
+        clearedSelection = true;
       }
       if (previous != null) previous.view.stopScroll();
       search.finishEditing();
@@ -664,6 +699,7 @@ public final class MainActivity extends AppCompatActivity {
         nav.setSelectedItemId(tab.id);
         syncingTabs = false;
       }
+      if (clearedSelection) updateSelectionBar();
     }
     if (pager.getScrollState() == ViewPager2.SCROLL_STATE_IDLE) updateHeader();
     if (tab == Destination.TRASH) main.post(this::maybeAutoDeleteTrash);
@@ -901,8 +937,18 @@ public final class MainActivity extends AppCompatActivity {
     folder = group;
     albumFolder.render();
     albumFolder.timeline.view.scrollToPosition(0);
-    updateHeader();
     animateAlbum(true);
+    updateHeader();
+  }
+
+  private void closeAlbumOrBack() {
+    if (tab == Destination.ALBUMS && folder != null) {
+      folder = null;
+      updateHeader();
+      animateAlbum(false);
+    } else {
+      back();
+    }
   }
 
   private void setAlbumHardwareLayer(boolean active) {
@@ -986,6 +1032,7 @@ public final class MainActivity extends AppCompatActivity {
     pages.get(Destination.ALBUMS).content.setVisibility(inside ? View.INVISIBLE : View.VISIBLE);
     albumFolder.view.setVisibility(inside ? View.VISIBLE : View.INVISIBLE);
     albumMotion = null;
+    if (tab == Destination.ALBUMS) attachScrollHandle(activePage().timeline);
   }
 
   private void setAlbumProgress(float progress) {
@@ -1016,7 +1063,7 @@ public final class MainActivity extends AppCompatActivity {
     updateSelectionBar();
     updateTrashActions();
     settings.refreshTrashSummary();
-    settings.refreshStorageSummary();
+    if (tab == Destination.SETTINGS) settings.refreshStorageSummary();
     prefetchTiles(active.timeline);
     main.removeCallbacks(renderInactivePages);
     main.post(renderInactivePages);
@@ -1197,8 +1244,8 @@ public final class MainActivity extends AppCompatActivity {
   }
 
   void refreshCacheSizeLabel(java.util.function.LongConsumer onResult) {
-    if (isDestroyed() || indexer.isShutdown()) return;
-    indexer.execute(
+    if (isDestroyed() || ioExecutor.isShutdown()) return;
+    ioExecutor.execute(
         () -> {
           long bytes = images.diskCacheSizeBytes();
           main.post(
@@ -1644,7 +1691,8 @@ public final class MainActivity extends AppCompatActivity {
     if (code == EXPORT_JPEG && pendingExport != null && data.getData() != null) {
       Uri src = Uri.parse(pendingExport), dst = data.getData();
       pendingExport = null;
-      indexer.execute(
+      if (ioExecutor.isShutdown()) return;
+      ioExecutor.execute(
           () -> {
             try {
               var item = Library.document(this, src);
@@ -1736,6 +1784,14 @@ public final class MainActivity extends AppCompatActivity {
                     restoreSelection.clear();
                   }
                   refreshLibrary();
+                  if (restoreScrollPos >= 0) {
+                    Timeline tl = activePage().timeline;
+                    if (tl != null && tl.view.getLayoutManager() instanceof androidx.recyclerview.widget.LinearLayoutManager lm) {
+                      lm.scrollToPositionWithOffset(restoreScrollPos, restoreScrollOffset);
+                    }
+                    restoreScrollPos = -1;
+                    restoreScrollOffset = 0;
+                  }
                   if (canManageMediaSilently()) maybeSilentAutoDeleteTrash();
                   else if (inTrash()) maybeAutoDeleteTrash();
                   else maybeShowLaunchTrashReminder();
@@ -1771,7 +1827,8 @@ public final class MainActivity extends AppCompatActivity {
   }
 
   private void openExternal(Uri uri) {
-    indexer.execute(
+    if (ioExecutor.isShutdown()) return;
+    ioExecutor.execute(
         () -> {
           try {
             Library.Item item = Library.document(this, uri);
@@ -1972,6 +2029,19 @@ public final class MainActivity extends AppCompatActivity {
     }
     boolean trash = inTrash();
     selectionFavorite.setVisibility(trash ? View.GONE : View.VISIBLE);
+    if (!trash && !selection.isEmpty()) {
+      boolean allFav = true;
+      for (Library.Item item : selection.values()) {
+        if (!isFavorite(item)) {
+          allFav = false;
+          break;
+        }
+      }
+      selectionFavorite.setImageResource(allFav ? R.drawable.ic_heart : R.drawable.ic_heart_outline);
+      String favLabel = allFav ? "Remove selected from favorites" : "Favorite selected items";
+      selectionFavorite.setContentDescription(favLabel);
+      selectionFavorite.setTooltipText(favLabel);
+    }
     selectionShare.setVisibility(trash ? View.GONE : View.VISIBLE);
     selectionRestore.setVisibility(trash ? View.VISIBLE : View.GONE);
     boolean canTrashAny = false;
@@ -2335,7 +2405,11 @@ public final class MainActivity extends AppCompatActivity {
     int dueStacks = summary.dueStacks();
     long dueBytes = summary.dueBytes();
     deletingSilently = true;
-    indexer.execute(
+    if (ioExecutor.isShutdown()) {
+      deletingSilently = false;
+      return;
+    }
+    ioExecutor.execute(
         () -> {
           var succeeded = new ArrayList<Uri>(uris.size());
           var failed = new ArrayList<Uri>();
@@ -2502,7 +2576,11 @@ public final class MainActivity extends AppCompatActivity {
       confirmPermanentDelete(uris);
     } else {
       resolvingTrash = true;
-      indexer.execute(
+      if (ioExecutor.isShutdown()) {
+        resolvingTrash = false;
+        return;
+      }
+      ioExecutor.execute(
           () -> {
             var targets = new LinkedHashSet<Uri>();
             var affected = new LinkedHashSet<Uri>();
@@ -2636,7 +2714,11 @@ public final class MainActivity extends AppCompatActivity {
   @androidx.annotation.RequiresApi(31)
   private void executeSilentTrashAction(List<Uri> uris, List<Uri> affected, int count, int action) {
     deletingSilently = true;
-    indexer.execute(
+    if (ioExecutor.isShutdown()) {
+      deletingSilently = false;
+      return;
+    }
+    ioExecutor.execute(
         () -> {
           var succeeded = new ArrayList<Uri>(uris.size());
           var fallback = new ArrayList<Uri>();
@@ -2855,11 +2937,13 @@ public final class MainActivity extends AppCompatActivity {
             if (viewer == opened) closeViewer();
           });
     }
+    lastSelfReloadMs = SystemClock.uptimeMillis();
     reload();
   }
 
   private void deleteDirect(Uri uri, boolean canRequest) {
-    indexer.execute(
+    if (ioExecutor.isShutdown()) return;
+    ioExecutor.execute(
         () -> {
           try {
             boolean removed =
@@ -2931,7 +3015,17 @@ public final class MainActivity extends AppCompatActivity {
     if (activeSnackbar != null) activeSnackbar.dismiss();
     var bar =
         Snackbar.make(root, message, action != null ? Snackbar.LENGTH_LONG : Snackbar.LENGTH_SHORT);
-    if (tab.isHome() && nav != null && nav.isShown()) bar.setAnchorView(nav);
+    if (tab.isHome() && nav != null && nav.isShown()) {
+      bar.setAnchorView(nav);
+    } else if (safeArea.bottom > 0 || safeArea.left > 0 || safeArea.right > 0) {
+      View snackView = bar.getView();
+      if (snackView.getLayoutParams() instanceof ViewGroup.MarginLayoutParams mlp) {
+        mlp.bottomMargin += safeArea.bottom;
+        mlp.leftMargin += safeArea.left;
+        mlp.rightMargin += safeArea.right;
+        snackView.setLayoutParams(mlp);
+      }
+    }
     if (action != null && actionLabel != null) bar.setAction(actionLabel, v -> action.run());
     activeSnackbar = bar;
     bar.show();
@@ -3105,25 +3199,51 @@ public final class MainActivity extends AppCompatActivity {
     if (viewer != null) returnToLibrary();
     else if (selecting()) clearSelection();
     else if (!tab.isHome()) selectTab(homeTab);
-    else if (!query.isEmpty()) {
-      search.clear();
-      applySearch();
-    } else if (tab == Destination.ALBUMS && folder != null) {
+    else if (tab == Destination.ALBUMS && folder != null) {
       folder = null;
       updateHeader();
       animateAlbum(false);
+    } else if (!query.isEmpty()) {
+      search.clear();
+      applySearch();
     } else if (tab != Destination.PHOTOS) nav.setSelectedItemId(R.id.photos);
     else finish();
   }
 
   private boolean hasMediaStoreChanged() {
+    if (Build.VERSION.SDK_INT < 30) return !loaded;
     long currentGen = Library.mediaStoreGeneration(this);
     return currentGen < 0L || currentGen != lastMediaStoreGen;
   }
 
   @Override
+  protected void onStart() {
+    super.onStart();
+    if (!observerRegistered) {
+      getContentResolver()
+          .registerContentObserver(MediaStore.Files.getContentUri("external"), true, observer);
+      observerRegistered = true;
+    }
+  }
+
+  @Override
+  protected void onStop() {
+    if (observerRegistered) {
+      getContentResolver().unregisterContentObserver(observer);
+      observerRegistered = false;
+    }
+    if (Build.VERSION.SDK_INT < 30) libraryDirty = true;
+    super.onStop();
+  }
+
+  @Override
   protected void onResume() {
     super.onResume();
+    boolean nowManage = canManageMediaSilently();
+    if (nowManage != lastManageMedia) {
+      lastManageMedia = nowManage;
+      libraryDirty = true;
+    }
     if (settings != null) {
       settings.refreshTrashSummary();
       if (tab == Destination.SETTINGS) settings.refreshStorageSummary();
@@ -3155,6 +3275,18 @@ public final class MainActivity extends AppCompatActivity {
     out.putInt("filter", filter);
     out.putString("search", query);
     out.putString("folder", folder);
+    Timeline activeTimeline = activePage() != null ? activePage().timeline : null;
+    if (activeTimeline != null
+        && activeTimeline.view.getLayoutManager()
+            instanceof androidx.recyclerview.widget.LinearLayoutManager lm) {
+      int pos = lm.findFirstVisibleItemPosition();
+      if (pos >= 0) {
+        View first = lm.findViewByPosition(pos);
+        out.putInt("scrollPos", pos);
+        out.putInt(
+            "scrollOffset", first != null ? first.getTop() - activeTimeline.view.getPaddingTop() : 0);
+      }
+    }
     if (viewer != null) {
       out.putString("viewer", viewer.item().uri().toString());
       long pos = viewer.videoPositionMs();
@@ -3169,7 +3301,10 @@ public final class MainActivity extends AppCompatActivity {
 
   @Override
   protected void onDestroy() {
-    getContentResolver().unregisterContentObserver(observer);
+    if (observerRegistered) {
+      getContentResolver().unregisterContentObserver(observer);
+      observerRegistered = false;
+    }
     main.removeCallbacksAndMessages(null);
     if (viewer != null) viewer.close();
     for (int i = closingViewers.size() - 1; i >= 0; i--) {
@@ -3217,6 +3352,7 @@ public final class MainActivity extends AppCompatActivity {
     }
     if (settings != null) settings.close();
     indexer.shutdownNow();
+    ioExecutor.shutdownNow();
     images.close();
     super.onDestroy();
   }

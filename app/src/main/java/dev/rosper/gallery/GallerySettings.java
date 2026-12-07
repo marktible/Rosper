@@ -371,8 +371,11 @@ final class GallerySettings {
     // A NestedScrollView is a nested scrolling child, so scrolling here collapses the
     // AppBarLayout instead of leaving the last rows clipped below the screen.
     var scroll = new NestedScrollView(a);
+    scroll.setId(R.id.settings_scroll);
     var list = Ui.column(a);
-    Ui.pad(list, 16, 0, 16, 24);
+    int widthDp = a.getResources().getConfiguration().screenWidthDp;
+    int sidePad = widthDp >= 680 ? Math.max(16, (widthDp - 640) / 2) : 16;
+    Ui.pad(list, sidePad, 0, sidePad, 24);
     scroll.addView(list, new FrameLayout.LayoutParams(-1, -2));
 
     LinearLayout appearance = section(list, "Appearance");
@@ -535,6 +538,7 @@ final class GallerySettings {
     if (animSpeedRow == null) return;
     animSpeedRow.setEnabled(enabled);
     animSpeedRow.setClickable(enabled);
+    animSpeedRow.setFocusable(enabled);
     animSpeedRow.setAlpha(enabled ? 1f : .45f);
   }
 
@@ -652,7 +656,6 @@ final class GallerySettings {
     Ui.pad(row, 16, 12, 16, 12);
     row.setMinimumHeight(a.dp(58));
     var labels = Ui.column(a);
-    labels.setOnClickListener(v -> showTrashScheduleDialog());
     labels.setFocusable(false);
     labels.addView(Ui.label(a, "Auto-delete after", 16, a.color(R.color.ink)));
     trashScheduleSubtitle = Ui.label(a, "", 12, a.color(R.color.muted));

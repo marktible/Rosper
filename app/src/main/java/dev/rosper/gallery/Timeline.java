@@ -57,7 +57,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
       favSize,
       autoScrollEdge;
   private final int inkColor, mutedColor, tileColor, primaryColor, onPrimaryColor, selectedColor;
-  private int currentTileRadius, currentTilePad;
+  private int currentTileRadius, currentTilePad, appearanceVersion, boundEdge;
   private final ViewOutlineProvider tileOutline;
   private Holder bannerMeasureHolder;
   private DefaultItemAnimator removalAnimator;
@@ -66,7 +66,9 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
   private float pinchAccum = 1f;
   private boolean pinchingGrid;
   private boolean dragSelecting, dragSelectTarget;
+  private int dragSelectAnchor = RecyclerView.NO_POSITION;
   private int dragSelectLast = RecyclerView.NO_POSITION;
+  private HashSet<android.net.Uri> dragSelectBase;
   private float dragSelectX, dragSelectY;
   private final Runnable dragAutoScroll = this::stepDragAutoScroll;
   private int columns;
@@ -168,6 +170,18 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     view.setItemViewCacheSize(Math.max(12, columns * 3));
     view.setHasFixedSize(true);
     view.setItemAnimator(null);
+    view.addOnLayoutChangeListener(
+        (v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+          int newW = right - left, oldW = oldRight - oldLeft;
+          if (newW > 0 && newW != oldW) {
+            measuredWidth = -1;
+            int nextEdge = rawTileEdge();
+            if (nextEdge != boundEdge && !rows.isEmpty()) {
+              boundEdge = nextEdge;
+              updateVisibleTileHeights(nextEdge);
+            }
+          }
+        });
     Ui.pad(view, 10, 0, 10, 12);
     view.setClipToPadding(false);
     view.addOnScrollListener(
@@ -228,36 +242,67 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     }
   }
 
+  private void updateVisibleTileHeights(int edge) {
+    for (int i = 0; i < view.getChildCount(); i++) {
+      Holder h = (Holder) view.getChildViewHolder(view.getChildAt(i));
+      if (h.row == null || h.row.stack == null) continue;
+      h.edge = edge;
+      int targetHeight = h.row.album ? (int) (edge * 1.12f) : edge;
+      ViewGroup.LayoutParams lp = h.itemView.getLayoutParams();
+      if (lp.height != targetHeight) {
+        lp.height = targetHeight;
+        h.itemView.setLayoutParams(lp);
+      }
+    }
+  }
+
   private void startDragSelect(int pos, boolean target) {
     dragSelecting = true;
     dragSelectTarget = target;
+    dragSelectAnchor = pos;
     dragSelectLast = pos;
+    dragSelectBase = a.selectionSnapshot();
     if (view.getParent() != null) view.getParent().requestDisallowInterceptTouchEvent(true);
   }
 
   private void endDragSelect() {
     if (!dragSelecting) return;
     dragSelecting = false;
+    dragSelectAnchor = RecyclerView.NO_POSITION;
     dragSelectLast = RecyclerView.NO_POSITION;
+    dragSelectBase = null;
     view.removeCallbacks(dragAutoScroll);
     if (view.getParent() != null) view.getParent().requestDisallowInterceptTouchEvent(false);
   }
 
   private void handleDragSelectMove(float x, float y) {
+    handleDragSelectMove(x, y, true);
+  }
+
+  private void handleDragSelectMove(float x, float y, boolean scheduleAutoScroll) {
     dragSelectX = x;
     dragSelectY = y;
     View child = view.findChildViewUnder(x, y);
     if (child != null) {
       int pos = view.getChildAdapterPosition(child);
       if (pos != RecyclerView.NO_POSITION && pos != dragSelectLast) {
-        int from = dragSelectLast == RecyclerView.NO_POSITION ? pos : Math.min(dragSelectLast, pos);
-        int to = dragSelectLast == RecyclerView.NO_POSITION ? pos : Math.max(dragSelectLast, pos);
+        int anchor = dragSelectAnchor != RecyclerView.NO_POSITION ? dragSelectAnchor : pos;
+        int prevMin = Math.min(anchor, dragSelectLast == RecyclerView.NO_POSITION ? pos : dragSelectLast);
+        int prevMax = Math.max(anchor, dragSelectLast == RecyclerView.NO_POSITION ? pos : dragSelectLast);
+        int currMin = Math.min(anchor, pos);
+        int currMax = Math.max(anchor, pos);
+        int spanMin = Math.min(prevMin, currMin);
+        int spanMax = Math.max(prevMax, currMax);
         boolean changed = false;
-        for (int i = from; i <= to && i < rows.size(); i++) {
+        for (int i = spanMin; i <= spanMax && i < rows.size(); i++) {
           Row r = rows.get(i);
-          if (r.stack != null && !r.album && a.setItemSelected(r.stack.cover(), dragSelectTarget)) {
-            changed = true;
-          }
+          if (r.stack == null || r.album) continue;
+          Library.Item cover = r.stack.cover();
+          boolean desired =
+              (i >= currMin && i <= currMax)
+                  ? dragSelectTarget
+                  : (dragSelectBase != null && dragSelectBase.contains(cover.uri()));
+          if (a.setItemSelected(cover, desired)) changed = true;
         }
         dragSelectLast = pos;
         if (changed) {
@@ -266,12 +311,14 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
         }
       }
     }
-    int h = view.getHeight();
-    if (h > 0 && (y < autoScrollEdge || y > h - autoScrollEdge)) {
-      view.removeCallbacks(dragAutoScroll);
-      view.postOnAnimation(dragAutoScroll);
-    } else {
-      view.removeCallbacks(dragAutoScroll);
+    if (scheduleAutoScroll) {
+      int h = view.getHeight();
+      if (h > 0 && (y < autoScrollEdge || y > h - autoScrollEdge)) {
+        view.removeCallbacks(dragAutoScroll);
+        view.postOnAnimation(dragAutoScroll);
+      } else {
+        view.removeCallbacks(dragAutoScroll);
+      }
     }
   }
 
@@ -289,7 +336,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     }
     if (dy != 0 && view.canScrollVertically(dy)) {
       view.scrollBy(0, dy);
-      handleDragSelectMove(dragSelectX, dragSelectY);
+      handleDragSelectMove(dragSelectX, dragSelectY, false);
       view.postOnAnimation(dragAutoScroll);
     }
   }
@@ -297,26 +344,34 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
   void refreshAppearance() {
     currentTileRadius = a.dp(a.settings.tileCornerRadiusDp());
     currentTilePad = a.dp(a.settings.tilePaddingDp());
+    appearanceVersion++;
     for (int i = 0; i < view.getChildCount(); i++) {
       Holder h = (Holder) view.getChildViewHolder(view.getChildAt(i));
-      int p = h.getBindingAdapterPosition();
-      if (p < 0 || p >= rows.size() || rows.get(p).stack == null) continue;
-      if (h.itemView.getPaddingLeft() != currentTilePad) {
-        h.itemView.setPadding(currentTilePad, currentTilePad, currentTilePad, currentTilePad);
-      }
-      if (h.tile != null) {
-        h.tile.setClipToOutline(currentTileRadius > 0);
-        h.tile.invalidateOutline();
-      }
-      bindBadgesAndFavorite(h, rows.get(p));
+      applyAppearance(h);
     }
   }
 
+  private void applyAppearance(Holder h) {
+    int p = h.getBindingAdapterPosition();
+    if (p < 0 || p >= rows.size() || rows.get(p).stack == null) return;
+    h.boundAppearanceVersion = appearanceVersion;
+    if (h.itemView.getPaddingLeft() != currentTilePad) {
+      h.itemView.setPadding(currentTilePad, currentTilePad, currentTilePad, currentTilePad);
+    }
+    if (h.tile != null) {
+      h.tile.setClipToOutline(currentTileRadius > 0);
+      h.tile.invalidateOutline();
+    }
+    bindBadgesAndFavorite(h, rows.get(p));
+  }
+
   void updateFavorites() {
+    appearanceVersion++;
     for (int i = 0; i < view.getChildCount(); i++) {
       Holder h = (Holder) view.getChildViewHolder(view.getChildAt(i));
       int p = h.getBindingAdapterPosition();
       if (p < 0 || p >= rows.size() || rows.get(p).stack == null) continue;
+      h.boundAppearanceVersion = appearanceVersion;
       bindFavoriteHeart(h, rows.get(p));
     }
   }
@@ -448,6 +503,12 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
       }
     }
     if (albums == albumGrid && trash == trashGrid && nextColumns == columns && next.equals(rows)) {
+      int currentEdge = rawTileEdge();
+      if (currentEdge != boundEdge) {
+        boundEdge = currentEdge;
+        measuredWidth = -1;
+        updateVisibleTileHeights(currentEdge);
+      }
       return albums ? rows.size() : stacks.size();
     }
     boolean canDiff =
@@ -672,6 +733,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
         fadingThumb,
         expiryUrgentState;
     boolean hasStateDescription;
+    int boundAppearanceVersion;
 
     Holder(View v) {
       super(v);
@@ -690,7 +752,20 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     TextView label = Ui.label(a, "", 16, inkColor);
     label.setPadding(pad6, pad8, pad6, pad5);
     label.setTypeface(HEADING_TYPEFACE);
+    ViewCompat.setAccessibilityHeading(label, true);
     return label;
+  }
+
+  private void styleBannerChip(TextView chip, int bgColor) {
+    chip.setTypeface(HEADING_TYPEFACE);
+    chip.setBackground(Ui.shape(bgColor, badgeRadius));
+    chip.setPadding(pad12, pad8, pad12, pad8);
+    chip.setMinHeight(a.dp(44));
+    chip.setGravity(Gravity.CENTER);
+    var ripple = new android.util.TypedValue();
+    a.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, ripple, true);
+    chip.setForeground(androidx.core.content.ContextCompat.getDrawable(a, ripple.resourceId));
+    chip.setClipToOutline(true);
   }
 
   private Holder createBannerHolder() {
@@ -709,9 +784,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     h.bannerPolicy.setPadding(0, pad3, 0, 0);
     card.addView(h.bannerPolicy, -1, -2);
     h.bannerAction = Ui.label(a, "", 13, onPrimaryColor);
-    h.bannerAction.setTypeface(HEADING_TYPEFACE);
-    h.bannerAction.setBackground(Ui.shape(primaryColor, badgeRadius));
-    h.bannerAction.setPadding(pad12, pad6, pad12, pad6);
+    styleBannerChip(h.bannerAction, primaryColor);
     h.bannerAction.setSingleLine();
     h.bannerAction.setEllipsize(TextUtils.TruncateAt.END);
     h.bannerAction.setVisibility(View.GONE);
@@ -723,17 +796,13 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     var actionsParams = new LinearLayout.LayoutParams(-1, -2);
     actionsParams.topMargin = pad8;
     h.bannerSchedule = Ui.label(a, "Auto-delete", 13, primaryColor);
-    h.bannerSchedule.setTypeface(HEADING_TYPEFACE);
-    h.bannerSchedule.setBackground(Ui.shape(selectedColor, badgeRadius));
-    h.bannerSchedule.setPadding(pad12, pad6, pad12, pad6);
+    styleBannerChip(h.bannerSchedule, selectedColor);
     h.bannerSchedule.setContentDescription("Change auto-delete schedule");
     h.bannerSchedule.setTooltipText("Change auto-delete schedule");
     h.bannerSchedule.setOnClickListener(v -> a.openTrashSchedule());
     bannerActions.addView(h.bannerSchedule, -2, -2);
     h.bannerSilent = Ui.label(a, "Enable silent", 13, primaryColor);
-    h.bannerSilent.setTypeface(HEADING_TYPEFACE);
-    h.bannerSilent.setBackground(Ui.shape(selectedColor, badgeRadius));
-    h.bannerSilent.setPadding(pad12, pad6, pad12, pad6);
+    styleBannerChip(h.bannerSilent, selectedColor);
     h.bannerSilent.setContentDescription("Allow silent auto-delete and trash");
     h.bannerSilent.setTooltipText("Allow silent auto-delete and trash");
     h.bannerSilent.setVisibility(View.GONE);
@@ -786,11 +855,13 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     h.fallback.setGravity(Gravity.CENTER);
     h.fallback.setPadding(pad8, 0, pad8, 0);
     h.fallback.setVisibility(View.GONE);
+    h.fallback.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
     tile.addView(h.fallback, -1, -1);
     h.badge = Ui.label(a, "", 11, 0xffffffff);
     h.badge.setBackground(Ui.shape(NORMAL_BADGE_COLOR, badgeRadius));
     h.badge.setPadding(pad7, pad3, pad7, pad3);
     h.badge.setVisibility(View.GONE);
+    h.badge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
     FrameLayout.LayoutParams badge =
         new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START);
     badge.setMargins(badgeMargin, 0, badgeMargin, badgeMargin);
@@ -815,11 +886,13 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     h.caption.setMaxLines(2);
     h.caption.setEllipsize(TextUtils.TruncateAt.END);
     h.caption.setVisibility(View.GONE);
+    h.caption.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
     tile.addView(h.caption, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
     h.check = Ui.label(a, "✓", 15, 0xffffffff);
     h.check.setGravity(Gravity.CENTER);
     h.check.setBackground(Ui.shape(primaryColor, checkRadius));
     h.check.setVisibility(View.GONE);
+    h.check.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
     FrameLayout.LayoutParams flag =
         new FrameLayout.LayoutParams(checkSize, checkSize, Gravity.TOP | Gravity.END);
     flag.setMargins(0, checkMargin, checkMargin, 0);
@@ -885,8 +958,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
   }
 
   private int rawTileEdge() {
-    int width =
-        view.getWidth() > 0 ? view.getWidth() : a.getResources().getDisplayMetrics().widthPixels;
+    int width = view.getWidth() > 0 ? view.getWidth() : a.safeAreaWidth();
     return Math.max(48, (width - pad20) / columns);
   }
 
@@ -906,6 +978,8 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     var stack = row.stack;
     var item = stack.cover();
     int edge = rawTileEdge();
+    boundEdge = edge;
+    h.boundAppearanceVersion = appearanceVersion;
     boolean reuse = item.equals(h.item) && edge == h.edge;
     if (!reuse) {
       h.release();
@@ -1064,6 +1138,17 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
   @Override
   public void onViewAttachedToWindow(Holder holder) {
     super.onViewAttachedToWindow(holder);
+    if (holder.boundAppearanceVersion != appearanceVersion) applyAppearance(holder);
+    int edge = rawTileEdge();
+    if (holder.row != null && holder.row.stack != null && holder.edge != edge) {
+      holder.edge = edge;
+      int targetHeight = holder.row.album ? (int) (edge * 1.12f) : edge;
+      ViewGroup.LayoutParams lp = holder.itemView.getLayoutParams();
+      if (lp.height != targetHeight) {
+        lp.height = targetHeight;
+        holder.itemView.setLayoutParams(lp);
+      }
+    }
     updateSelection(holder, false);
   }
 

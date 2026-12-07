@@ -68,10 +68,30 @@ final class ScrollHandle extends View {
     primaryColor = a.color(R.color.primary);
     onPrimaryColor = a.color(R.color.on_primary);
     setContentDescription("Scroll through gallery");
-    setFocusable(true);
+    setFocusable(false);
+    setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
     setAlpha(0f);
     header.addOnOffsetChangedListener(
-        (AppBarLayout.OnOffsetChangedListener) (bar, offset) -> invalidateThumb(false));
+        (AppBarLayout.OnOffsetChangedListener)
+            (bar, offset) -> {
+              if (dragging) {
+                float currentTop =
+                    (stage.getVisibility() == VISIBLE
+                            ? Math.max(0, stage.getTop())
+                            : Math.max(0, header.getBottom()))
+                        + dp4;
+                if (currentTop < dragTop) dragTop = currentTop;
+              }
+              invalidateThumb(false);
+            });
+  }
+
+  private void syncA11yFocusability() {
+    boolean accessible = revealed && usable();
+    if (isFocusable() != accessible) setFocusable(accessible);
+    int mode =
+        accessible ? IMPORTANT_FOR_ACCESSIBILITY_AUTO : IMPORTANT_FOR_ACCESSIBILITY_NO;
+    if (getImportantForAccessibility() != mode) setImportantForAccessibility(mode);
   }
 
   void setBubble(TextView bubble) {
@@ -219,6 +239,7 @@ final class ScrollHandle extends View {
       }
       forceExclusion = true;
     }
+    syncA11yFocusability();
     invalidateThumb(forceExclusion);
     if (!dragging && timeline.view.getScrollState() == RecyclerView.SCROLL_STATE_IDLE) {
       scheduleFade();
@@ -240,6 +261,7 @@ final class ScrollHandle extends View {
     if (dragging || a.settings.pinnedScrollbar()) return;
     clearExclusion();
     revealed = false;
+    syncA11yFocusability();
     int dur = a.settings.duration(210);
     if (dur == 0) {
       fadingOut = false;
@@ -301,6 +323,7 @@ final class ScrollHandle extends View {
     fadingOut = false;
     setAlpha(pinned ? 1f : 0f);
     setTranslationX(0f);
+    syncA11yFocusability();
     updateBubble(false);
     invalidateThumb(true);
   }
@@ -501,7 +524,10 @@ final class ScrollHandle extends View {
         current = args.getFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE) / 100f;
       else return super.performAccessibilityAction(action, args);
       header.setExpanded(false, false);
-      timeline.scrollToFraction(Math.max(0, Math.min(1, current)));
+      float target = Math.max(0, Math.min(1, current));
+      timeline.scrollToFraction(target);
+      String section = timeline.sectionLabelAt(target);
+      if (!section.isEmpty()) androidx.core.view.ViewCompat.setStateDescription(this, section);
       reveal(true);
       return true;
     }

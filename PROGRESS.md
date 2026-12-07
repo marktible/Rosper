@@ -75,4 +75,28 @@ Tracks every engineering, UX, and architectural cycle—including what changed, 
 ### Verification
 - `./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest`: BUILD SUCCESSFUL (43 JVM unit tests pass, 0 code/manifest/resource lint warnings).
 
+---
+
+## Cycle 4 — Grid Smoothness, Rotation/Scroll/Back/Selection/Insets/Accessibility & Executor Separation
+
+### What changed & why
+1. **Separated interactive I/O from library indexing & tamed `ContentObserver` churn** ([MainActivity.java](app/src/main/java/dev/rosper/gallery/MainActivity.java)):
+   - Added a dedicated `ioExecutor` for `openExternal()`, `exportJpeg()`, `deleteDirect()`, `refreshCacheSizeLabel()`, `mediaTrashUri()`, and silent Trash operations so user-initiated actions never stall behind a MediaStore or SAF reload.
+   - Scoped `ContentObserver` registration to `onStart()`/`onStop()` (stopping background reload churn while Rosper is backgrounded), coalesced self-triggered observer echoes within 600 ms of `removeFromCurrentPage()`, fixed API 29 `hasMediaStoreChanged()` from reloading on every resume, and detected `MANAGE_MEDIA` permission grants on `onResume()`.
+   - Stopped `refreshLibrary()` from running `settings.refreshStorageSummary()` disk scans on every search keystroke or grid pinch when Settings is closed.
+2. **Fixed Grid rotation geometry, cached-ViewHolder appearance, anchor drag-select & scroll restoration** ([Timeline.java](app/src/main/java/dev/rosper/gallery/Timeline.java), [MainActivity.java](app/src/main/java/dev/rosper/gallery/MainActivity.java), [GallerySettings.java](app/src/main/java/dev/rosper/gallery/GallerySettings.java), [ids.xml](app/src/main/res/values/ids.xml)):
+   - Added layout-width tracking (`OnLayoutChangeListener` + `boundEdge` + `safeAreaWidth()`) so rotating or split-screen resizing with a fixed column count updates tile heights instead of stretching portrait tiles horizontally.
+   - Versioned grid appearance (`appearanceVersion` checked in `onViewAttachedToWindow`) so off-screen holders in `RecyclerView`'s `mCachedViews` never reappear with stale corner radius, padding, badges, or favorite hearts.
+   - Upgraded drag-select to anchor-based selection with a pre-drag state snapshot so dragging back retracts overshoots cleanly, and removed the duplicate `dragAutoScroll` frame post.
+   - Preserved scroll positions across Activity recreation (`R.id.settings_scroll` on Settings `NestedScrollView` + saved `scrollPos`/`scrollOffset` for the active `Timeline`), and centered Settings content with comfortable horizontal margins on wide/tablet screens (`>= 680dp`).
+3. **Fixed `ScrollHandle`, Back navigation, Selection bar, Insets & Accessibility** ([ScrollHandle.java](app/src/main/java/dev/rosper/gallery/ScrollHandle.java), [MainActivity.java](app/src/main/java/dev/rosper/gallery/MainActivity.java), [Timeline.java](app/src/main/java/dev/rosper/gallery/Timeline.java), [GallerySettings.java](app/src/main/java/dev/rosper/gallery/GallerySettings.java)):
+   - Fixed `ScrollHandle` top dead-zone during drag by letting `dragTop` follow the collapsing `AppBarLayout`, fixed pinned scrollbar attachment on album entry (`animateAlbum`/`finishAlbum`), hid invisible `ScrollHandle` from TalkBack/keyboard focus until revealed, and set accessibility state descriptions on scrub jumps.
+   - Fixed `"Back to albums"` / Back inside an album while search is active (now leaves the album instead of trapping the user), updated `selectionBar` immediately on tab switch mid-selection, ellipsized `selectionCount` on narrow screens, and toggled `selectionFavorite`'s heart icon based on whether all selected items are favorited.
+   - Auto-hid `BottomNavigationView` when the soft keyboard (IME) is open or only one home tab is enabled, and inset `Snackbar` above the system navigation bar on Settings and Trash.
+   - Marked decorative tile children (`badge`, `caption`, `fallback`, `check`) `IMPORTANT_FOR_ACCESSIBILITY_NO`, marked date headers as accessibility headings, enlarged Trash banner chips to `>= 44dp` with ripple feedback, removed the duplicate click listener in `GallerySettings.addTrashScheduleRow`, and cleared focusability when `Animation speed` is disabled.
+
+### Verification
+- `./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest`: BUILD SUCCESSFUL (43 JVM unit tests pass, 0 code/manifest/resource lint warnings).
+
+
 
