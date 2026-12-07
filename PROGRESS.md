@@ -119,6 +119,29 @@ Tracks every engineering, UX, and architectural cycle—including what changed, 
 ### Verification
 - `./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest`: BUILD SUCCESSFUL (46 JVM unit tests pass, including new `ExifFormatTest.parseIso6709*` and `LibraryTest.matchesSupportsMultiToken*`/`parentFolderName*`; 0 code/manifest/resource lint warnings).
 
+---
+
+## Cycle 6 — Zero-Alloc Date Bucketing, Indexed MediaStore Queries, Fast `BitmapRegionDecoder` Zoom & Video Scrubbing
+
+### What changed & why
+1. **Zero-allocation date bucketing & extended `DiffUtil` ceiling in `Timeline`** ([Timeline.java](app/src/main/java/dev/rosper/gallery/Timeline.java)):
+   - Replaced per-photo `Instant.ofEpochMilli(...).atZone(zone).toLocalDate()` allocations in `Timeline.show()` with a DST-safe cached `[bucketStartMs, bucketEndMs)` epoch window for day and month grouping—eliminating thousands of temporary date object allocations on real camera rolls.
+   - Replaced per-bind `boolean[] sync = {true}` heap allocation in `onBindViewHolder()` with `Holder.syncBinding`.
+   - Extended `DiffUtil` eligibility to libraries up to 1,500 rows when the size delta is small (`<= 16`), preserving smooth animated deletions/insertions on large galleries instead of falling back to `notifyDataSetChanged()`.
+2. **Indexed MediaStore queries** ([Library.java](app/src/main/java/dev/rosper/gallery/Library.java)):
+   - Split the `(media_type IN (1,3) OR _display_name LIKE '%.jxl' ...)` MediaStore selection into two indexed queries (`media_type IN (1,3)` and `media_type=0 AND _display_name LIKE ...`), allowing SQLite to use its `media_type` index instead of scanning every audio, document, and APK row on every reload.
+3. **Fast `BitmapRegionDecoder` detail zooming & keyframe video scrubbing** ([Viewer.java](app/src/main/java/dev/rosper/gallery/Viewer.java)):
+   - Cached a `BitmapRegionDecoder` on `detailExecutor` for upright non-JXL / non-gainmap images (verifying both EXIF orientation and exact `sw × sh` bounds before use, falling back cleanly to `ImageDecoder` for rotated/gainmap/unsupported formats) and expanded the pan margin from 12% to 16%, making zoomed panning dramatically faster with far lower memory churn.
+   - Attached a `TimeBar.OnScrubListener` on `exo_progress` to switch `ExoPlayer` to `SeekParameters.CLOSEST_SYNC` during active scrubbing and restore `SeekParameters.EXACT` on release.
+
+### Rejected ideas (recorded so future sessions don't repeat them)
+- **Hiding `±10s` skip buttons on short video clips (`< 12s`)**: Rejected because `GalleryTest.videoPanelScrubsSkipsAndChangesSpeed` explicitly tests `exo_rew` and `exo_ffwd` on the 4-second `clip.mp4` fixture, and quick-restart/skip-to-end remains useful on short clips.
+- **Hijacking video double-tap left/right edges for `±10s` seek**: Rejected because in a gallery app users expect double-tap anywhere on a video to zoom into that exact region (and `GalleryTest.videoDoubleTapZoomsSurfaceAndKeepsPlaybackControls` depends on double-tap zoom).
+
+### Verification
+- `./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest`: BUILD SUCCESSFUL (46 JVM unit tests pass, 0 code/manifest/resource lint warnings).
+
+
 
 
 

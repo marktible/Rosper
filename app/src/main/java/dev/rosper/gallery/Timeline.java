@@ -470,43 +470,46 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
       } else {
         ensureFormatters();
         boolean byMonth = a.settings.groupByMonth();
-        LocalDate lastDay = null;
-        YearMonth lastMonth = null;
+        long bucketStartMs = Long.MAX_VALUE;
+        long bucketEndMs = Long.MIN_VALUE;
         boolean undated = false;
         ZoneId zone = ZoneId.systemDefault();
         DateTimeFormatter past = cachedPast;
         DateTimeFormatter format = cachedRecent;
         DateTimeFormatter monthFmt = cachedMonth;
-        LocalDate today = LocalDate.now();
+        LocalDate today = LocalDate.now(zone);
         LocalDate yesterday = today.minusDays(1);
         int thisYear = today.getYear();
-        for (var stack : stacks) {
-          var item = stack.cover();
-          boolean isUndated = item.time() == 0;
-          if (byMonth) {
-            YearMonth ym =
-                isUndated ? null : YearMonth.from(Instant.ofEpochMilli(item.time()).atZone(zone));
-            if (undated != isUndated || (!isUndated && !ym.equals(lastMonth))) {
-              String section = isUndated ? "Date unknown" : ym.format(monthFmt);
-              next.add(new Row(section, "", null, false));
-              lastMonth = ym;
-              undated = isUndated;
+        for (int i = 0; i < stacks.size(); i++) {
+          var stack = stacks.get(i);
+          long t = stack.cover().time();
+          boolean isUndated = t == 0;
+          if (isUndated) {
+            if (!undated) {
+              next.add(new Row("Date unknown", "", null, false));
+              undated = true;
+              bucketStartMs = Long.MAX_VALUE;
+              bucketEndMs = Long.MIN_VALUE;
             }
-          } else {
-            LocalDate day =
-                isUndated ? null : Instant.ofEpochMilli(item.time()).atZone(zone).toLocalDate();
-            if (undated != isUndated || (!isUndated && !day.equals(lastDay))) {
+          } else if (undated || t < bucketStartMs || t >= bucketEndMs) {
+            undated = false;
+            LocalDate day = Instant.ofEpochMilli(t).atZone(zone).toLocalDate();
+            if (byMonth) {
+              YearMonth ym = YearMonth.from(day);
+              bucketStartMs = ym.atDay(1).atStartOfDay(zone).toInstant().toEpochMilli();
+              bucketEndMs =
+                  ym.plusMonths(1).atDay(1).atStartOfDay(zone).toInstant().toEpochMilli();
+              next.add(new Row(ym.format(monthFmt), "", null, false));
+            } else {
+              bucketStartMs = day.atStartOfDay(zone).toInstant().toEpochMilli();
+              bucketEndMs = day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli();
               String section =
-                  isUndated
-                      ? "Date unknown"
-                      : day.equals(today)
-                          ? "Today"
-                          : day.equals(yesterday)
-                              ? "Yesterday"
-                              : day.format(day.getYear() == thisYear ? format : past);
+                  day.equals(today)
+                      ? "Today"
+                      : day.equals(yesterday)
+                          ? "Yesterday"
+                          : day.format(day.getYear() == thisYear ? format : past);
               next.add(new Row(section, "", null, false));
-              lastDay = day;
-              undated = isUndated;
             }
           }
           next.add(new Row("", "", stack, false));
@@ -528,8 +531,8 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
             && nextColumns == columns
             && !rows.isEmpty()
             && !next.isEmpty()
-            && Math.abs(rows.size() - next.size()) <= 32
-            && next.size() <= 400;
+            && ((next.size() <= 400 && Math.abs(rows.size() - next.size()) <= 32)
+                || (next.size() <= 1500 && Math.abs(rows.size() - next.size()) <= 16));
     albumGrid = albums;
     trashGrid = trash;
     measuredWidth = -1;
@@ -743,7 +746,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
         animatingSelection,
         fadingThumb,
         expiryUrgentState;
-    boolean hasStateDescription;
+    boolean hasStateDescription, syncBinding;
     int boundAppearanceVersion;
 
     Holder(View v) {
@@ -1053,7 +1056,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     bindSelection(h, row, false);
     if (reuse) return;
     int token = h.token;
-    boolean[] sync = {true};
+    h.syncBinding = true;
     h.job =
         images.thumbnail(
             item,
@@ -1063,7 +1066,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
               if (bitmap != null) {
                 h.image.setImageBitmap(bitmap);
                 h.hasOpaqueBitmap = !bitmap.hasAlpha();
-                int fadeDur = !sync[0] && !h.animatingSelection ? a.settings.duration(140) : 0;
+                int fadeDur = !h.syncBinding && !h.animatingSelection ? a.settings.duration(140) : 0;
                 if (fadeDur > 0) {
                   float targetAlpha = h.selectedState ? .72f : 1f;
                   h.fadingThumb = true;
@@ -1095,7 +1098,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
                 h.fallback.setVisibility(View.VISIBLE);
               }
             });
-    sync[0] = false;
+    h.syncBinding = false;
   }
 
   private String bindBadgesAndFavorite(Holder h, Row row) {

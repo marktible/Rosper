@@ -20,6 +20,7 @@ import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.Renderer;
+import androidx.media3.exoplayer.SeekParameters;
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
 import androidx.media3.exoplayer.source.ProgressiveMediaSource;
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer;
@@ -27,6 +28,7 @@ import androidx.media3.exoplayer.video.VideoRendererEventListener;
 import androidx.media3.extractor.jpeg.JpegExtractor;
 import androidx.media3.ui.PlayerControlView;
 import androidx.media3.ui.PlayerView;
+import androidx.media3.ui.TimeBar;
 import com.google.android.material.bottomsheet.BottomSheetDialog;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.color.MaterialColors;
@@ -99,6 +101,11 @@ final class Viewer {
           return Math.max(1, entry.bitmap.getAllocationByteCount());
         }
       };
+  private final Object regionLock = new Object();
+  private BitmapRegionDecoder regionDecoder;
+  private Uri regionDecoderUri;
+  private boolean regionDecoderUnsupported;
+  private volatile boolean currentHasGainmap;
   private int sourceWidth, sourceHeight;
   private volatile int detailRequest;
   private long lastViewportChangeMs;
@@ -735,6 +742,24 @@ final class Viewer {
       if (muteButton != null) muteButton.setOnClickListener(v -> toggleMute());
       loopButton = playback.findViewById(R.id.video_loop);
       if (loopButton != null) loopButton.setOnClickListener(v -> toggleLoop());
+      View progressView = playback.findViewById(androidx.media3.ui.R.id.exo_progress);
+      if (progressView instanceof TimeBar timeBar) {
+        timeBar.addListener(
+            new TimeBar.OnScrubListener() {
+              @Override
+              public void onScrubStart(TimeBar bar, long position) {
+                if (player != null) player.setSeekParameters(SeekParameters.CLOSEST_SYNC);
+              }
+
+              @Override
+              public void onScrubMove(TimeBar bar, long position) {}
+
+              @Override
+              public void onScrubStop(TimeBar bar, long position, boolean canceled) {
+                if (player != null) player.setSeekParameters(SeekParameters.EXACT);
+              }
+            });
+      }
     }
     playback.setPlayer(player);
     if (showChrome) playback.show();
@@ -1492,7 +1517,7 @@ final class Viewer {
     if (scale <= (float) drawable.getIntrinsicWidth() / sw * 1.04f
         || image.detailCovers(normalized, scale)) return;
     // Keep a margin around the visible crop so nearby pans can reuse the sharp pixels.
-    normalized.inset(-normalized.width() * .12f, -normalized.height() * .12f);
+    normalized.inset(-normalized.width() * .16f, -normalized.height() * .16f);
     Rect area =
         new Rect(
             Math.max(0, (int) Math.floor(normalized.left * sw)),
@@ -1503,6 +1528,7 @@ final class Viewer {
     int w = Math.max(1, Math.round(area.width() * scale)),
         h = Math.max(1, Math.round(area.height() * scale));
     int task = detailRequest, token = generation;
+    boolean allowRegionDecoder = active == null && !currentHasGainmap;
     boolean jxlOpaque =
         active != null
             && (info == null
@@ -1513,22 +1539,29 @@ final class Viewer {
         () -> {
           if (task != detailRequest || token != generation) return;
           try {
-            Bitmap b;
-            if (active != null) b = active.detail(area, w, h);
-            else
-              b =
-                  ImageDecoder.decodeBitmap(
-                      Images.source(a, selected),
-                      (dec, im, src) -> {
-                        int tw = Math.max(1, Math.round(sw * scale)),
-                            th = Math.max(1, Math.round(sh * scale));
-                        dec.setTargetSize(tw, th);
-                        int left = Math.min(tw - 1, Math.round(area.left * scale)),
-                            top = Math.min(th - 1, Math.round(area.top * scale));
-                        dec.setCrop(
-                            new Rect(left, top, Math.min(tw, left + w), Math.min(th, top + h)));
-                      });
-            if (task != detailRequest || token != generation) return;
+            Bitmap b = null;
+            if (active != null) {
+              b = active.detail(area, w, h);
+            } else {
+              if (allowRegionDecoder) {
+                b = decodeRegionFast(selected.uri(), area, scale, sw, sh);
+              }
+              if (b == null) {
+                b =
+                    ImageDecoder.decodeBitmap(
+                        Images.source(a, selected),
+                        (dec, im, src) -> {
+                          int tw = Math.max(1, Math.round(sw * scale)),
+                              th = Math.max(1, Math.round(sh * scale));
+                          dec.setTargetSize(tw, th);
+                          int left = Math.min(tw - 1, Math.round(area.left * scale)),
+                              top = Math.min(th - 1, Math.round(area.top * scale));
+                          dec.setCrop(
+                              new Rect(left, top, Math.min(tw, left + w), Math.min(th, top + h)));
+                        });
+              }
+            }
+            if (b == null || task != detailRequest || token != generation) return;
             Images.applyHdrCap(b, a.settings.hdrMode(), a.settings.hdrHeadroomCap());
             boolean opaque = active != null ? jxlOpaque : !b.hasAlpha();
             b.prepareToDraw();
@@ -1538,13 +1571,102 @@ final class Viewer {
                     (float) area.top / sh,
                     (float) area.right / sw,
                     (float) area.bottom / sh);
+            Bitmap readyDetail = b;
             main.post(
                 () -> {
-                  if (task == detailRequest && token == generation) image.detail(b, drawn, opaque);
+                  if (task == detailRequest && token == generation)
+                    image.detail(readyDetail, drawn, opaque);
                 });
           } catch (Exception | OutOfMemoryError ignored) {
           }
         });
+  }
+
+  @SuppressWarnings("deprecation")
+  private BitmapRegionDecoder openRegionDecoder(Uri uri) throws IOException {
+    if (Build.VERSION.SDK_INT >= 31) {
+      try (ParcelFileDescriptor pfd = a.getContentResolver().openFileDescriptor(uri, "r")) {
+        return pfd != null ? BitmapRegionDecoder.newInstance(pfd) : null;
+      }
+    }
+    try (InputStream in = a.getContentResolver().openInputStream(uri)) {
+      return in != null ? BitmapRegionDecoder.newInstance(in, false) : null;
+    }
+  }
+
+  private Bitmap decodeRegionFast(Uri uri, Rect area, float scale, int sw, int sh) {
+    synchronized (regionLock) {
+      if (closed) return null;
+      if (!uri.equals(regionDecoderUri)) {
+        if (regionDecoder != null) {
+          regionDecoder.recycle();
+          regionDecoder = null;
+        }
+        regionDecoderUri = uri;
+        regionDecoderUnsupported = false;
+      }
+      if (regionDecoderUnsupported) return null;
+      if (regionDecoder == null) {
+        try {
+          int orientation = ExifInterface.ORIENTATION_NORMAL;
+          try (InputStream in = a.getContentResolver().openInputStream(uri)) {
+            if (in != null) {
+              orientation =
+                  new ExifInterface(in)
+                      .getAttributeInt(
+                          ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
+            }
+          } catch (IOException | RuntimeException ignored) {
+          }
+          if (orientation != ExifInterface.ORIENTATION_NORMAL
+              && orientation != ExifInterface.ORIENTATION_UNDEFINED) {
+            regionDecoderUnsupported = true;
+            return null;
+          }
+          BitmapRegionDecoder opened = openRegionDecoder(uri);
+          if (opened == null || opened.getWidth() != sw || opened.getHeight() != sh) {
+            if (opened != null) opened.recycle();
+            regionDecoderUnsupported = true;
+            return null;
+          }
+          regionDecoder = opened;
+        } catch (IOException | RuntimeException | OutOfMemoryError e) {
+          regionDecoderUnsupported = true;
+          return null;
+        }
+      }
+      if (regionDecoder == null || regionDecoder.isRecycled()) return null;
+      BitmapFactory.Options opts = new BitmapFactory.Options();
+      opts.inSampleSize = Math.max(1, Integer.highestOneBit(Math.max(1, (int) (1f / scale))));
+      try {
+        return regionDecoder.decodeRegion(area, opts);
+      } catch (RuntimeException | OutOfMemoryError e) {
+        return null;
+      }
+    }
+  }
+
+  private void releaseRegionDecoderAsync() {
+    if (detailExecutor.isShutdown()) {
+      releaseRegionDecoderNow();
+      return;
+    }
+    try {
+      detailExecutor.execute(this::releaseRegionDecoderNow);
+    } catch (RejectedExecutionException ignored) {
+      releaseRegionDecoderNow();
+    }
+  }
+
+  private void releaseRegionDecoderNow() {
+    synchronized (regionLock) {
+      if (regionDecoder != null) {
+        regionDecoder.recycle();
+        regionDecoder = null;
+      }
+      regionDecoderUri = null;
+      regionDecoderUnsupported = false;
+    }
   }
 
   private void probeMotionPhoto(Library.Item item, int token, CachedEntry entry) {
@@ -1637,6 +1759,7 @@ final class Viewer {
       drawable = ready;
       sourceWidth = cachedEntry.sourceWidth;
       sourceHeight = cachedEntry.sourceHeight;
+      currentHasGainmap = cachedEntry.hasGainmap;
       image.sourceSize(sourceWidth, sourceHeight);
       updateColorMode(
           cachedEntry.hasGainmap
@@ -1781,6 +1904,7 @@ final class Viewer {
                       Build.VERSION.SDK_INT >= 34
                           && result instanceof BitmapDrawable b
                           && b.getBitmap().hasGainmap();
+                  currentHasGainmap = hasGainmap;
                   CachedEntry storedEntry = null;
                   if (result instanceof BitmapDrawable still
                       && still.getBitmap().getAllocationByteCount() <= maxNearbyEntryBytes()) {
@@ -2231,6 +2355,8 @@ final class Viewer {
     image.clearDetail();
     sourceWidth = 0;
     sourceHeight = 0;
+    currentHasGainmap = false;
+    releaseRegionDecoderAsync();
     image.sourceSize(0, 0);
     currentItem = nextCurrent;
     leftItem = nextLeft;
@@ -2349,6 +2475,7 @@ final class Viewer {
     releasePlayer();
     preloader.shutdownNow();
     detailExecutor.shutdownNow();
+    releaseRegionDecoderNow();
     nearby.evictAll();
     motionPhotoCache.clear();
     metadata.shutdown();

@@ -234,93 +234,114 @@ final class Library {
 
   private static MediaRead readMedia(Context c, boolean trashed) {
     ContentResolver resolver = c.getContentResolver();
-    var args = new Bundle();
-    args.putString(
-        ContentResolver.QUERY_ARG_SQL_SELECTION,
-        "(media_type IN (1,3) OR _display_name LIKE '%.jxl' OR _display_name LIKE '%.jpxl')"
-            + " AND is_pending=0");
-    if (Build.VERSION.SDK_INT >= 30)
-      args.putInt(
-          MediaStore.QUERY_ARG_MATCH_TRASHED,
-          trashed ? MediaStore.MATCH_ONLY : MediaStore.MATCH_EXCLUDE);
+    List<Item> items = new ArrayList<>();
+    Map<String, Uri[]> collectionsByVolume = new HashMap<>(4);
+    Map<String, Map<String, String>> foldersByVolume = new HashMap<>(4);
+    // Split media_type IN (1,3) and media_type=0 JXL queries so SQLite uses its media_type index
+    // instead of a full-table scan across audio/documents/APKs caused by OR _display_name LIKE.
+    String[] selections = {
+      "media_type IN (1,3) AND is_pending=0",
+      "media_type=0 AND (_display_name LIKE '%.jxl' OR _display_name LIKE '%.jpxl')"
+          + " AND is_pending=0"
+    };
     String[] projection = trashed ? TRASH_COLUMNS : MEDIA_COLUMNS;
-    try (Cursor cur =
-        resolver.query(MediaStore.Files.getContentUri("external"), projection, args, null)) {
-      if (cur == null) return new MediaRead(new ArrayList<>(), false);
-      int count = cur.getCount();
-      if (count <= 0) return new MediaRead(new ArrayList<>(), true);
-      List<Item> items = new ArrayList<>(count);
-      Map<String, Uri[]> collectionsByVolume = new HashMap<>(4);
-      Map<String, Map<String, String>> foldersByVolume = new HashMap<>(4);
-      String lastVolume = null;
-      Uri[] lastCollections = null;
-      Map<String, String> lastFolders = null;
-      String lastRel = null;
-      String lastFolder = null;
-      while (cur.moveToNext()) {
-        int mediaType = cur.getInt(7);
-        boolean video = mediaType == 3;
-        String volume = or(cur.getString(8), "external_primary");
-        if (lastCollections == null || !Objects.equals(volume, lastVolume)) {
-          lastVolume = volume;
-          lastCollections = collectionsByVolume.get(volume);
-          if (lastCollections == null) {
-            lastCollections =
-                new Uri[] {
-                  MediaStore.Images.Media.getContentUri(volume),
-                  MediaStore.Video.Media.getContentUri(volume),
-                  MediaStore.Files.getContentUri(volume)
-                };
-            collectionsByVolume.put(volume, lastCollections);
-          }
-          lastFolders = foldersByVolume.computeIfAbsent(volume, k -> new HashMap<>());
-          lastRel = null;
-          lastFolder = null;
-        }
-        Uri collection =
-            video ? lastCollections[1] : mediaType == 1 ? lastCollections[0] : lastCollections[2];
-        Uri uri = ContentUris.withAppendedId(collection, cur.getLong(0));
-        String rel = or(cur.getString(3), "");
-        String folder;
-        if (rel.equals(lastRel)) {
-          folder = lastFolder;
-        } else {
-          folder = lastFolders.get(rel);
-          if (folder == null) {
-            folder = volume + "/" + rel;
-            lastFolders.put(rel, folder);
-          }
-          lastRel = rel;
-          lastFolder = folder;
-        }
-        String rawName = or(cur.getString(1), "Untitled");
-        String name = trashed ? stripTrashedPrefix(rawName) : rawName;
-        long modified = cur.getLong(5);
-        long time = cur.getLong(4);
-        long expires = 0L;
-        if (trashed) {
-          long expiresSec = cur.getLong(9);
-          if (expiresSec <= 0L) expiresSec = parseTrashedExpirySeconds(rawName);
-          if (expiresSec > 0L) expires = expiresSec * 1000L;
-        }
-        long duration = video ? Math.max(0L, cur.getLong(trashed ? 10 : 9)) : 0L;
-        items.add(
-            new Item(
-                uri,
-                name,
-                or(cur.getString(2), ""),
-                folder,
-                time > 0 ? time : modified * 1000,
-                cur.getLong(6),
-                modified,
-                video,
-                expires,
-                duration));
+    boolean primaryOk = false;
+    for (int q = 0; q < selections.length; q++) {
+      var args = new Bundle();
+      args.putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selections[q]);
+      if (Build.VERSION.SDK_INT >= 30) {
+        args.putInt(
+            MediaStore.QUERY_ARG_MATCH_TRASHED,
+            trashed ? MediaStore.MATCH_ONLY : MediaStore.MATCH_EXCLUDE);
       }
-      return new MediaRead(items, true);
-    } catch (SecurityException | IllegalArgumentException ignored) {
-      /* Individually granted documents remain accessible. */
-      return new MediaRead(new ArrayList<>(), false);
+      try (Cursor cur =
+          resolver.query(MediaStore.Files.getContentUri("external"), projection, args, null)) {
+        if (cur == null) {
+          if (q == 0) return new MediaRead(new ArrayList<>(), false);
+          continue;
+        }
+        if (q == 0) primaryOk = true;
+        appendMediaCursor(cur, trashed, items, collectionsByVolume, foldersByVolume);
+      } catch (SecurityException | IllegalArgumentException ignored) {
+        if (q == 0) return new MediaRead(new ArrayList<>(), false);
+      }
+    }
+    return new MediaRead(items, primaryOk);
+  }
+
+  private static void appendMediaCursor(
+      Cursor cur,
+      boolean trashed,
+      List<Item> items,
+      Map<String, Uri[]> collectionsByVolume,
+      Map<String, Map<String, String>> foldersByVolume) {
+    int count = cur.getCount();
+    if (count <= 0) return;
+    if (items instanceof ArrayList<Item> list) list.ensureCapacity(list.size() + count);
+    String lastVolume = null;
+    Uri[] lastCollections = null;
+    Map<String, String> lastFolders = null;
+    String lastRel = null;
+    String lastFolder = null;
+    while (cur.moveToNext()) {
+      int mediaType = cur.getInt(7);
+      boolean video = mediaType == 3;
+      String volume = or(cur.getString(8), "external_primary");
+      if (lastCollections == null || !Objects.equals(volume, lastVolume)) {
+        lastVolume = volume;
+        lastCollections = collectionsByVolume.get(volume);
+        if (lastCollections == null) {
+          lastCollections =
+              new Uri[] {
+                MediaStore.Images.Media.getContentUri(volume),
+                MediaStore.Video.Media.getContentUri(volume),
+                MediaStore.Files.getContentUri(volume)
+              };
+          collectionsByVolume.put(volume, lastCollections);
+        }
+        lastFolders = foldersByVolume.computeIfAbsent(volume, k -> new HashMap<>());
+        lastRel = null;
+        lastFolder = null;
+      }
+      Uri collection =
+          video ? lastCollections[1] : mediaType == 1 ? lastCollections[0] : lastCollections[2];
+      Uri uri = ContentUris.withAppendedId(collection, cur.getLong(0));
+      String rel = or(cur.getString(3), "");
+      String folder;
+      if (rel.equals(lastRel)) {
+        folder = lastFolder;
+      } else {
+        folder = lastFolders.get(rel);
+        if (folder == null) {
+          folder = volume + "/" + rel;
+          lastFolders.put(rel, folder);
+        }
+        lastRel = rel;
+        lastFolder = folder;
+      }
+      String rawName = or(cur.getString(1), "Untitled");
+      String name = trashed ? stripTrashedPrefix(rawName) : rawName;
+      long modified = cur.getLong(5);
+      long time = cur.getLong(4);
+      long expires = 0L;
+      if (trashed) {
+        long expiresSec = cur.getLong(9);
+        if (expiresSec <= 0L) expiresSec = parseTrashedExpirySeconds(rawName);
+        if (expiresSec > 0L) expires = expiresSec * 1000L;
+      }
+      long duration = video ? Math.max(0L, cur.getLong(trashed ? 10 : 9)) : 0L;
+      items.add(
+          new Item(
+              uri,
+              name,
+              or(cur.getString(2), ""),
+              folder,
+              time > 0 ? time : modified * 1000,
+              cur.getLong(6),
+              modified,
+              video,
+              expires,
+              duration));
     }
   }
 
