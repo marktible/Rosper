@@ -31,6 +31,11 @@ final class Images {
   private static final int POOL_SIZE =
       Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() - 1));
   private static final long DISK_TOUCH_INTERVAL_MS = 60L * 60 * 1000;
+  private static final int[] CACHE_BUCKETS = {192, 256, 384, 512, 768};
+  private static final Set<String> SLOW_FALLBACK_EXTS =
+      Set.of(
+          "jp2", "j2k", "j2c", "jpc", "exr", "hdr", "tif", "tiff", "dds", "tga", "qoi", "ff",
+          "farbfeld", "pnm", "ppm", "pgm", "pam", "pbm");
 
   private record CacheKey(Uri uri, long modified, long size, int edge) {
     String diskKey() {
@@ -61,12 +66,27 @@ final class Images {
                     task.run();
                   },
                   "rosper-thumb-" + threadId.incrementAndGet()));
-  private static final int JXL_PERMITS =
+  private static final int JXL_POOL_SIZE =
       Runtime.getRuntime().availableProcessors() >= 6
               && Runtime.getRuntime().maxMemory() >= 256L * 1024 * 1024
           ? 2
           : 1;
-  private final Semaphore jxlPermits = new Semaphore(JXL_PERMITS);
+  private final ThreadPoolExecutor jxlPool =
+      new ThreadPoolExecutor(
+          JXL_POOL_SIZE,
+          JXL_POOL_SIZE,
+          0L,
+          TimeUnit.SECONDS,
+          new PriorityBlockingQueue<>(),
+          task ->
+              new Thread(
+                  () -> {
+                    android.os.Process.setThreadPriority(
+                        android.os.Process.THREAD_PRIORITY_BACKGROUND
+                            + android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE);
+                    task.run();
+                  },
+                  "rosper-jxl-" + threadId.incrementAndGet()));
   private final ConcurrentHashMap<CacheKey, DecodeJob> inFlight = new ConcurrentHashMap<>();
   private final ThreadPoolExecutor diskWriter =
       new ThreadPoolExecutor(
@@ -101,7 +121,8 @@ final class Images {
       new ComponentCallbacks2() {
         @Override
         public void onTrimMemory(int level) {
-          if (level >= TRIM_MEMORY_BACKGROUND) cache.evictAll();
+          if (level >= TRIM_MEMORY_COMPLETE) cache.evictAll();
+          else if (level >= TRIM_MEMORY_BACKGROUND) cache.trimToSize(cache.maxSize() / 3);
           else if (level >= TRIM_MEMORY_RUNNING_LOW) cache.trimToSize(cache.maxSize() / 2);
         }
 
@@ -135,8 +156,13 @@ final class Images {
     for (DecodeJob job : inFlight.values()) job.abortOnClose();
     inFlight.clear();
     pool.shutdownNow();
+    jxlPool.shutdownNow();
     diskWriter.shutdown();
     cache.evictAll();
+  }
+
+  private ThreadPoolExecutor executorFor(Library.Item item) {
+    return item.jxl() ? jxlPool : pool;
   }
 
   long diskCacheSizeBytes() {
@@ -215,7 +241,6 @@ final class Images {
       if (targets.contains(job.key.uri())) {
         inFlight.remove(job.key, job);
         job.abortOnClose();
-        pool.remove(job);
       }
     }
     Runnable pruneWaiting =
@@ -234,12 +259,38 @@ final class Images {
     }
   }
 
+  static int cacheBucket(int edge) {
+    for (int bucket : CACHE_BUCKETS) {
+      if (edge <= bucket) return bucket;
+    }
+    return CACHE_BUCKETS[CACHE_BUCKETS.length - 1];
+  }
+
+  static boolean shouldDiskCache(Library.Item item) {
+    if (item.jxl() || item.cameraRaw()) return true;
+    String name = item.name();
+    int dot = name.lastIndexOf('.');
+    if (dot >= 0 && dot + 1 < name.length()) {
+      String ext = name.substring(dot + 1).toLowerCase(java.util.Locale.ROOT);
+      if (SLOW_FALLBACK_EXTS.contains(ext)) return true;
+    }
+    return item.uri() != null && !Library.isPhotoOrVideoUri(item.uri());
+  }
+
   private static CacheKey key(Library.Item item, int edge) {
-    return new CacheKey(item.uri(), item.modified(), item.size(), edge);
+    return new CacheKey(item.uri(), item.modified(), item.size(), cacheBucket(edge));
   }
 
   Bitmap cached(Library.Item item, int edge) {
-    return cache.get(key(item, edge));
+    int minBucket = cacheBucket(edge);
+    Bitmap exact = cache.get(new CacheKey(item.uri(), item.modified(), item.size(), minBucket));
+    if (exact != null) return exact;
+    for (int bucket : CACHE_BUCKETS) {
+      if (bucket <= minBucket) continue;
+      Bitmap larger = cache.get(new CacheKey(item.uri(), item.modified(), item.size(), bucket));
+      if (larger != null) return larger;
+    }
+    return null;
   }
 
   private static String uriTag(Uri uri) {
@@ -291,7 +342,7 @@ final class Images {
         if (!image.compress(webpFormat(), 85, stream)) return;
       }
       if (!temp.renameTo(path)) return;
-      if (++writes % 24 != 1) return;
+      if (++writes % 24 != 0) return;
       File[] files = diskDir.listFiles((dir, name) -> name.endsWith(".webp"));
       if (files == null) return;
       long bytes = 0;
@@ -317,7 +368,7 @@ final class Images {
     }
   }
 
-  private int writes;
+  private int writes = 1;
 
   void prefetchJxl(List<Library.Item> items, int edge) {
     if (closed) return;
@@ -330,7 +381,10 @@ final class Images {
 
   private void warmNext() {
     if (closed || waiting.isEmpty()) return;
-    if (pool.getActiveCount() >= POOL_SIZE || !pool.getQueue().isEmpty()) {
+    if (pool.getActiveCount() >= POOL_SIZE
+        || !pool.getQueue().isEmpty()
+        || jxlPool.getActiveCount() >= JXL_POOL_SIZE
+        || !jxlPool.getQueue().isEmpty()) {
       main.postDelayed(warmNext, 200);
       return;
     }
@@ -364,32 +418,34 @@ final class Images {
   }
 
   private Future<?> submit(Library.Item i, int edge, int priority, Consumer<Bitmap> done) {
-    CacheKey key = key(i, edge);
-    Bitmap cached = cache.get(key);
-    if (cached != null) {
-      done.accept(cached);
+    int bucket = cacheBucket(edge);
+    Bitmap hit = cached(i, bucket);
+    if (hit != null) {
+      done.accept(hit);
       return null;
     }
     if (closed) return null;
+    CacheKey key = new CacheKey(i.uri(), i.modified(), i.size(), bucket);
+    ThreadPoolExecutor executor = executorFor(i);
     for (; ; ) {
       DecodeJob existing = inFlight.get(key);
       if (existing != null) {
-        RequestHandle joined = existing.tryJoin(done, priority);
+        RequestHandle joined = existing.tryJoin(done, priority, executor);
         if (joined != null) return joined;
-        Bitmap hit = cache.get(key);
-        if (hit != null) {
-          done.accept(hit);
+        Bitmap cached = cache.get(key);
+        if (cached != null) {
+          done.accept(cached);
           return null;
         }
         if (closed) return null;
         continue;
       }
-      DecodeJob job = new DecodeJob(key, i, edge, priority, sequence.incrementAndGet());
+      DecodeJob job = new DecodeJob(key, i, bucket, priority, sequence.incrementAndGet());
       RequestHandle handle = new RequestHandle(job, done);
       job.waiters.add(handle);
       if (inFlight.putIfAbsent(key, job) == null) {
         try {
-          pool.execute(job);
+          executor.execute(job);
         } catch (RejectedExecutionException ignored) {
           inFlight.remove(key, job);
           job.abortOnClose();
@@ -404,12 +460,13 @@ final class Images {
     Bitmap b = cache.get(key);
     if (b != null || closed || job.cancelled) return b;
     boolean isJxl = i.jxl();
-    File path = isJxl ? diskFile(key) : null;
+    boolean diskCached = shouldDiskCache(i);
+    File path = diskCached ? diskFile(key) : null;
     File existing = null;
     if (path != null) {
       if (path.isFile()) {
         existing = path;
-      } else {
+      } else if (isJxl) {
         File legacy = legacyDiskFile(key);
         if (legacy.isFile()) existing = legacy;
       }
@@ -418,7 +475,9 @@ final class Images {
       b = BitmapFactory.decodeFile(existing.getPath());
       if (b != null) {
         long now = System.currentTimeMillis();
-        if (now - existing.lastModified() > DISK_TOUCH_INTERVAL_MS && !closed) {
+        if (now - existing.lastModified() > DISK_TOUCH_INTERVAL_MS
+            && !closed
+            && pendingDiskSaves.get() < 8) {
           File touch = existing;
           submitDiskTask(() -> touch.setLastModified(now), false);
         }
@@ -429,27 +488,15 @@ final class Images {
     boolean fromDisk = b != null;
     if (b == null && isJxl) {
       if (closed || job.cancelled) return null;
-      boolean acquired = false;
-      try {
-        jxlPermits.acquire();
-        acquired = true;
-        if (closed || job.cancelled) return null;
-        try (Session s = new Session(ctx, i, edge, -2)) {
-          b = s.thumbnail();
-        }
-      } catch (InterruptedException ignored) {
-        Thread.currentThread().interrupt();
-        return null;
+      try (Session s = new Session(ctx, i, edge, -2)) {
+        b = s.thumbnail();
       } catch (Exception | OutOfMemoryError ex) {
         Log.w("Rosper", "JPEG XL thumbnail decode failed", ex);
-      } finally {
-        if (acquired) jxlPermits.release();
       }
     }
-    boolean preferDirectTile = !i.video() && edge >= 360;
-    if (b == null && "content".equals(i.uri().getScheme()) && !preferDirectTile) {
+    if (b == null && "content".equals(i.uri().getScheme())) {
       if (closed || job.cancelled) return null;
-      int requestEdge = i.video() ? edge : Math.min(1280, Math.round(edge * 4f / 3f));
+      int requestEdge = i.video() ? edge : Math.min(1280, Math.round(edge * 1.75f));
       try {
         b =
             ctx.getContentResolver()
@@ -463,7 +510,7 @@ final class Images {
         && !fromDisk
         && !isJxl
         && !i.video()
-        && Math.min(b.getWidth(), b.getHeight()) < edge * .85f) {
+        && Math.min(b.getWidth(), b.getHeight()) < Math.min(240, Math.round(edge * 0.65f))) {
       if (closed || job.cancelled) return null;
       try {
         Bitmap sharper = tileBitmap(i, edge);
@@ -487,9 +534,9 @@ final class Images {
             b = tileBitmap(i, edge);
           } catch (Exception e) {
             if (closed || job.cancelled) return null;
-            if (i.cameraRaw()) b = rawPreview(ctx, i);
+            if (i.cameraRaw()) b = rawPreview(ctx, i, edge);
             if (b == null && !closed && !job.cancelled) {
-              try (Session session = new Session(ctx, i, edge, 0)) {
+              try (Session session = new Session(ctx, i, edge, -2)) {
                 b = session.render(0);
               }
             }
@@ -542,7 +589,8 @@ final class Images {
           : Long.compare(this.order, other.order);
     }
 
-    RequestHandle tryJoin(Consumer<Bitmap> done, int requestedPriority) {
+    RequestHandle tryJoin(
+        Consumer<Bitmap> done, int requestedPriority, ThreadPoolExecutor executor) {
       boolean promote = false;
       RequestHandle handle;
       synchronized (this) {
@@ -551,7 +599,7 @@ final class Images {
         waiters.add(handle);
         if (requestedPriority > priority) promote = true;
       }
-      if (promote && pool.remove(this)) {
+      if (promote && executor.remove(this)) {
         synchronized (this) {
           if (!finished && !cancelled && requestedPriority > priority) {
             priority = requestedPriority;
@@ -560,7 +608,7 @@ final class Images {
         }
         if (!closed && !cancelled) {
           try {
-            pool.execute(this);
+            executor.execute(this);
           } catch (RejectedExecutionException ignored) {
             inFlight.remove(key, this);
             abortOnClose();
@@ -583,7 +631,6 @@ final class Images {
       if (cancelJob) {
         inFlight.remove(key, this);
         signal.cancel();
-        pool.remove(this);
       }
     }
 
@@ -683,6 +730,8 @@ final class Images {
         ImageDecoder.decodeBitmap(
             source(ctx, i),
             (dec, im, src) -> {
+              dec.setMemorySizePolicy(ImageDecoder.MEMORY_POLICY_LOW_RAM);
+              dec.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB));
               Size size = im.getSize();
               int large = Math.max(size.getWidth(), size.getHeight()),
                   small = Math.min(size.getWidth(), size.getHeight());
@@ -744,19 +793,11 @@ final class Images {
   }
 
   static Bitmap rawPreview(Context ctx, Library.Item item) throws IOException {
-    try (InputStream in = ctx.getContentResolver().openInputStream(item.uri())) {
-      if (in == null) return null;
-      var exif = new androidx.exifinterface.media.ExifInterface(in);
-      Bitmap b = exif.getThumbnailBitmap();
-      if (b == null) return null;
-      Matrix transform = new Matrix();
-      if (exif.isFlipped()) transform.postScale(-1, 1);
-      transform.postRotate(exif.getRotationDegrees());
-      if (transform.isIdentity()) return b;
-      Bitmap rotated = Bitmap.createBitmap(b, 0, 0, b.getWidth(), b.getHeight(), transform, true);
-      if (rotated != b) b.recycle();
-      return rotated;
-    }
+    return rawPreview(ctx, item, 2048);
+  }
+
+  static Bitmap rawPreview(Context ctx, Library.Item item, int maxEdge) throws IOException {
+    return RawPreview.decode(ctx, item.uri(), maxEdge);
   }
 
   static Bitmap preview(Context ctx, Library.Item item, int edge) {
@@ -779,16 +820,23 @@ final class Images {
           Math.max(1, Math.round(s.getHeight() * (float) edge / longest)));
   }
 
+  static int viewerSampleSize(int sourceEdge, float ratio) {
+    if (ratio > .25f) return 1;
+    int sample = Integer.highestOneBit(Math.max(1, (int) (1f / ratio)));
+    if ((sourceEdge + sample - 1) / sample > 4096) return 0;
+    return sample;
+  }
+
   static void scaleForViewer(ImageDecoder decoder, Size size, int width, int height) {
     float fit = Math.min((float) width / size.getWidth(), (float) height / size.getHeight());
     int sourceEdge = Math.max(size.getWidth(), size.getHeight());
     float ratio = Math.min(fit * 1.35f, 4096f / sourceEdge);
-    if (ratio <= .25f) {
-      int sample = Integer.highestOneBit(Math.max(1, (int) (1f / ratio)));
+    int sample = viewerSampleSize(sourceEdge, ratio);
+    if (sample > 1) {
       decoder.setTargetSampleSize(sample);
       return;
     }
-    scale(decoder, size, Math.max(1, Math.round(sourceEdge * ratio)));
+    scale(decoder, size, Math.min(4096, Math.max(1, Math.round(sourceEdge * ratio))));
   }
 
   static final class Session implements AutoCloseable {

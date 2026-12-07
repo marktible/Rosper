@@ -1597,7 +1597,7 @@ final class Viewer {
               }
             }
             if (d == null && item.cameraRaw()) {
-              Bitmap preview = Images.rawPreview(a, item);
+              Bitmap preview = Images.rawPreview(a, item, edge);
               if (preview != null) {
                 d = new BitmapDrawable(a.getResources(), preview);
                 cameraPreview = true;

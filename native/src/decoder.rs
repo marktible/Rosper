@@ -7,7 +7,7 @@ use jxl_oxide::{
 use serde::Serialize;
 use std::{
     fs::File,
-    io::{BufRead, BufReader, Cursor, Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     sync::{Mutex, OnceLock},
 };
 
@@ -15,8 +15,8 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 const MIB: usize = 1024 * 1024;
 const BASE_JXL_BUDGET_MIB: usize = 384;
 const MAX_JXL_BUDGET_MIB: usize = 768;
-const BASE_BAND_PIXELS: u64 = 4_000_000;
-const MAX_BAND_PIXELS: u64 = 12_000_000;
+const BASE_BAND_PIXELS: u64 = 8_000_000;
+const MAX_BAND_PIXELS: u64 = 24_000_000;
 static POOL: OnceLock<JxlThreadPool> = OnceLock::new();
 static BUDGET: OnceLock<JxlBudget> = OnceLock::new();
 
@@ -144,6 +144,13 @@ struct RowScratch {
     offsets: Vec<usize>,
     rgba_row: Vec<f32>,
     f16_row: Vec<f16>,
+}
+
+fn tile_target_edge(w: u32, h: u32, edge: u32) -> u32 {
+    // Grid tiles are center-cropped. Give the short side enough pixels.
+    ((edge as u64 * w.max(h) as u64).div_ceil(w.min(h).max(1) as u64))
+        .min(edge as u64 * 4)
+        .min(8192) as u32
 }
 
 fn size(w: u32, h: u32, edge: u32) -> (u32, u32) {
@@ -481,30 +488,57 @@ impl Photo {
             }
             return Ok(photo);
         }
-        let initial_cap = input
-            .get_ref()
-            .metadata()
-            .map_or(0, |m| (m.len() as usize).min(256 * MIB + 1));
-        let mut bytes = Vec::with_capacity(initial_cap);
-        input.take((256 * MIB + 1) as u64).read_to_end(&mut bytes)?;
-        if bytes.len() > 256 * MIB {
-            return Err("File exceeds the decoder input budget".into());
-        }
-        let (mut image, format) = if bytes.starts_with(b"\0\0\0\x0cjP  \r\n\x87\n")
-            || bytes.starts_with(&[0xff, 0x4f, 0xff, 0x51])
-        {
-            let decoder = hayro_jpeg2000::Image::new(&bytes, &Default::default())
+        let is_jp2 = signature.starts_with(b"\0\0\0\x0cjP  \r\n\x87\n")
+            || signature.starts_with(&[0xff, 0x4f, 0xff, 0x51]);
+        let (mut image, width, height, format) = if is_jp2 {
+            let initial_cap = input
+                .get_ref()
+                .metadata()
+                .map_or(0, |m| (m.len() as usize).min(256 * MIB + 1));
+            let mut bytes = Vec::with_capacity(initial_cap);
+            input.take((256 * MIB + 1) as u64).read_to_end(&mut bytes)?;
+            if bytes.len() > 256 * MIB {
+                return Err("File exceeds the decoder input budget".into());
+            }
+            let full = hayro_jpeg2000::Image::new(&bytes, &Default::default())
                 .map_err(|e| format!("JPEG 2000: {e:?}"))?;
-            if decoder.width() as u64 * decoder.height() as u64 > 64_000_000 {
+            let (full_w, full_h) = (full.width(), full.height());
+            if full_w as u64 * full_h as u64 > 64_000_000 {
                 return Err("JPEG 2000 exceeds pixel budget".into());
             }
-            (DynamicImage::from_decoder(decoder)?, "JPEG 2000".to_owned())
+            let target_edge = if display == -2 {
+                tile_target_edge(full_w, full_h, edge)
+            } else {
+                edge
+            };
+            let decoder = if full_w.max(full_h) >= target_edge.saturating_mul(2) {
+                let settings = hayro_jpeg2000::DecodeSettings {
+                    target_resolution: Some((target_edge, target_edge)),
+                    ..Default::default()
+                };
+                hayro_jpeg2000::Image::new(&bytes, &settings).unwrap_or(full)
+            } else {
+                full
+            };
+            (
+                DynamicImage::from_decoder(decoder)?,
+                full_w,
+                full_h,
+                "JPEG 2000".to_owned(),
+            )
         } else {
-            let format = image::guess_format(&bytes)
+            let format = image::guess_format(signature)
                 .ok()
                 .or_else(|| ImageFormat::from_path(name).ok())
                 .ok_or("Unknown image format")?;
-            let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+            if input
+                .get_ref()
+                .metadata()
+                .is_ok_and(|m| m.len() > (256 * MIB) as u64)
+            {
+                return Err("File exceeds the decoder input budget".into());
+            }
+            let mut reader = ImageReader::with_format(input, format);
             let mut limits = image::Limits::default();
             limits.max_alloc = Some((256 * MIB) as u64);
             reader.limits(limits);
@@ -512,12 +546,17 @@ impl Photo {
             let orientation = decoder.orientation()?;
             let mut image = DynamicImage::from_decoder(decoder)?;
             image.apply_orientation(orientation);
-            (image, format!("{format:?}"))
+            let (w, h) = (image.width(), image.height());
+            (image, w, h, format!("{format:?}"))
         };
         let opaque = !image.color().has_alpha();
-        let (width, height) = (image.width(), image.height());
-        let (output_width, output_height) = size(width, height, edge);
-        if (width, height) != (output_width, output_height) {
+        let target_edge = if display == -2 {
+            tile_target_edge(width, height, edge)
+        } else {
+            edge
+        };
+        let (output_width, output_height) = size(width, height, target_edge);
+        if (image.width(), image.height()) != (output_width, output_height) {
             image = match image {
                 DynamicImage::ImageRgb8(rgb) => DynamicImage::ImageRgb8(image::imageops::resize(
                     &rgb,
@@ -660,10 +699,7 @@ impl Photo {
         }
         let reconstruct = image.jpeg_reconstruction_status() == JpegReconstructionStatus::Available;
         let edge = if display == -2 {
-            // Grid tiles are center-cropped. Give the short side enough pixels.
-            ((edge as u64 * width.max(height) as u64).div_ceil(width.min(height).max(1) as u64))
-                .min(edge as u64 * 4)
-                .min(8192) as u32
+            tile_target_edge(width, height, edge)
         } else {
             edge
         };
@@ -1444,6 +1480,7 @@ fn pack_f32_to_rgba_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
     use std::path::Path;
     fn open(name: &str, edge: u32, mode: i32) -> Photo {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1611,9 +1648,9 @@ mod tests {
 
     #[test]
     fn band_pixel_budget_scales_with_memory_budget() {
-        assert_eq!(band_pixel_budget(384), 4_000_000);
-        assert_eq!(band_pixel_budget(576), 8_000_000);
-        assert_eq!(band_pixel_budget(768), 12_000_000);
+        assert_eq!(band_pixel_budget(384), 8_000_000);
+        assert_eq!(band_pixel_budget(576), 16_000_000);
+        assert_eq!(band_pixel_budget(768), 24_000_000);
     }
 
     #[test]
