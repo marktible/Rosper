@@ -329,4 +329,38 @@ public class LibraryTest {
     bySize.sort(Library.stackComparator(GallerySettings.SORT_SIZE));
     assertEquals(List.of(bravoLargeMid, charlieMidOld, alphaSmallOld), bySize);
   }
+
+  @Test
+  public void groupStacksRequiresSeparatorBeforeBurstAndResortsPromotedCover() {
+    String folder = "external_primary/DCIM/Camera/";
+    Library.Item sunburst1 = photo("sunburst001.jpg", folder, 5000L);
+    Library.Item sunburst2 = photo("sunburst002.jpg", folder, 4000L);
+    Library.Item frame1 = photo("IMG_9_BURST001.jpg", folder, 3000L);
+    Library.Item middle = photo("IMG_other.jpg", folder, 2500L);
+    Library.Item cover = photo("IMG_9_BURST002_COVER.jpg", folder, 2000L);
+
+    List<Library.Stack> stacks =
+        Library.groupStacks(List.of(sunburst1, sunburst2, frame1, middle, cover));
+
+    // sunburst001 and sunburst002 must stay separate; promoted older cover must sort after middle
+    assertEquals(4, stacks.size());
+    assertEquals(sunburst1, stacks.get(0).cover());
+    assertEquals(sunburst2, stacks.get(1).cover());
+    assertEquals(middle, stacks.get(2).cover());
+    assertEquals(cover, stacks.get(3).cover());
+    assertEquals(List.of(cover, frame1), stacks.get(3).members());
+  }
+
+  @Test
+  public void shouldSkipTreeDirFiltersCacheAndTrashDirectoriesOnly() {
+    assertTrue(Library.shouldSkipTreeDir(".thumbnails"));
+    assertTrue(Library.shouldSkipTreeDir(".Thumbnails"));
+    assertTrue(Library.shouldSkipTreeDir(".Trash"));
+    assertTrue(Library.shouldSkipTreeDir(".Trash-1000"));
+    assertTrue(Library.shouldSkipTreeDir(".trashed-123"));
+    assertFalse(Library.shouldSkipTreeDir("Camera"));
+    assertFalse(Library.shouldSkipTreeDir(".hidden-photos"));
+    assertFalse(Library.shouldSkipTreeDir(""));
+    assertFalse(Library.shouldSkipTreeDir(null));
+  }
 }

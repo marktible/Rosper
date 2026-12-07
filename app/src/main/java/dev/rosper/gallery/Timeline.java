@@ -382,10 +382,18 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
       if (banner != null && !stacks.isEmpty()) {
         next.add(new Row("", "", null, false, banner, "", false));
       }
+      TrashRetention.Snapshot snapshot = a.trashSnapshot();
       for (var stack : stacks) {
         var cover = stack.cover();
         next.add(
-            new Row("", "", stack, false, null, a.trashShortExpiry(cover), a.isTrashUrgent(cover)));
+            new Row(
+                "",
+                "",
+                stack,
+                false,
+                null,
+                snapshot.shortExpiry(cover),
+                snapshot.isUrgent(cover)));
       }
     } else {
       int sortMode = a.settings.photoSort();

@@ -1,6 +1,5 @@
 #[cfg(target_os = "android")]
 mod bitmap;
-mod catalog;
 pub mod decoder;
 mod gainmap;
 
@@ -180,19 +179,4 @@ pub extern "system" fn Java_dev_rosper_gallery_Native_exportJpeg(
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_rosper_gallery_Native_close(_: JNIEnv, _: JClass, id: jlong) {
     PHOTOS.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
-}
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_rosper_gallery_Native_group(
-    env: JNIEnv,
-    _: JClass,
-    rows: JString,
-) -> jstring {
-    call(env, |env| {
-        let rows_str = env.get_string(&rows)?;
-        let input: Cow<str> = (&rows_str).into();
-        let items: Vec<catalog::Item<'_>> = serde_json::from_str(&input)?;
-        Ok(env
-            .new_string(serde_json::to_string(&catalog::stacks(&items))?)?
-            .into_raw())
-    })
 }

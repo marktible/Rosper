@@ -32,6 +32,38 @@ final class TrashRetention {
   record SyncResult(
       String seenRaw, Map<String, Long> seen, String snoozedRaw, Map<String, Long> snoozed) {}
 
+  static final class Snapshot {
+    private final Map<String, Long> seen;
+    private final int autoDeleteDays;
+    private final long nowMs;
+
+    Snapshot(Map<String, Long> seen, int autoDeleteDays, long nowMs) {
+      this.seen = seen;
+      this.autoDeleteDays = autoDeleteDays;
+      this.nowMs = nowMs;
+    }
+
+    long expiresAt(Library.Item item) {
+      String key = item.uri() == null ? "" : item.uri().toString();
+      Long ts = seen.get(key);
+      return Library.effectiveExpiryMillis(item, ts != null ? ts : 0L, autoDeleteDays);
+    }
+
+    boolean isUrgent(Library.Item item) {
+      long exp = expiresAt(item);
+      return exp > 0L && exp - nowMs <= 3L * DAY_MILLIS;
+    }
+
+    String shortExpiry(Library.Item item) {
+      long exp = expiresAt(item);
+      if (exp <= 0L) return "";
+      long remainingMs = exp - nowMs;
+      if (remainingMs <= 0L) return "Expired";
+      if (remainingMs < DAY_MILLIS) return "<1d";
+      return (remainingMs / DAY_MILLIS) + "d";
+    }
+  }
+
   private final SharedPreferences prefs;
   private final Object prefsLock = new Object();
   private final Map<String, Long> seenCache = new HashMap<>();
@@ -43,12 +75,27 @@ final class TrashRetention {
     prefs = context.getSharedPreferences(PREFS, 0);
   }
 
-  SyncResult syncBackground(List<Library.Stack> trash) {
+  SyncResult syncBackground(List<Library.Stack> trash, boolean authoritative) {
     synchronized (prefsLock) {
       String existingSeenRaw = prefs.getString(KEY_SEEN, "{}");
       String existingSnoozedRaw = prefs.getString(KEY_SNOOZED, "{}");
       JSONObject seen = parseJson(existingSeenRaw);
       JSONObject snoozed = parseJson(existingSnoozedRaw);
+      if (!authoritative) {
+        var seenMap = new HashMap<String, Long>();
+        for (var it = seen.keys(); it.hasNext(); ) {
+          String key = it.next();
+          long ts = seen.optLong(key, 0L);
+          if (ts > 0L) seenMap.put(key, ts);
+        }
+        var snoozedMap = new HashMap<String, Long>();
+        for (var it = snoozed.keys(); it.hasNext(); ) {
+          String key = it.next();
+          long until = snoozed.optLong(key, 0L);
+          if (until > 0L) snoozedMap.put(key, until);
+        }
+        return new SyncResult(existingSeenRaw, seenMap, existingSnoozedRaw, snoozedMap);
+      }
       var current = new HashSet<String>(trash.size());
       var seenMap = new HashMap<String, Long>(trash.size());
       long now = System.currentTimeMillis();
@@ -214,6 +261,13 @@ final class TrashRetention {
     lastSnoozedRaw = raw;
     revision++;
     prefs.edit().putString(KEY_SNOOZED, raw).apply();
+  }
+
+  Snapshot snapshot(int autoDeleteDays, long nowMs) {
+    synchronized (prefsLock) {
+      ensureSeenLoaded();
+      return new Snapshot(new HashMap<>(seenCache), autoDeleteDays, nowMs);
+    }
   }
 
   long seenAt(Library.Item item) {

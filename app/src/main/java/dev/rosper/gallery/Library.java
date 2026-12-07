@@ -212,25 +212,33 @@ final class Library {
     "document_id", "_display_name", "mime_type", "_size", "last_modified"
   };
 
+  record TrashLoad(List<Stack> stacks, boolean complete) {}
+
+  private record MediaRead(List<Item> items, boolean ok) {}
+
   static List<Stack> trashed(Context c) {
-    if (Build.VERSION.SDK_INT < 30) return List.of();
-    var items = readMedia(c, true);
-    if (items.isEmpty()) return List.of();
+    return trashedWithStatus(c).stacks();
+  }
+
+  static TrashLoad trashedWithStatus(Context c) {
+    if (Build.VERSION.SDK_INT < 30) return new TrashLoad(List.of(), true);
+    MediaRead read = readMedia(c, true);
+    if (!read.ok()) return new TrashLoad(List.of(), false);
+    var items = read.items();
+    if (items.isEmpty()) return new TrashLoad(List.of(), true);
     items.sort(TRASH_ORDER);
     List<Stack> stacks = new ArrayList<>(items.size());
     for (int i = 0; i < items.size(); i++) stacks.add(new Stack(List.of(items.get(i)), null));
-    return stacks;
+    return new TrashLoad(stacks, true);
   }
 
-  private static List<Item> readMedia(Context c, boolean trashed) {
+  private static MediaRead readMedia(Context c, boolean trashed) {
     ContentResolver resolver = c.getContentResolver();
     var args = new Bundle();
     args.putString(
         ContentResolver.QUERY_ARG_SQL_SELECTION,
-        trashed
-            ? "media_type IN (1,3) AND is_pending=0"
-            : "(media_type IN (1,3) OR _display_name LIKE '%.jxl' OR _display_name LIKE '%.jpxl')"
-                + " AND is_pending=0");
+        "(media_type IN (1,3) OR _display_name LIKE '%.jxl' OR _display_name LIKE '%.jpxl')"
+            + " AND is_pending=0");
     if (Build.VERSION.SDK_INT >= 30)
       args.putInt(
           MediaStore.QUERY_ARG_MATCH_TRASHED,
@@ -238,9 +246,9 @@ final class Library {
     String[] projection = trashed ? TRASH_COLUMNS : MEDIA_COLUMNS;
     try (Cursor cur =
         resolver.query(MediaStore.Files.getContentUri("external"), projection, args, null)) {
-      if (cur == null) return new ArrayList<>();
+      if (cur == null) return new MediaRead(new ArrayList<>(), false);
       int count = cur.getCount();
-      if (count <= 0) return new ArrayList<>();
+      if (count <= 0) return new MediaRead(new ArrayList<>(), true);
       List<Item> items = new ArrayList<>(count);
       Map<String, Uri[]> collectionsByVolume = new HashMap<>(4);
       Map<String, Map<String, String>> foldersByVolume = new HashMap<>(4);
@@ -252,7 +260,7 @@ final class Library {
       while (cur.moveToNext()) {
         int mediaType = cur.getInt(7);
         boolean video = mediaType == 3;
-        String volume = cur.getString(8);
+        String volume = or(cur.getString(8), "external_primary");
         if (lastCollections == null || !Objects.equals(volume, lastVolume)) {
           lastVolume = volume;
           lastCollections = collectionsByVolume.get(volume);
@@ -309,15 +317,15 @@ final class Library {
                 expires,
                 duration));
       }
-      return items;
-    } catch (SecurityException ignored) {
+      return new MediaRead(items, true);
+    } catch (SecurityException | IllegalArgumentException ignored) {
       /* Individually granted documents remain accessible. */
-      return new ArrayList<>();
+      return new MediaRead(new ArrayList<>(), false);
     }
   }
 
   static List<Stack> load(Context c) throws Exception {
-    List<Item> items = readMedia(c, false);
+    List<Item> items = readMedia(c, false).items();
     SharedPreferences prefs = c.getSharedPreferences("library", 0);
     for (String value : prefs.getStringSet("imports", Collections.emptySet())) {
       try {
@@ -329,18 +337,58 @@ final class Library {
     for (String grant : prefs.getStringSet("folders", Collections.emptySet())) {
       try {
         readTree(c, Uri.parse(grant), items);
-      } catch (SecurityException ignored) {
+      } catch (RuntimeException ignored) {
+        /* Skip unavailable or misbehaving document providers. */
       }
     }
     if (items.size() > 1) {
-      Map<String, HashSet<String>> seen = new HashMap<>();
-      items.removeIf(i -> !seen.computeIfAbsent(i.folder(), k -> new HashSet<>()).add(i.name()));
+      deduplicate(items);
       items.sort(NEWEST_FIRST);
     }
     return groupStacks(items);
   }
 
-  // Mirrors native/src/catalog.rs::stacks without JSON serialization or JNI round-trip.
+  static void deduplicate(List<Item> items) {
+    if (items.size() <= 1) return;
+    Map<String, Map<String, Integer>> seenByFolder = new HashMap<>();
+    Set<Uri> seenUntitled = null;
+    List<Item> unique = new ArrayList<>(items.size());
+    for (int i = 0; i < items.size(); i++) {
+      Item item = items.get(i);
+      if ("Untitled".equals(item.name()) && item.uri() != null) {
+        if (seenUntitled == null) seenUntitled = new HashSet<>();
+        if (seenUntitled.add(item.uri())) unique.add(item);
+        continue;
+      }
+      Map<String, Integer> folderMap =
+          seenByFolder.computeIfAbsent(item.folder(), k -> new HashMap<>());
+      Integer prevIndex = folderMap.get(item.name());
+      if (prevIndex == null) {
+        folderMap.put(item.name(), unique.size());
+        unique.add(item);
+      } else {
+        Item existing = unique.get(prevIndex);
+        if (isGenericMediaFilesUri(existing.uri()) && !isMediaStoreUri(item.uri())) {
+          unique.set(prevIndex, item);
+        }
+      }
+    }
+    if (unique.size() != items.size()) {
+      items.clear();
+      items.addAll(unique);
+    } else {
+      for (int i = 0; i < unique.size(); i++) items.set(i, unique.get(i));
+    }
+  }
+
+  private static boolean isMediaStoreUri(Uri uri) {
+    return uri != null && MediaStore.AUTHORITY.equals(uri.getAuthority());
+  }
+
+  private static boolean isGenericMediaFilesUri(Uri uri) {
+    return isMediaStoreUri(uri) && !isPhotoOrVideoUri(uri);
+  }
+
   static List<Stack> groupStacks(List<Item> items) {
     int n = items.size();
     if (n == 0) return List.of();
@@ -379,6 +427,7 @@ final class Library {
     }
     List<Stack> result = new ArrayList<>(n);
     Map<String, Map<String, ArrayList<Item>>> burstsByFolder = null;
+    boolean coverPromoted = false;
     for (int i = 0; i < n; i++) {
       if (hidden != null && hidden[i]) continue;
       Item item = items.get(i);
@@ -400,6 +449,7 @@ final class Library {
             result.add(new Stack(members, null));
           }
           if (stemEnd >= 6 && name.regionMatches(true, stemEnd - 6, "_cover", 0, 6)) {
+            if (!members.isEmpty()) coverPromoted = true;
             members.add(0, item);
           } else {
             members.add(item);
@@ -409,12 +459,17 @@ final class Library {
       }
       result.add(new Stack(List.of(item), movieIdx >= 0 ? items.get(movieIdx) : null));
     }
+    if (coverPromoted && result.size() > 1) {
+      result.sort(stackComparator(GallerySettings.SORT_NEWEST));
+    }
     return result;
   }
 
   private static int burstPrefixEnd(String name, int stemEnd) {
     for (int i = stemEnd - 5; i > 0; i--) {
       if (name.regionMatches(true, i, "burst", 0, 5)) {
+        char before = name.charAt(i - 1);
+        if (before != '_' && before != '-' && before != '.' && before != ' ') continue;
         int s = i + 5;
         int e = stemEnd;
         while (s < e && (name.charAt(s) == '_' || name.charAt(s) == '-')) s++;
@@ -663,7 +718,7 @@ final class Library {
                 name = or(cur.getString(1), "Untitled"),
                 mime = or(cur.getString(2), "");
             if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
-              dirs.addLast(id);
+              if (!shouldSkipTreeDir(name)) dirs.addLast(id);
               continue;
             }
             if (isTrashedDocument(tree, name)) continue;
@@ -684,10 +739,19 @@ final class Library {
                 new Item(uri, name, mime, dirFolder, modified, cur.getLong(3), modified, video));
           }
         }
-      } catch (SecurityException | IllegalArgumentException | UnsupportedOperationException e) {
+      } catch (RuntimeException e) {
         // Skip this directory; keep scanning the rest of the tree.
       }
     }
+  }
+
+  static boolean shouldSkipTreeDir(String name) {
+    if (name == null || name.isEmpty() || name.charAt(0) != '.') return false;
+    return name.equalsIgnoreCase(".thumbnails")
+        || name.equalsIgnoreCase(".trash")
+        || name.equalsIgnoreCase(".trashed")
+        || name.regionMatches(true, 0, ".trash-", 0, 7)
+        || name.regionMatches(true, 0, ".trashed-", 0, 9);
   }
 
   static String album(Item i) {

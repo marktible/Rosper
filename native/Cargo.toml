@@ -9,8 +9,7 @@ license = "GPL-3.0-only"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-jxl-oxide = { version = "0.12.6", features = ["lcms2"] }
-lcms2 = { version = "6", features = ["static"] }
+jxl-oxide = { version = "0.12.6", features = ["moxcms"] }
 image = { version = "0.25.10", default-features = false, features = ["bmp","dds","exr","ff","gif","hdr","ico","jpeg","png","pnm","qoi","tga","tiff","webp"] }
 half = "2"
 jni = "0.21"

@@ -45,6 +45,4 @@ final class Native {
   static native void close(long id);
 
   static native void exportJpeg(long id, int fd) throws IOException;
-
-  static native String group(String rows) throws IOException;
 }

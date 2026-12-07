@@ -1381,15 +1381,20 @@ public final class MainActivity extends AppCompatActivity {
         shown.add(stack);
       }
       boolean isTrashPage = destination == Destination.TRASH;
-      if (!isTrashPage && !albums && settings.photoSort() != GallerySettings.SORT_NEWEST) {
-        shown.sort(Library.stackComparator(settings.photoSort()));
+      if (!isTrashPage && !albums) {
+        int sortMode = settings.photoSort();
+        if (sortMode != GallerySettings.SORT_NEWEST || destination == Destination.FAVORITES) {
+          shown.sort(Library.stackComparator(sortMode));
+        }
       }
       for (int i = 0; i < shown.size(); i++) {
         for (var member : shown.get(i).members()) positions.putIfAbsent(member.uri(), i);
       }
       visible = shown;
       Timeline.TrashBanner banner =
-          isTrashPage && !shown.isEmpty() ? buildTrashBanner(shown) : null;
+          isTrashPage && !shown.isEmpty()
+              ? buildTrashBanner(shown.size() == trashed.size() ? trashSummary : null, shown)
+              : null;
       total = timeline.show(shown, albums, isTrashPage, banner);
       int emptyVis = total == 0 ? View.VISIBLE : View.GONE;
       boolean emptyAppearing = emptyVis == View.VISIBLE && empty.getVisibility() != View.VISIBLE;
@@ -1704,8 +1709,11 @@ public final class MainActivity extends AppCompatActivity {
           try {
             if (token != generation) return;
             List<Library.Stack> result = Library.load(this);
-            List<Library.Stack> trash = Library.trashed(this);
-            TrashRetention.SyncResult seenSync = retention.syncBackground(trash);
+            Library.TrashLoad trashLoad = Library.trashedWithStatus(this);
+            if (token != generation) return;
+            List<Library.Stack> trash = trashLoad.stacks();
+            TrashRetention.SyncResult seenSync =
+                retention.syncBackground(trash, trashLoad.complete());
             main.post(
                 () -> {
                   if (isDestroyed() || token != generation) return;
@@ -2263,9 +2271,17 @@ public final class MainActivity extends AppCompatActivity {
     return retention.isUrgent(item, settings.trashDays(), System.currentTimeMillis());
   }
 
-  private Timeline.TrashBanner buildTrashBanner(List<Library.Stack> items) {
+  TrashRetention.Snapshot trashSnapshot() {
+    return retention.snapshot(settings.trashDays(), System.currentTimeMillis());
+  }
+
+  private Timeline.TrashBanner buildTrashBanner(
+      TrashRetention.Summary cachedSummary, List<Library.Stack> items) {
     long now = System.currentTimeMillis();
-    TrashRetention.Summary summary = retention.summarize(items, settings.trashDays(), now);
+    TrashRetention.Summary summary =
+        cachedSummary != null
+            ? cachedSummary
+            : retention.summarize(items, settings.trashDays(), now);
     int count = summary.totalStacks();
     String size = Formatter.formatShortFileSize(this, summary.totalBytes());
     String titleText = count + (count == 1 ? " item · " : " items · ") + size + " in Trash";
