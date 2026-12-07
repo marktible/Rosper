@@ -51,3 +51,28 @@ Tracks every engineering, UX, and architectural cycle—including what changed, 
 - `cargo test`: 29 passed, 0 failed; `cargo clippy --all-targets -- -D warnings`: 0 warnings.
 - `./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest`: BUILD SUCCESSFUL (43 JVM unit tests pass, including new `RawPreviewTest` and `ImagesTest`; 0 code/manifest lint warnings).
 
+---
+
+## Cycle 3 — Viewer Caching, Instant Swiping, Audio/Video Lifecycle, Zoom & Gesture Polish
+
+### What changed & why
+1. **Viewer-ready neighbor preloading & realistic cache budget** ([Viewer.java](app/src/main/java/dev/rosper/gallery/Viewer.java)):
+   - Raised `nearby` LRU budget from `min(32 MB, maxMemory / 10)` to `min(96 MB, maxMemory / 6)` with a 45% per-entry cap so 12MP HDR `RGBA_F16` and 4K photos are actually cached instead of silently rejected.
+   - Upgraded `warm()` to decode neighbors at viewer resolution (`scaleForViewer`) with real source dimensions, gainmap detection, and matching HDR/display mode for JXLs (`fullRes = true` for static non-JXL photos), making swiping between photos instant without redundant re-decodes.
+   - Fixed the `warm()` vs `show()` race (never overwriting a `fullRes` entry with a lower-res preview; removing `activeSpinner` if `warm()` delivers pixels first), persisted `motionPhoto` probe results in a bounded `motionPhotoCache` independent of bitmap eviction, and immediately released non-JXL Rust fallback `Images.Session` pixel buffers after uploading the `Bitmap`.
+   - Moved `loadDetail()` onto a dedicated `detailExecutor` so swiping to the next photo never stalls behind an in-flight region decode.
+2. **Audio/video lifecycle & playback polish** ([Viewer.java](app/src/main/java/dev/rosper/gallery/Viewer.java), [BurstStrip.java](app/src/main/java/dev/rosper/gallery/BurstStrip.java)):
+   - Stopped muted videos from stealing audio focus (`setAudioAttributes(DEFAULT, !videoMuted)`, updated dynamically on mute/unmute), enabled `setHandleAudioBecomingNoisy(true)` so disconnecting headphones pauses playback, and kept the screen awake while actively playing (`view.setKeepScreenOn(isPlaying)`).
+   - Switched window color mode to `COLOR_MODE_HDR` only for actual HDR video tracks (instead of forcing HDR mode for every SDR video), preserved playback speed across HDR toggles, auto-revealed controls when non-looping videos finish, paused playback while speed/details dialogs are open (tracking and dismissing active dialogs on `close()`), fixed `chooseSpeed()` float comparison, fixed `updatePaused()` autoplay when `play()` runs while paused, cleared stale `pendingSeekMs`/`pendingPlayWhenReady` when opening non-video items, increased `VIDEO_FRAME_TIMEOUT_MS` from 48 ms to 150 ms, and cancelled pending `BurstStrip` thumbnail futures in `close()`.
+   - Added `Animatable2.AnimationCallback` for `AnimatedImageDrawable` so finite GIF/WebP loops update the play/replay control accurately.
+3. **Zoom, rotation, gesture & transition fixes** ([SwipeStage.java](app/src/main/java/dev/rosper/gallery/SwipeStage.java), [MediaGestures.java](app/src/main/java/dev/rosper/gallery/MediaGestures.java), [ZoomImage.java](app/src/main/java/dev/rosper/gallery/ZoomImage.java), [ZoomVideo.java](app/src/main/java/dev/rosper/gallery/ZoomVideo.java), [TileTransition.java](app/src/main/java/dev/rosper/gallery/TileTransition.java)):
+   - Enabled smooth one-handed quick-scale zoom (double-tap and drag) in `MediaGestures` with clean `ACTION_UP` double-tap handoff and fixed post-pinch fling momentum after lifting one finger.
+   - Fixed `SwipeStage` `ACTION_POINTER_DOWN` mid-drag touch corruption (`swallowUntilUp`) and stale `scaleX`/`scaleY` reset in `move(0, 0)`, plus smoothly animated `cancelBackPreview()` backdrop/chrome restoration alongside stage scale.
+   - Enabled crisp high-res detail decoding on rotated photos (`viewRotation != 0`) in `ZoomImage`, cleared stale detail tiles on `onSizeChanged()` and `selectChannel()`, guarded null drawable in `imageBounds()`, and cancelled active gestures during zoomed `upgrade()`.
+   - Added `onSizeChanged` zoom reset and tactile rubber-band `overscale()` to `ZoomVideo`.
+   - Clipped `TileTransition`'s `saveLayerAlpha` rect to viewport bounds (avoiding huge HWUI layer allocations on off-screen zoomed exits) and ignored extra fingers during single-finger mid-open drag.
+
+### Verification
+- `./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest`: BUILD SUCCESSFUL (43 JVM unit tests pass, 0 code/manifest/resource lint warnings).
+
+

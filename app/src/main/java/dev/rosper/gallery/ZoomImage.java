@@ -67,6 +67,10 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
 
   void imageBounds(RectF bounds) {
     Drawable photo = getDrawable();
+    if (photo == null) {
+      bounds.setEmpty();
+      return;
+    }
     bounds.set(0, 0, photo.getIntrinsicWidth(), photo.getIntrinsicHeight());
     transform.mapRect(bounds);
   }
@@ -174,6 +178,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
       return;
     }
     stopRotation(true);
+    gestures.cancel();
     if (!transform.invert(inverseTransform)) {
       display(d, true);
       return;
@@ -255,12 +260,12 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
 
   RectF viewport() {
     Drawable d = getDrawable();
-    if (!isZoomed() || d == null || viewRotation != 0) return null;
+    if (!isZoomed() || d == null) return null;
     if (!transform.invert(inverseTransform)) return null;
     dstBounds.set(0, 0, getWidth(), getHeight());
     inverseTransform.mapRect(dstBounds);
     int w = d.getIntrinsicWidth(), h = d.getIntrinsicHeight();
-    if (!dstBounds.intersect(0, 0, w, h)) return null;
+    if (w <= 0 || h <= 0 || !dstBounds.intersect(0, 0, w, h)) return null;
     return new RectF(
         dstBounds.left / w, dstBounds.top / h, dstBounds.right / w, dstBounds.bottom / h);
   }
@@ -286,13 +291,39 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
   @Override
   protected void onDraw(Canvas canvas) {
     Drawable d = getDrawable();
-    if (detail == null || d == null || !isZoomed() || viewRotation != 0) {
+    if (detail == null || d == null || !isZoomed()) {
       super.onDraw(canvas);
       if (fadingPreview != null && !fadingPreview.isRecycled())
         canvas.drawBitmap(fadingPreview, null, previewBounds, previewPaint);
       return;
     }
     float w = d.getIntrinsicWidth(), h = d.getIntrinsicHeight();
+    if (viewRotation != 0) {
+      srcBounds.set(
+          detailBounds.left * w,
+          detailBounds.top * h,
+          detailBounds.right * w,
+          detailBounds.bottom * h);
+      if (detailOpaque) {
+        super.onDraw(canvas);
+        int save = canvas.save();
+        canvas.concat(transform);
+        canvas.drawBitmap(detail, null, srcBounds, detailPaint);
+        canvas.restoreToCount(save);
+      } else {
+        int save = canvas.save();
+        drawBounds.set(srcBounds);
+        transform.mapRect(drawBounds);
+        canvas.clipOutRect(drawBounds);
+        super.onDraw(canvas);
+        canvas.restoreToCount(save);
+        int rotSave = canvas.save();
+        canvas.concat(transform);
+        canvas.drawBitmap(detail, null, srcBounds, detailPaint);
+        canvas.restoreToCount(rotSave);
+      }
+      return;
+    }
     RectF r = drawBounds;
     r.set(
         detailBounds.left * w,
@@ -325,7 +356,9 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     stopRotation(false);
     gestures.cancel();
     endPreviewFade();
+    clearDetail();
     fit();
+    if (onViewportChanged != null) onViewportChanged.run();
   }
 
   private void fit() {

@@ -73,6 +73,31 @@ final class ZoomVideo extends View implements MediaGestures.Viewport {
   }
 
   @Override
+  public void overscale(float factor, float pivotX, float pivotY) {
+    if (factor == 1f) {
+      content.setScaleX(1f);
+      content.setScaleY(1f);
+    } else {
+      content.setPivotX(pivotX - content.getLeft());
+      content.setPivotY(pivotY - content.getTop());
+      content.setScaleX(factor);
+      content.setScaleY(factor);
+    }
+  }
+
+  @Override
+  protected void onSizeChanged(int w, int h, int oldW, int oldH) {
+    super.onSizeChanged(w, h, oldW, oldH);
+    if (oldW > 0 && oldH > 0 && (w != oldW || h != oldH)) {
+      gestures.cancel();
+      zoom = 1f;
+      offsetX = 0f;
+      offsetY = 0f;
+      apply();
+    }
+  }
+
+  @Override
   public boolean pan(float dx, float dy) {
     float x = offsetX, y = offsetY;
     offsetX += dx;

@@ -37,9 +37,9 @@ final class MediaGestures {
   private final Runnable flingTick = this::stepFling;
   private final Runnable zoomTick = this::stepZoom;
   private final Runnable bounceTick = this::stepBounce;
-  private boolean pinchGesture, flinging, zooming, bouncing;
+  private boolean pinchGesture, quickScaled, flinging, zooming, bouncing;
   private int lastFlingX, lastFlingY, zoomDurationMs;
-  private long zoomStartMs, bounceStartMs;
+  private long zoomStartMs, bounceStartMs, pinchEndedAtMs;
   private float focusX, focusY, rawPinchZoom = 1f, overscale = 1f;
   private float bounceFrom = 1f, bouncePivotX, bouncePivotY;
   private float zoomStart, zoomTarget, zoomRatio, zoomFocusX, zoomFocusY;
@@ -55,7 +55,8 @@ final class MediaGestures {
             new ScaleGestureDetector.SimpleOnScaleGestureListener() {
               @Override
               public boolean onScaleBegin(ScaleGestureDetector d) {
-                cancelBounce(true);
+                cancel();
+                quickScaled = true;
                 focusX = d.getFocusX();
                 focusY = d.getFocusY();
                 rawPinchZoom = viewport.zoom();
@@ -91,7 +92,7 @@ final class MediaGestures {
                 if (Math.abs(overscale - 1f) > .001f) startBounce();
               }
             });
-    pinch.setQuickScaleEnabled(false);
+    pinch.setQuickScaleEnabled(true);
     gestures =
         new GestureDetector(
             activity,
@@ -107,15 +108,22 @@ final class MediaGestures {
               }
 
               @Override
-              public boolean onDoubleTap(MotionEvent e) {
-                float target = 1f;
-                if (!isZoomed()) {
-                  // Double tap should always fill the screen. A fixed 2.5x leaves
-                  // letterboxing on panoramas and unusually shaped photos.
-                  target = Math.max(settings.zoom(), viewport.coverZoom());
+              public boolean onDoubleTapEvent(MotionEvent e) {
+                if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                  quickScaled = false;
+                  return true;
                 }
-                animateZoom(target, e.getX(), e.getY());
-                return true;
+                if (e.getActionMasked() == MotionEvent.ACTION_UP && !quickScaled) {
+                  float target = 1f;
+                  if (!isZoomed()) {
+                    // Double tap should always fill the screen. A fixed 2.5x leaves
+                    // letterboxing on panoramas and unusually shaped photos.
+                    target = Math.max(settings.zoom(), viewport.coverZoom());
+                  }
+                  animateZoom(target, e.getX(), e.getY());
+                  return true;
+                }
+                return false;
               }
 
               @Override
@@ -126,7 +134,11 @@ final class MediaGestures {
 
               @Override
               public boolean onFling(MotionEvent a, MotionEvent b, float vx, float vy) {
-                if (!isZoomed() || pinchGesture) return false;
+                if (!isZoomed()
+                    || pinchGesture
+                    || AnimationUtils.currentAnimationTimeMillis() - pinchEndedAtMs < 120L) {
+                  return false;
+                }
                 fling(vx, vy);
                 return true;
               }
@@ -142,6 +154,9 @@ final class MediaGestures {
     if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
       cancel();
       pinchGesture = action == MotionEvent.ACTION_POINTER_DOWN;
+    } else if (action == MotionEvent.ACTION_POINTER_UP && e.getPointerCount() <= 2) {
+      pinchGesture = false;
+      pinchEndedAtMs = AnimationUtils.currentAnimationTimeMillis();
     }
     pinch.onTouchEvent(e);
     gestures.onTouchEvent(e);

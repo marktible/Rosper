@@ -168,6 +168,16 @@ final class BurstStrip extends RecyclerView.Adapter<BurstStrip.Frame> {
             });
   }
 
+  void cancelPending() {
+    for (int i = 0; i < view.getChildCount(); i++) {
+      if (view.getChildViewHolder(view.getChildAt(i)) instanceof Frame h) {
+        h.token++;
+        activity.images.cancel(h.job);
+        h.job = null;
+      }
+    }
+  }
+
   public void onViewRecycled(Frame h) {
     h.token++;
     h.item = null;

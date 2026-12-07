@@ -386,10 +386,15 @@ final class TileTransition extends View {
     }
     int saved = -1;
     if (needClip || exitMedia != null || mediaAlpha < .995f) {
-      saved =
-          mediaAlpha < .995f
-              ? canvas.saveLayerAlpha(bounds, Math.round(255f * mediaAlpha))
-              : canvas.save();
+      if (mediaAlpha < .995f) {
+        shadowBounds.set(bounds);
+        if (!shadowBounds.intersect(0f, 0f, getWidth(), getHeight())) {
+          return;
+        }
+        saved = canvas.saveLayerAlpha(shadowBounds, Math.round(255f * mediaAlpha));
+      } else {
+        saved = canvas.save();
+      }
       if (needClip) canvas.clipRect(activeClip);
     }
     if (exitMedia != null) {
@@ -564,7 +569,6 @@ final class TileTransition extends View {
         break;
       case MotionEvent.ACTION_UP:
       case MotionEvent.ACTION_CANCEL:
-      case MotionEvent.ACTION_POINTER_DOWN:
         if (!tracking) break;
         float vx = 0f, vy = 0f;
         if (velocityTracker != null) {

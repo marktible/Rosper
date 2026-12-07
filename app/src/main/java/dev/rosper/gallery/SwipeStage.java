@@ -66,7 +66,8 @@ final class SwipeStage extends FrameLayout {
       caughtSettle,
       resettingFromBegin,
       settling,
-      dismissDrag;
+      dismissDrag,
+      swallowUntilUp;
   private long settleStartMs;
   private float settleToX, settleDx0, settleVx0, settleOmegaX;
   private float settleDy0, settleVy0, settleOmegaY;
@@ -231,8 +232,14 @@ final class SwipeStage extends FrameLayout {
       content.setScaleY(scale);
       updateDismissOutline(progress);
       if (dismissProgress != null) dismissProgress.accept(progress);
-    } else if (y == 0f && (dismissCornerRadius != 0f || content.getClipToOutline())) {
-      updateDismissOutline(0f);
+    } else if (y == 0f) {
+      if (content.getScaleX() != 1f || content.getScaleY() != 1f) {
+        content.setScaleX(1f);
+        content.setScaleY(1f);
+      }
+      if (dismissCornerRadius != 0f || content.getClipToOutline()) {
+        updateDismissOutline(0f);
+      }
     }
     int direction = direction(x);
     boolean show = !dismissDrag && x != 0f && canPage(direction) && neighborPreview != null;
@@ -272,6 +279,7 @@ final class SwipeStage extends FrameLayout {
     }
     if (y == 0f && x == 0f) dismissDrag = false;
     caughtSettle = wasSettling || x != 0f || y != 0f;
+    swallowUntilUp = false;
     axis = 0;
     activePointerId = e.getPointerId(0);
     startX = e.getX();
@@ -292,10 +300,18 @@ final class SwipeStage extends FrameLayout {
   public boolean dispatchTouchEvent(MotionEvent e) {
     int action = e.getActionMasked();
     if (action == MotionEvent.ACTION_DOWN) begin(e);
+    if (swallowUntilUp) {
+      if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+        swallowUntilUp = false;
+        activePointerId = MotionEvent.INVALID_POINTER_ID;
+      }
+      return true;
+    }
     if (velocity != null) velocity.addMovement(e);
     if (action == MotionEvent.ACTION_POINTER_DOWN) {
       blocked = true;
       if (axis != 0) {
+        swallowUntilUp = true;
         settle(0, 0f, 0f);
         return true;
       }

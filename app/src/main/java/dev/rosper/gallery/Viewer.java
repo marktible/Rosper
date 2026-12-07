@@ -43,7 +43,7 @@ import org.json.*;
 @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
 final class Viewer {
   private static final float[] VIDEO_SPEEDS = {.25f, .5f, .75f, 1f, 1.25f, 1.5f, 1.75f, 2f};
-  private static final int VIDEO_FRAME_TIMEOUT_MS = 48;
+  private static final int VIDEO_FRAME_TIMEOUT_MS = 150;
   private static final int VIDEO_FRAME_MAX_EDGE = 1440;
   private static final int ANIM_BUFFERS = 3;
 
@@ -81,11 +81,22 @@ final class Viewer {
   private final ExecutorService preloader =
       Executors.newSingleThreadExecutor(
           threadFactory("rosper-preload", android.os.Process.THREAD_PRIORITY_BACKGROUND));
+  private final ExecutorService detailExecutor =
+      Executors.newSingleThreadExecutor(
+          threadFactory("rosper-detail", android.os.Process.THREAD_PRIORITY_BACKGROUND));
   private final ThreadPoolExecutor metadata;
   private final Map<Library.Item, Future<?>> pendingPreloads = new HashMap<>();
+  private final Map<Library.Item, Boolean> motionPhotoCache =
+      Collections.synchronizedMap(
+          new LinkedHashMap<>(64, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<Library.Item, Boolean> eldest) {
+              return size() > 64;
+            }
+          });
   private final android.util.LruCache<Library.Item, CachedEntry> nearby =
       new android.util.LruCache<>(
-          (int) Math.min(32L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 10)) {
+          (int) Math.min(96L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 6)) {
         @Override
         protected int sizeOf(Library.Item key, CachedEntry entry) {
           return Math.max(1, entry.bitmap.getAllocationByteCount());
@@ -125,6 +136,11 @@ final class Viewer {
   private SurfaceHolder.Callback surfaceHdrCallback;
   private long pendingSeekMs = -1L;
   private Boolean pendingPlayWhenReady;
+  private float pendingPlaybackSpeed = 1f;
+  private android.app.Dialog activeDialog;
+  private ProgressBar activeSpinner;
+  private ValueAnimator backCancelAnim;
+  private Animatable2.AnimationCallback animatedCallback;
   private androidx.core.graphics.Insets safeArea = androidx.core.graphics.Insets.NONE;
   private ZoomVideo videoZoom;
   private PlayerView video;
@@ -167,7 +183,19 @@ final class Viewer {
         public void onRenderedFirstFrame() {
           if (video == null) return;
           firstVideoFrame = true;
+          updateVideoHdrColorMode();
           revealVideoFrame();
+        }
+
+        @Override
+        public void onTracksChanged(Tracks tracks) {
+          if (video == null) return;
+          updateVideoHdrColorMode();
+        }
+
+        @Override
+        public void onIsPlayingChanged(boolean isPlaying) {
+          if (video != null && !closed) view.setKeepScreenOn(isPlaying);
         }
 
         @Override
@@ -177,7 +205,12 @@ final class Viewer {
 
         @Override
         public void onPlaybackStateChanged(int state) {
-          if (video != null && state == Player.STATE_ENDED && motionPlaying && !closing) show();
+          if (video == null || state != Player.STATE_ENDED || closing) return;
+          if (motionPlaying) {
+            show();
+          } else if (!videoLooping && !showChrome) {
+            toggleChrome();
+          }
         }
       };
   private Images.Session session;
@@ -528,6 +561,7 @@ final class Viewer {
     if (opening || closing || closed || transition != null || swipe.moving()) return;
     boolean zoomed = videoZoom != null ? videoZoom.isZoomed() : image.isZoomed();
     if (zoomed) return;
+    cancelBackRestoreAnim();
     float clamped = Math.max(0f, Math.min(1f, progress));
     if (!backPreviewing) {
       backPreviewing = true;
@@ -543,28 +577,55 @@ final class Viewer {
     transitionChrome((1f - clamped) * (1f - clamped));
   }
 
+  private void cancelBackRestoreAnim() {
+    if (backCancelAnim == null) return;
+    backCancelAnim.removeAllListeners();
+    backCancelAnim.cancel();
+    backCancelAnim = null;
+  }
+
   void cancelBackPreview() {
     if (!backPreviewing) return;
     backPreviewing = false;
-    setChromeHardwareLayer(false);
-    a.showLibraryBehindViewer(false);
+    cancelBackRestoreAnim();
     int dur = a.settings.duration(180);
+    float startScale = stage.getScaleX();
+    float startBg = backdrop.getAlpha() / 255f;
+    float startChrome = bar.getAlpha();
+    float endChrome = showChrome ? 1f : 0f;
     if (dur == 0) {
+      setChromeHardwareLayer(false);
+      a.showLibraryBehindViewer(false);
       stage.setScaleX(1f);
       stage.setScaleY(1f);
       backdrop.setAlpha(255);
-      transitionChrome(showChrome ? 1f : 0f);
+      transitionChrome(endChrome);
       return;
     }
-    stage
-        .animate()
-        .scaleX(1f)
-        .scaleY(1f)
-        .setDuration(dur)
-        .setInterpolator(Motion.EMPHASIZED_DECELERATE)
-        .start();
-    backdrop.setAlpha(255);
-    transitionChrome(showChrome ? 1f : 0f);
+    ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
+    anim.setDuration(dur);
+    anim.setInterpolator(Motion.EMPHASIZED_DECELERATE);
+    anim.addUpdateListener(
+        v -> {
+          float f = (float) v.getAnimatedValue();
+          float s = startScale + (1f - startScale) * f;
+          stage.setScaleX(s);
+          stage.setScaleY(s);
+          backdrop.setAlpha(Math.round(255 * (startBg + (1f - startBg) * f)));
+          transitionChrome(startChrome + (endChrome - startChrome) * f);
+        });
+    anim.addListener(
+        new AnimatorListenerAdapter() {
+          @Override
+          public void onAnimationEnd(Animator animation) {
+            if (backCancelAnim != anim) return;
+            backCancelAnim = null;
+            setChromeHardwareLayer(false);
+            if (!closing && !closed && !dismissing) a.showLibraryBehindViewer(false);
+          }
+        });
+    backCancelAnim = anim;
+    anim.start();
   }
 
   private boolean isAnimatedImage() {
@@ -575,14 +636,16 @@ final class Viewer {
   private void toggleImageAnimation() {
     if (!isAnimatedImage()) return;
     if (animationFinished) {
-      // Restart so the next frame presented is frame 0 and the loop count begins afresh.
       userPausedAnimation = false;
       animationFinished = false;
-      frame = Math.max(0, info.optInt("frames", 1) - 1);
-      loops = -1;
-      nextFrameDeadline = 0L;
-      animationEpoch++;
-      cancelPendingFrame();
+      if (session != null && info != null) {
+        // Restart so the next frame presented is frame 0 and the loop count begins afresh.
+        frame = Math.max(0, info.optInt("frames", 1) - 1);
+        loops = -1;
+        nextFrameDeadline = 0L;
+        animationEpoch++;
+        cancelPendingFrame();
+      }
       startImageAnimation();
       controls();
       return;
@@ -646,11 +709,13 @@ final class Viewer {
       if (playerHdrDisabled != a.settings.hdrDisabled()) {
         long pos = videoPositionMs();
         boolean wasPlaying = videoPlaying();
+        float prevSpeed = player.getPlaybackParameters().speed;
         boolean wasMotion = motionPlaying;
         Library.Item media =
             wasMotion ? (stack.motion() == null ? item() : stack.motion()) : item();
         boolean embeddedFile = wasMotion && embedded && stack.motion() == null;
         releasePlayer();
+        pendingPlaybackSpeed = prevSpeed;
         restoreVideoState(pos, wasPlaying);
         play(media, embeddedFile);
       }
@@ -683,7 +748,10 @@ final class Viewer {
 
   private void toggleMute() {
     videoMuted = !videoMuted;
-    if (player != null) player.setVolume(videoMuted ? 0f : 1f);
+    if (player != null) {
+      player.setVolume(videoMuted ? 0f : 1f);
+      player.setAudioAttributes(AudioAttributes.DEFAULT, !videoMuted);
+    }
     a.haptic(muteButton, HapticFeedbackConstants.CLOCK_TICK);
     updateAudioControls();
   }
@@ -737,26 +805,48 @@ final class Viewer {
     label.setContentDescription(a.getString(R.string.video_speed_description, value));
   }
 
+  private void trackDialog(android.app.Dialog dialog) {
+    dismissActiveDialog();
+    activeDialog = dialog;
+    setDialogPaused(true);
+    dialog.setOnDismissListener(
+        d -> {
+          if (activeDialog == dialog) activeDialog = null;
+          setDialogPaused(false);
+        });
+  }
+
+  private void dismissActiveDialog() {
+    if (activeDialog == null) return;
+    android.app.Dialog d = activeDialog;
+    activeDialog = null;
+    if (d.isShowing()) d.dismiss();
+  }
+
   private void chooseSpeed() {
     ExoPlayer active = player;
     if (active == null || video == null) return;
     String[] labels = new String[VIDEO_SPEEDS.length];
     int selected = -1;
+    float currentSpeed = active.getPlaybackParameters().speed;
     for (int i = 0; i < VIDEO_SPEEDS.length; i++) {
       labels[i] = formatSpeed(VIDEO_SPEEDS[i]);
-      if (active.getPlaybackParameters().speed == VIDEO_SPEEDS[i]) selected = i;
+      if (Math.abs(currentSpeed - VIDEO_SPEEDS[i]) < 0.01f) selected = i;
     }
-    new MaterialAlertDialogBuilder(a)
-        .setTitle(R.string.video_speed)
-        .setSingleChoiceItems(
-            labels,
-            selected,
-            (dialog, position) -> {
-              if (player == active && video != null)
-                active.setPlaybackSpeed(VIDEO_SPEEDS[position]);
-              dialog.dismiss();
-            })
-        .show();
+    var dialog =
+        new MaterialAlertDialogBuilder(a)
+            .setTitle(R.string.video_speed)
+            .setSingleChoiceItems(
+                labels,
+                selected,
+                (d, position) -> {
+                  if (player == active && video != null)
+                    active.setPlaybackSpeed(VIDEO_SPEEDS[position]);
+                  d.dismiss();
+                })
+            .create();
+    trackDialog(dialog);
+    dialog.show();
   }
 
   Library.Stack currentStack() {
@@ -848,14 +938,8 @@ final class Viewer {
     swipe.stopMotion();
     image.stopMotion();
     if (videoZoom != null) videoZoom.stopMotion();
+    cancelBackRestoreAnim();
     stage.animate().cancel();
-    if (exit != null) {
-      exit.removeAllListeners();
-      exit.cancel();
-      exit = null;
-      setChromeHardwareLayer(false);
-      setSwipeHardwareLayer(false);
-    }
     detailRequest++;
     detailScheduled = false;
     main.removeCallbacks(loadDetail);
@@ -950,6 +1034,19 @@ final class Viewer {
     old.close();
   }
 
+  private int currentDisplayMode(int hdrMode) {
+    boolean wide = a.getResources().getConfiguration().isScreenWideColorGamut();
+    boolean hdr =
+        hdrMode != GallerySettings.HDR_OFF
+            && a.getWindowManager().getDefaultDisplay().isHdr()
+            && Build.VERSION.SDK_INT >= 34;
+    return hdr ? 2 : wide ? 1 : 3;
+  }
+
+  private int maxNearbyEntryBytes() {
+    return (int) (nearby.maxSize() * 0.45f);
+  }
+
   private void warm(Library.Item candidate) {
     if (closed || preloader.isShutdown() || candidate == null || nearby.get(candidate) != null)
       return;
@@ -960,35 +1057,57 @@ final class Viewer {
       if (job != null) pendingPreloads.put(candidate, job);
       return;
     }
+    var metrics = a.getResources().getDisplayMetrics();
+    int viewportWidth = swipe.getWidth() > 0 ? swipe.getWidth() : metrics.widthPixels;
+    int viewportHeight = swipe.getHeight() > 0 ? swipe.getHeight() : metrics.heightPixels;
+    int edge = Math.min(4096, Math.round(1.35f * Math.max(viewportWidth, viewportHeight)));
+    int hdrModeSnapshot = a.settings.hdrMode();
+    float hdrCapSnapshot = a.settings.hdrHeadroomCap();
+    int display = currentDisplayMode(hdrModeSnapshot);
     pendingPreloads.put(
         candidate,
         preloader.submit(
             () -> {
               if (closed || !isNearbyOrCurrent(candidate) || nearby.get(candidate) != null) return;
               try {
-                int edge =
-                    Math.min(
-                        1600,
-                        Math.max(
-                            a.getResources().getDisplayMetrics().heightPixels,
-                            a.getResources().getDisplayMetrics().widthPixels));
-                Bitmap b;
+                Bitmap b = null;
+                boolean fullRes = false;
+                int srcW = 0, srcH = 0;
                 if (candidate.jxl()) {
-                  try (Images.Session preview = new Images.Session(a, candidate, edge, 0)) {
+                  try (Images.Session preview = new Images.Session(a, candidate, edge, display)) {
                     b = preview.render(0);
+                    srcW = preview.info.optInt("width");
+                    srcH = preview.info.optInt("height");
                   }
                 } else {
-                  b =
-                      ImageDecoder.decodeBitmap(
+                  int[] dims = new int[2];
+                  Drawable decoded =
+                      ImageDecoder.decodeDrawable(
                           Images.source(a, candidate),
-                          (dec, im, src) -> Images.scale(dec, im.getSize(), edge));
-                }
-                if (!closed && b != null && b.getAllocationByteCount() <= nearby.maxSize() / 2) {
-                  Images.applyHdrCap(b, a.settings.hdrMode(), a.settings.hdrHeadroomCap());
-                  b.prepareToDraw();
-                  if (nearby.get(candidate) == null) {
-                    nearby.put(candidate, new CachedEntry(b, false, 0, 0, false));
+                          (dec, im, src) -> {
+                            dims[0] = im.getSize().getWidth();
+                            dims[1] = im.getSize().getHeight();
+                            Images.scaleForViewer(dec, im.getSize(), viewportWidth, viewportHeight);
+                          });
+                  if (decoded instanceof BitmapDrawable bd) {
+                    b = bd.getBitmap();
+                    srcW = dims[0];
+                    srcH = dims[1];
+                    fullRes = true;
                   }
+                }
+                if (!closed && b != null && b.getAllocationByteCount() <= maxNearbyEntryBytes()) {
+                  Images.applyHdrCap(b, hdrModeSnapshot, hdrCapSnapshot);
+                  boolean hasGainmap = Build.VERSION.SDK_INT >= 34 && b.hasGainmap();
+                  b.prepareToDraw();
+                  CachedEntry entry = new CachedEntry(b, fullRes, srcW, srcH, hasGainmap);
+                  synchronized (nearby) {
+                    CachedEntry prev = nearby.get(candidate);
+                    if (prev == null || (!prev.fullRes && fullRes)) {
+                      nearby.put(candidate, entry);
+                    }
+                  }
+                  Bitmap readyBitmap = b;
                   main.post(
                       () -> {
                         if (!closed
@@ -996,8 +1115,13 @@ final class Viewer {
                             && candidate.equals(item())
                             && drawable == null
                             && !motionPlaying
-                            && image.getParent() == stage)
-                          image.display(new BitmapDrawable(a.getResources(), b), true);
+                            && image.getParent() == stage) {
+                          if (activeSpinner != null) {
+                            stage.removeView(activeSpinner);
+                            activeSpinner = null;
+                          }
+                          image.display(new BitmapDrawable(a.getResources(), readyBitmap), true);
+                        }
                       });
                 }
               } catch (Exception | OutOfMemoryError ignored) {
@@ -1103,6 +1227,7 @@ final class Viewer {
     swipe.stopMotion();
     image.stopMotion();
     if (videoZoom != null) videoZoom.stopMotion();
+    cancelBackRestoreAnim();
     stage.animate().cancel();
     if (exit != null) {
       exit.removeAllListeners();
@@ -1386,8 +1511,8 @@ final class Viewer {
             && (info == null
                 || info.optJSONArray("channels") == null
                 || info.optJSONArray("channels").length() == 0);
-    if (closed || worker.isShutdown()) return;
-    worker.execute(
+    if (closed || detailExecutor.isShutdown()) return;
+    detailExecutor.execute(
         () -> {
           if (task != detailRequest || token != generation) return;
           try {
@@ -1447,6 +1572,7 @@ final class Viewer {
                         || xmp.contains(":MotionPhoto>1<")
                         || xmp.contains(":MicroVideo>1<");
               }
+              motionPhotoCache.put(item, live);
               if (entry != null) entry.motionPhoto = live;
               if (live) {
                 main.post(
@@ -1505,6 +1631,8 @@ final class Viewer {
       play(item, false);
       return;
     }
+    pendingSeekMs = -1L;
+    pendingPlayWhenReady = null;
     if (image.getParent() != stage) stage.addView(image, -1, -1);
     CachedEntry cachedEntry = nearby.get(item);
     if (cachedEntry != null && cachedEntry.fullRes && !item.jxl()) {
@@ -1518,8 +1646,10 @@ final class Viewer {
               ? ActivityInfo.COLOR_MODE_HDR
               : ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT);
       if (!opening || image.getDrawable() == null) image.display(ready, true);
-      if (cachedEntry.motionPhoto != null) {
-        embedded = cachedEntry.motionPhoto;
+      Boolean cachedMotion =
+          cachedEntry.motionPhoto != null ? cachedEntry.motionPhoto : motionPhotoCache.get(item);
+      if (cachedMotion != null) {
+        embedded = cachedMotion;
         if (embedded) controls();
       } else {
         probeMotionPhoto(item, token, cachedEntry);
@@ -1533,6 +1663,7 @@ final class Viewer {
     ProgressBar spinner = null;
     if (cached == null) {
       spinner = new ProgressBar(a);
+      activeSpinner = spinner;
       stage.addView(spinner, new FrameLayout.LayoutParams(a.dp(38), a.dp(38), Gravity.CENTER));
       int fadeIn = a.settings.duration(140);
       if (fadeIn > 0) {
@@ -1551,14 +1682,9 @@ final class Viewer {
     int viewportWidth = swipe.getWidth() > 0 ? swipe.getWidth() : metrics.widthPixels;
     int viewportHeight = swipe.getHeight() > 0 ? swipe.getHeight() : metrics.heightPixels;
     int edge = Math.min(4096, Math.round(1.35f * Math.max(viewportWidth, viewportHeight)));
-    boolean wide = a.getResources().getConfiguration().isScreenWideColorGamut();
     int hdrModeSnapshot = a.settings.hdrMode();
     float hdrCapSnapshot = a.settings.hdrHeadroomCap();
-    boolean hdr =
-        hdrModeSnapshot != GallerySettings.HDR_OFF
-            && a.getWindowManager().getDefaultDisplay().isHdr()
-            && Build.VERSION.SDK_INT >= 34;
-    int display = hdr ? 2 : wide ? 1 : 3;
+    int display = currentDisplayMode(hdrModeSnapshot);
     if (closed || worker.isShutdown()) return;
     worker.execute(
         () -> {
@@ -1624,11 +1750,33 @@ final class Viewer {
                     closeSessionAsync(ready);
                     return;
                   }
-                  session = ready;
-                  if (closing) return;
+                  if (closing) {
+                    closeSessionAsync(ready);
+                    return;
+                  }
                   renderedHdrMode = hdrModeSnapshot;
                   info = ready == null ? null : ready.info;
+                  if (ready != null && !item.jxl()) {
+                    // Non-JXL fallback bitmaps are already uploaded; release Rust pixel buffer now.
+                    closeSessionAsync(ready);
+                    session = null;
+                  } else {
+                    session = ready;
+                  }
                   drawable = result;
+                  if (result instanceof AnimatedImageDrawable aid) {
+                    animatedCallback =
+                        new Animatable2.AnimationCallback() {
+                          @Override
+                          public void onAnimationEnd(Drawable d) {
+                            if (drawable == d && !userPausedAnimation && !paused && !closing) {
+                              animationFinished = true;
+                              controls();
+                            }
+                          }
+                        };
+                    aid.registerAnimationCallback(animatedCallback);
+                  }
                   sourceWidth = info != null ? info.optInt("width") : dimensions[0];
                   sourceHeight = info != null ? info.optInt("height") : dimensions[1];
                   image.sourceSize(sourceWidth, sourceHeight);
@@ -1638,12 +1786,14 @@ final class Viewer {
                           && b.getBitmap().hasGainmap();
                   CachedEntry storedEntry = null;
                   if (result instanceof BitmapDrawable still
-                      && still.getBitmap().getAllocationByteCount() <= nearby.maxSize() / 2) {
+                      && still.getBitmap().getAllocationByteCount() <= maxNearbyEntryBytes()) {
                     boolean cacheFullRes = !item.jxl() && ready == null && !usingRawPreview;
                     storedEntry =
                         new CachedEntry(
                             still.getBitmap(), cacheFullRes, sourceWidth, sourceHeight, hasGainmap);
-                    nearby.put(item, storedEntry);
+                    synchronized (nearby) {
+                      nearby.put(item, storedEntry);
+                    }
                   }
                   if (usingRawPreview && !a.inTrash())
                     caption.setText(a.getString(R.string.embedded_raw_preview));
@@ -1653,11 +1803,21 @@ final class Viewer {
                       needsHdr
                           ? ActivityInfo.COLOR_MODE_HDR
                           : ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT);
-                  if (loadingSpinner != null) stage.removeView(loadingSpinner);
+                  if (loadingSpinner != null) {
+                    stage.removeView(loadingSpinner);
+                    if (activeSpinner == loadingSpinner) activeSpinner = null;
+                  }
                   if (!opening || image.getDrawable() == null) image.upgrade(result);
                   if (!opening) startImageAnimation();
                   if (isAnimatedImage()) controls();
-                  probeMotionPhoto(item, token, storedEntry);
+                  Boolean cachedMotion = motionPhotoCache.get(item);
+                  if (cachedMotion != null) {
+                    if (storedEntry != null) storedEntry.motionPhoto = cachedMotion;
+                    embedded = cachedMotion;
+                    if (embedded) controls();
+                  } else {
+                    probeMotionPhoto(item, token, storedEntry);
+                  }
                 });
           } catch (Exception | OutOfMemoryError e) {
             if (decoder != null) decoder.close();
@@ -1845,7 +2005,7 @@ final class Viewer {
             : image.getDrawable() instanceof BitmapDrawable still ? still.getBitmap() : null;
     clearStage(false);
     motionPlaying = !item().video();
-    updateColorMode(ActivityInfo.COLOR_MODE_HDR);
+    updateColorMode(ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT);
     video = (PlayerView) a.getLayoutInflater().inflate(R.layout.video_player, stage, false);
     video.setShutterBackgroundColor(viewerSurfaceColor);
     video.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
@@ -1931,12 +2091,15 @@ final class Viewer {
           new ExoPlayer.Builder(a, renderers)
               .setSeekBackIncrementMs(10_000)
               .setSeekForwardIncrementMs(10_000)
+              .setHandleAudioBecomingNoisy(true)
               .build();
-      player.setAudioAttributes(AudioAttributes.DEFAULT, true);
+      player.setAudioAttributes(AudioAttributes.DEFAULT, !videoMuted);
       player.addListener(playerListener);
     } else {
-      player.setPlaybackSpeed(1f);
+      player.setAudioAttributes(AudioAttributes.DEFAULT, !videoMuted);
     }
+    player.setPlaybackSpeed(pendingPlaybackSpeed);
+    pendingPlaybackSpeed = 1f;
     player.setVolume(videoMuted ? 0f : 1f);
     player.setRepeatMode(
         !motionPlaying && videoLooping ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF);
@@ -1959,8 +2122,21 @@ final class Viewer {
             : (motionPlaying || a.settings.autoplayVideos());
     pendingPlayWhenReady = null;
     player.prepare();
-    player.setPlayWhenReady(!paused && shouldPlay);
+    if (paused) {
+      resumePlayer = shouldPlay;
+      player.setPlayWhenReady(false);
+    } else {
+      player.setPlayWhenReady(shouldPlay);
+    }
     controls();
+  }
+
+  private void updateVideoHdrColorMode() {
+    if (player == null || video == null) return;
+    Format format = player.getVideoFormat();
+    boolean isHdr = format != null && ColorInfo.isTransferHdr(format.colorInfo);
+    updateColorMode(
+        isHdr ? ActivityInfo.COLOR_MODE_HDR : ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT);
   }
 
   private void showVideoPoster(Bitmap bitmap) {
@@ -1991,6 +2167,7 @@ final class Viewer {
   }
 
   private void detachVideo() {
+    view.setKeepScreenOn(false);
     poster = null;
     firstVideoFrame = false;
     if (playback != null) {
@@ -2049,6 +2226,8 @@ final class Viewer {
       boolean keepImage, Library.Item nextCurrent, Library.Item nextLeft, Library.Item nextRight) {
     swipe.reset();
     image.stopMotion();
+    cancelBackRestoreAnim();
+    activeSpinner = null;
     detailRequest++;
     detailScheduled = false;
     main.removeCallbacks(loadDetail);
@@ -2080,6 +2259,10 @@ final class Viewer {
       Images.Session old = session;
       session = null;
       closeSessionAsync(old);
+    }
+    if (drawable instanceof AnimatedImageDrawable aid && animatedCallback != null) {
+      aid.unregisterAnimationCallback(animatedCallback);
+      animatedCallback = null;
     }
     if (drawable instanceof Animatable anim) anim.stop();
     drawable = null;
@@ -2141,6 +2324,13 @@ final class Viewer {
 
   void close(boolean restoreBrightness, boolean restoreTile) {
     closed = true;
+    view.setKeepScreenOn(false);
+    pendingSeekMs = -1L;
+    pendingPlayWhenReady = null;
+    pendingPlaybackSpeed = 1f;
+    dismissActiveDialog();
+    cancelBackRestoreAnim();
+    burst.cancelPending();
     main.removeCallbacksAndMessages(null);
     if (restoreBrightness) applyViewerBrightness(false);
     stage.animate().cancel();
@@ -2161,7 +2351,9 @@ final class Viewer {
     reset(false, null, null, null);
     releasePlayer();
     preloader.shutdownNow();
+    detailExecutor.shutdownNow();
     nearby.evictAll();
+    motionPhotoCache.clear();
     metadata.shutdown();
     worker.shutdown();
   }
@@ -2402,6 +2594,7 @@ final class Viewer {
                 });
           });
     }
+    trackDialog(dialog);
     dialog.show();
   }
 
@@ -2449,6 +2642,7 @@ final class Viewer {
             main.post(
                 () -> {
                   if (token == generation && epoch == animationEpoch) {
+                    image.clearDetail();
                     image.display(new BitmapDrawable(a.getResources(), bitmap), false);
                     frameDelay = delay;
                     scheduleFrame();
