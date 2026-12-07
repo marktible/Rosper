@@ -46,7 +46,12 @@ public final class MainActivity extends AppCompatActivity {
       new ContentObserver(main) {
         @Override
         public void onChange(boolean self) {
-          if (SystemClock.uptimeMillis() - lastSelfReloadMs < 600L) return;
+          if (SystemClock.uptimeMillis() - lastSelfReloadMs < 600L
+              && Build.VERSION.SDK_INT >= 30
+              && lastMediaStoreGen >= 0L
+              && Library.mediaStoreGeneration(MainActivity.this) == lastMediaStoreGen) {
+            return;
+          }
           libraryDirty = true;
           main.removeCallbacks(refresh);
           main.postDelayed(refresh, 400);

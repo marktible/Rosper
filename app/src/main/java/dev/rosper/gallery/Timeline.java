@@ -483,7 +483,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
         for (int i = 0; i < stacks.size(); i++) {
           var stack = stacks.get(i);
           long t = stack.cover().time();
-          boolean isUndated = t == 0;
+          boolean isUndated = t <= 0;
           if (isUndated) {
             if (!undated) {
               next.add(new Row("Date unknown", "", null, false));

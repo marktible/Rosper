@@ -3,7 +3,6 @@ package dev.rosper.gallery;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.graphics.ColorSpace;
 import android.graphics.Matrix;
 import android.net.Uri;
 import android.os.ParcelFileDescriptor;
@@ -87,7 +86,6 @@ final class RawPreview {
     }
     opts.inJustDecodeBounds = false;
     opts.inSampleSize = sample;
-    opts.inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB);
     Bitmap bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, opts);
     if (bitmap == null) return null;
     int orientation = containerOrientation;

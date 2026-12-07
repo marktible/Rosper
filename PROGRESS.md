@@ -141,6 +141,27 @@ Tracks every engineering, UX, and architectural cycle—including what changed, 
 ### Verification
 - `./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest`: BUILD SUCCESSFUL (46 JVM unit tests pass, 0 code/manifest/resource lint warnings).
 
+---
+
+## Cycle 7 — Adversarial Diff Audit & Edge-Case Hardening
+
+### What changed & why
+Audited all 6 prior commits (`50e45d7..HEAD`) line-by-line for concurrency hazards, GPU texture limits, color-management regressions, and edge cases:
+1. **Guarded `BitmapRegionDecoder` against `GL_MAX_TEXTURE_SIZE` overflow** ([Viewer.java](app/src/main/java/dev/rosper/gallery/Viewer.java)):
+   - Capped `decodeRegionFast()` output dimensions to `<= 3584px` per axis (falling back to exact-size `ImageDecoder` if `inSampleSize = 1` on a large crop would exceed GPU texture limits).
+2. **Eliminated main-thread `regionLock` stall during `Viewer.close()`** ([Viewer.java](app/src/main/java/dev/rosper/gallery/Viewer.java)):
+   - Dispatched `releaseRegionDecoderNow()` onto `detailExecutor` before `detailExecutor.shutdown()` (with an immediate `closed` guard in `loadDetail` tasks) so closing a zoomed photo never blocks the UI thread waiting on an active native region decode.
+3. **Hardened `ContentObserver` echo suppression** ([MainActivity.java](app/src/main/java/dev/rosper/gallery/MainActivity.java)):
+   - Only skipped observer echoes within 600 ms of `removeFromCurrentPage()` when `MediaStore.getGeneration()` still equals `lastMediaStoreGen`, preventing missed external writes occurring shortly after a delete.
+4. **Hardened negative timestamps & wide-gamut RAW previews** ([Timeline.java](app/src/main/java/dev/rosper/gallery/Timeline.java), [RawPreview.java](app/src/main/java/dev/rosper/gallery/RawPreview.java)):
+   - Treated `t <= 0` (not just `t == 0`) as undated in `Timeline.show()` date bucketing.
+   - Removed forced `ColorSpace.Named.SRGB` in `RawPreview.decodeJpeg()` so wide-gamut Display P3 embedded RAW previews keep their native color space.
+
+### Verification
+- `cargo test --locked`: 29 passed, 0 failed; `cargo clippy --all-targets -- -D warnings`: 0 warnings.
+- `./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest`: BUILD SUCCESSFUL (46 JVM unit tests pass, 0 code/manifest/resource lint warnings).
+
+
 
 
 

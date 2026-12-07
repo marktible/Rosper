@@ -1537,7 +1537,7 @@ final class Viewer {
     if (closed || detailExecutor.isShutdown()) return;
     detailExecutor.execute(
         () -> {
-          if (task != detailRequest || token != generation) return;
+          if (closed || task != detailRequest || token != generation) return;
           try {
             Bitmap b = null;
             if (active != null) {
@@ -1636,8 +1636,12 @@ final class Viewer {
         }
       }
       if (regionDecoder == null || regionDecoder.isRecycled()) return null;
+      int sample = Math.max(1, Integer.highestOneBit(Math.max(1, (int) (1f / scale))));
+      int outW = (area.width() + sample - 1) / sample;
+      int outH = (area.height() + sample - 1) / sample;
+      if (Math.max(outW, outH) > 3584) return null;
       BitmapFactory.Options opts = new BitmapFactory.Options();
-      opts.inSampleSize = Math.max(1, Integer.highestOneBit(Math.max(1, (int) (1f / scale))));
+      opts.inSampleSize = sample;
       try {
         return regionDecoder.decodeRegion(area, opts);
       } catch (RuntimeException | OutOfMemoryError e) {
@@ -2474,8 +2478,16 @@ final class Viewer {
     reset(false, null, null, null);
     releasePlayer();
     preloader.shutdownNow();
-    detailExecutor.shutdownNow();
-    releaseRegionDecoderNow();
+    if (!detailExecutor.isShutdown()) {
+      try {
+        detailExecutor.execute(this::releaseRegionDecoderNow);
+      } catch (RejectedExecutionException ignored) {
+        releaseRegionDecoderNow();
+      }
+      detailExecutor.shutdown();
+    } else {
+      releaseRegionDecoderNow();
+    }
     nearby.evictAll();
     motionPhotoCache.clear();
     metadata.shutdown();
