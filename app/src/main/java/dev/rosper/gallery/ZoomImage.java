@@ -1,11 +1,14 @@
 package dev.rosper.gallery;
 
+import android.animation.ValueAnimator;
+import android.annotation.SuppressLint;
 import android.graphics.*;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.view.*;
 import android.view.animation.AnimationUtils;
 
+@SuppressLint("ViewConstructor")
 final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     implements MediaGestures.Viewport {
   private final Matrix transform = new Matrix();
@@ -20,6 +23,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
   Runnable onViewportChanged;
   private float zoom = 1;
   private int viewRotation;
+  private ValueAnimator rotator;
   private int sourceWidth, sourceHeight;
   private final MediaGestures gestures;
   private final GallerySettings settings;
@@ -39,6 +43,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     gestures = new MediaGestures(c, this, this);
   }
 
+  @SuppressLint("ClickableViewAccessibility")
   @Override
   public boolean onTouchEvent(MotionEvent e) {
     if (e.getActionMasked() == MotionEvent.ACTION_DOWN) endPreviewFade();
@@ -56,6 +61,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
 
   void stopMotion() {
     gestures.cancel();
+    stopRotation(true);
     endPreviewFade();
   }
 
@@ -66,44 +72,75 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
   }
 
   void rotate90() {
+    stopRotation(true);
+    gestures.cancel();
+    Drawable d = getDrawable();
+    int from = viewRotation;
+    float fromScale = d == null ? 1f : fitScale(d.getIntrinsicWidth(), d.getIntrinsicHeight());
     viewRotation = (viewRotation + 90) % 360;
-    animate().cancel();
-    int dur = settings.duration(220);
-    float targetScale = rotationFitScale(viewRotation);
-    if (dur == 0) {
-      setRotation(viewRotation);
-      setScaleX(targetScale);
-      setScaleY(targetScale);
-    } else {
-      setPivotX(getWidth() * .5f);
-      setPivotY(getHeight() * .5f);
-      animate()
-          .rotationBy(90f)
-          .scaleX(targetScale)
-          .scaleY(targetScale)
-          .setDuration(dur)
-          .setInterpolator(Motion.EMPHASIZED)
-          .withEndAction(() -> setRotation(viewRotation))
-          .start();
+    clearDetail();
+    if (d == null
+        || d.getIntrinsicWidth() <= 0
+        || d.getIntrinsicHeight() <= 0
+        || getWidth() <= 0
+        || getHeight() <= 0) {
+      return;
     }
+    float toScale = fitScale(d.getIntrinsicWidth(), d.getIntrinsicHeight());
+    int dur = settings.duration(220);
+    if (dur == 0) {
+      fit();
+      if (onViewportChanged != null) onViewportChanged.run();
+      return;
+    }
+    zoom = 1;
+    applyRotation(from, fromScale);
+    ValueAnimator animator = ValueAnimator.ofFloat(0f, 1f);
+    animator.setDuration(dur);
+    animator.setInterpolator(Motion.EMPHASIZED);
+    animator.addUpdateListener(
+        animation -> {
+          float f = (float) animation.getAnimatedValue();
+          applyRotation(from + 90f * f, fromScale + (toScale - fromScale) * f);
+        });
+    animator.addListener(
+        new android.animation.AnimatorListenerAdapter() {
+          @Override
+          public void onAnimationEnd(android.animation.Animator animation) {
+            if (rotator != animator) return;
+            rotator = null;
+            fit();
+            if (onViewportChanged != null) onViewportChanged.run();
+          }
+        });
+    rotator = animator;
+    animator.start();
   }
 
-  private float rotationFitScale(int degrees) {
-    if (degrees % 180 == 0 || getWidth() <= 0 || getHeight() <= 0 || getDrawable() == null) {
-      return 1f;
-    }
-    imageBounds(drawBounds);
-    if (drawBounds.isEmpty()) return 1f;
-    return Math.min(
-        1f, Math.min(getWidth() / drawBounds.height(), getHeight() / drawBounds.width()));
+  private void stopRotation(boolean settle) {
+    if (rotator == null) return;
+    ValueAnimator animator = rotator;
+    rotator = null;
+    animator.removeAllListeners();
+    animator.cancel();
+    if (settle) fit();
+  }
+
+  /** Rotates the drawable around its center by degrees, scales it, and centers it in the view. */
+  private void applyRotation(float degrees, float scale) {
+    Drawable d = getDrawable();
+    if (d == null) return;
+    float dw = d.getIntrinsicWidth(), dh = d.getIntrinsicHeight();
+    transform.setRotate(degrees, dw / 2f, dh / 2f);
+    transform.postScale(scale, scale, dw / 2f, dh / 2f);
+    transform.postTranslate(getWidth() / 2f - dw / 2f, getHeight() / 2f - dh / 2f);
+    setImageMatrix(transform);
   }
 
   void resetRotation() {
-    animate().cancel();
+    stopRotation(false);
     viewRotation = 0;
-    setRotation(0f);
-    setScaleX(1f);
-    setScaleY(1f);
+    fit();
   }
 
   void display(Drawable d, boolean reset) {
@@ -130,33 +167,48 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     float x = (float) old.getIntrinsicWidth() / d.getIntrinsicWidth();
     float y = (float) old.getIntrinsicHeight() / d.getIntrinsicHeight();
     if (!isZoomed()) {
-      if (Math.abs(x - y) > Math.max(x, y) * .03f && old instanceof BitmapDrawable preview)
-        fadePreview(preview, d);
-      else display(d, true);
+      if (viewRotation == 0
+          && Math.abs(x - y) > Math.max(x, y) * .03f
+          && old instanceof BitmapDrawable preview) fadePreview(preview, d);
+      else replaceDrawable(d);
       return;
     }
-    imageBounds(drawBounds);
-    float centerX = (getWidth() / 2f - drawBounds.left) / drawBounds.width();
-    float centerY = (getHeight() / 2f - drawBounds.top) / drawBounds.height();
+    stopRotation(true);
+    if (!transform.invert(inverseTransform)) {
+      display(d, true);
+      return;
+    }
+    float[] center = {getWidth() / 2f, getHeight() / 2f};
+    inverseTransform.mapPoints(center);
+    float centerX = center[0] / old.getIntrinsicWidth();
+    float centerY = center[1] / old.getIntrinsicHeight();
     setImageDrawable(d);
     clearDetail();
     float scale = zoom * fitScale(d.getIntrinsicWidth(), d.getIntrinsicHeight());
-    transform.setScale(scale, scale);
-    transform.postTranslate(
-        getWidth() / 2f - centerX * d.getIntrinsicWidth() * scale,
-        getHeight() / 2f - centerY * d.getIntrinsicHeight() * scale);
+    applyRotation(viewRotation, scale);
+    float[] point = {centerX * d.getIntrinsicWidth(), centerY * d.getIntrinsicHeight()};
+    transform.mapPoints(point);
+    transform.postTranslate(getWidth() / 2f - point[0], getHeight() / 2f - point[1]);
     constrain();
+  }
+
+  private void replaceDrawable(Drawable d) {
+    stopRotation(false);
+    setImageDrawable(d);
+    endPreviewFade();
+    clearDetail();
+    fit();
   }
 
   private void fadePreview(BitmapDrawable preview, Drawable full) {
     int duration = settings.duration(145);
     if (duration == 0 || getWidth() == 0 || getHeight() == 0) {
-      display(full, true);
+      replaceDrawable(full);
       return;
     }
     srcBounds.set(0, 0, preview.getIntrinsicWidth(), preview.getIntrinsicHeight());
     transform.mapRect(srcBounds);
-    display(full, true);
+    replaceDrawable(full);
     fadingPreview = preview.getBitmap();
     previewBounds.set(srcBounds);
     previewPaint.setAlpha(255);
@@ -203,7 +255,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
 
   RectF viewport() {
     Drawable d = getDrawable();
-    if (!isZoomed() || d == null) return null;
+    if (!isZoomed() || d == null || viewRotation != 0) return null;
     if (!transform.invert(inverseTransform)) return null;
     dstBounds.set(0, 0, getWidth(), getHeight());
     inverseTransform.mapRect(dstBounds);
@@ -234,7 +286,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
   @Override
   protected void onDraw(Canvas canvas) {
     Drawable d = getDrawable();
-    if (detail == null || d == null || !isZoomed()) {
+    if (detail == null || d == null || !isZoomed() || viewRotation != 0) {
       super.onDraw(canvas);
       if (fadingPreview != null && !fadingPreview.isRecycled())
         canvas.drawBitmap(fadingPreview, null, previewBounds, previewPaint);
@@ -270,6 +322,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
   @Override
   protected void onSizeChanged(int w, int h, int oldW, int oldH) {
     super.onSizeChanged(w, h, oldW, oldH);
+    stopRotation(false);
     gestures.cancel();
     endPreviewFade();
     fit();
@@ -278,15 +331,21 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
   private void fit() {
     Drawable d = getDrawable();
     if (d == null || getWidth() == 0 || getHeight() == 0) return;
-    srcBounds.set(0, 0, d.getIntrinsicWidth(), d.getIntrinsicHeight());
-    dstBounds.set(0, 0, getWidth(), getHeight());
-    transform.setRectToRect(srcBounds, dstBounds, Matrix.ScaleToFit.CENTER);
+    if (viewRotation == 0) {
+      srcBounds.set(0, 0, d.getIntrinsicWidth(), d.getIntrinsicHeight());
+      dstBounds.set(0, 0, getWidth(), getHeight());
+      transform.setRectToRect(srcBounds, dstBounds, Matrix.ScaleToFit.CENTER);
+    } else {
+      if (d.getIntrinsicWidth() <= 0 || d.getIntrinsicHeight() <= 0) return;
+      applyRotation(viewRotation, fitScale(d.getIntrinsicWidth(), d.getIntrinsicHeight()));
+    }
     zoom = 1;
     setImageMatrix(transform);
   }
 
   @Override
   protected void onDetachedFromWindow() {
+    stopRotation(true);
     gestures.cancel();
     endPreviewFade();
     super.onDetachedFromWindow();
@@ -298,6 +357,11 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
   }
 
   private float fitScale(int width, int height) {
+    if (viewRotation % 180 != 0) {
+      int swap = width;
+      width = height;
+      height = swap;
+    }
     return Math.min((float) getWidth() / width, (float) getHeight() / height);
   }
 
@@ -321,6 +385,11 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     if (width <= 0 || height <= 0) return 0f;
     float fit = fitScale(width, height);
     if (fit <= 0f) return 0f;
+    if (viewRotation % 180 != 0) {
+      int swap = width;
+      width = height;
+      height = swap;
+    }
     // At fit, one axis already fills the viewport; scale by the other axis' ratio.
     return Math.max(1f, Math.max(getWidth() / (width * fit), getHeight() / (height * fit)));
   }
@@ -332,6 +401,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
   @Override
   public void scale(float target, float x, float y, float dx, float dy) {
     if (getDrawable() == null) return;
+    stopRotation(true);
     float next = Math.min(maxZoom(), Math.max(1, target));
     if (next == zoom && dx == 0 && dy == 0) return;
     if (next == 1f && zoom != 1f) {
@@ -361,6 +431,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
   @Override
   public boolean pan(float dx, float dy) {
     if (getDrawable() == null) return false;
+    stopRotation(true);
     imageBounds(drawBounds);
     float x = panDelta(drawBounds.left, drawBounds.right, getWidth(), dx);
     float y = panDelta(drawBounds.top, drawBounds.bottom, getHeight(), dy);

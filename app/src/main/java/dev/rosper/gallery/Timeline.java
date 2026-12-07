@@ -1,5 +1,6 @@
 package dev.rosper.gallery;
 
+import android.annotation.SuppressLint;
 import android.content.*;
 import android.graphics.*;
 import android.graphics.drawable.ColorDrawable;
@@ -66,7 +67,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
   private boolean pinchingGrid;
   private boolean dragSelecting, dragSelectTarget;
   private int dragSelectLast = RecyclerView.NO_POSITION;
-  private float dragSelectY;
+  private float dragSelectX, dragSelectY;
   private final Runnable dragAutoScroll = this::stepDragAutoScroll;
   private int columns;
   private int[] rowPositions = {}, rowTops = {};
@@ -243,6 +244,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
   }
 
   private void handleDragSelectMove(float x, float y) {
+    dragSelectX = x;
     dragSelectY = y;
     View child = view.findChildViewUnder(x, y);
     if (child != null) {
@@ -287,7 +289,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     }
     if (dy != 0 && view.canScrollVertically(dy)) {
       view.scrollBy(0, dy);
-      handleDragSelectMove(view.getWidth() * .5f, dragSelectY);
+      handleDragSelectMove(dragSelectX, dragSelectY);
       view.postOnAnimation(dragAutoScroll);
     }
   }
@@ -341,6 +343,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     return show(stacks, albums, false, null);
   }
 
+  @SuppressLint("NotifyDataSetChanged")
   int show(List<Library.Stack> stacks, boolean albums, boolean trash, TrashBanner banner) {
     int screen = a.getResources().getConfiguration().screenWidthDp;
     int nextColumns = a.settings.columns(screen, albums);
@@ -527,7 +530,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     int tileHeight = albumGrid ? (int) (edge * 1.12f) : edge;
     if (headingHeight < 0) {
       TextView heading = heading();
-      heading.setText("Today");
+      heading.setText(R.string.date_today);
       heading.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED);
       headingHeight = heading.getMeasuredHeight();
     }
@@ -587,7 +590,8 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
       var cover = r.stack.cover();
       int sortMode = a.settings.photoSort();
       if (!trashGrid && sortMode == GallerySettings.SORT_NAME && !cover.name().isEmpty()) {
-        return cover.name().substring(0, 1).toUpperCase(Locale.getDefault());
+        int cp = cover.name().codePointAt(0);
+        return new String(Character.toChars(Character.toUpperCase(cp)));
       }
       if (!trashGrid && sortMode == GallerySettings.SORT_SIZE && cover.size() > 0L) {
         return android.text.format.Formatter.formatShortFileSize(a, cover.size());
@@ -1176,6 +1180,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     if (h.image != null) {
       h.image.animate().cancel();
       h.image.setImageDrawable(null);
+      h.image.setVisibility(View.VISIBLE);
       h.image.setAlpha(1f);
       h.image.setScaleX(1f);
       h.image.setScaleY(1f);

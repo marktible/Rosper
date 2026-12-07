@@ -1,5 +1,6 @@
 package dev.rosper.gallery;
 
+import android.annotation.SuppressLint;
 import android.graphics.Bitmap;
 import android.graphics.Outline;
 import android.graphics.drawable.BitmapDrawable;
@@ -50,6 +51,7 @@ final class BurstStrip extends RecyclerView.Adapter<BurstStrip.Frame> {
     view.setClipToPadding(false);
   }
 
+  @SuppressLint("NotifyDataSetChanged")
   void show(List<Library.Item> items, int index) {
     boolean sameBurst = frames == items;
     if (!sameBurst) {

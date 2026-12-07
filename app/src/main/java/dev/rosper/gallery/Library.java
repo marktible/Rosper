@@ -466,7 +466,8 @@ final class Library {
           ('p' << 16) | ('e' << 8) | 'f',
           ('s' << 16) | ('r' << 8) | 'w',
           ('r' << 16) | ('a' << 8) | 'f',
-          ('r' << 16) | ('w' << 8) | '2' ->
+          ('r' << 16) | ('w' << 8) | '2',
+          ('c' << 16) | ('r' << 8) | '3' ->
           true;
       default -> false;
     };
@@ -543,13 +544,22 @@ final class Library {
     if ("com.android.externalstorage.documents".equals(uri.getAuthority()) && colon >= 0) {
       String volume = parent.substring(0, colon);
       if (volume.equals("primary")) volume = "external_primary";
-      return volume + "/" + parent.substring(colon + 1) + "/";
+      return withTrailingSlash(volume, parent.substring(colon + 1));
     }
-    return uri.getAuthority() + "/" + parent + "/";
+    return withTrailingSlash(String.valueOf(uri.getAuthority()), parent);
+  }
+
+  private static String withTrailingSlash(String root, String sub) {
+    int start = 0;
+    int end = sub.length();
+    while (start < end && sub.charAt(start) == '/') start++;
+    while (end > start && sub.charAt(end - 1) == '/') end--;
+    if (start == end) return root + "/";
+    return root + "/" + sub.substring(start, end) + "/";
   }
 
   private static final Set<String> rawExtensions =
-      Set.of("dng", "cr2", "nef", "nrw", "arw", "orf", "pef", "srw", "raf", "rw2");
+      Set.of("dng", "cr2", "nef", "nrw", "arw", "orf", "pef", "srw", "raf", "rw2", "cr3");
   private static final Set<String> imageExtensions =
       Set.of(
           "jxl",
@@ -646,36 +656,45 @@ final class Library {
       if (!visited.add(parent)) continue;
       String dirFolder = folder(tree, parent);
       Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent);
-      try (Cursor cur = resolver.query(children, TREE_COLUMNS, null, null, null)) {
-        while (cur != null && cur.moveToNext()) {
-          String id = cur.getString(0),
-              name = or(cur.getString(1), "Untitled"),
-              mime = or(cur.getString(2), "");
-          if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
-            dirs.addLast(id);
-            continue;
+      try {
+        try (Cursor cur = resolver.query(children, TREE_COLUMNS, null, null, null)) {
+          while (cur != null && cur.moveToNext()) {
+            String id = cur.getString(0),
+                name = or(cur.getString(1), "Untitled"),
+                mime = or(cur.getString(2), "");
+            if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+              dirs.addLast(id);
+              continue;
+            }
+            if (isTrashedDocument(tree, name)) continue;
+            boolean video = mime.startsWith("video/");
+            boolean supported = video || mime.startsWith("image/");
+            if (!supported) {
+              int dot = name.lastIndexOf('.');
+              if (dot < 0 || dot + 1 >= name.length()) continue;
+              String ext = name.substring(dot + 1).toLowerCase(Locale.ROOT);
+              video = videoExtensions.contains(ext);
+              if (!video && !imageExtensions.contains(ext) && !rawExtensions.contains(ext)) {
+                continue;
+              }
+            }
+            Uri uri = DocumentsContract.buildDocumentUriUsingTree(tree, id);
+            long modified = cur.getLong(4);
+            items.add(
+                new Item(uri, name, mime, dirFolder, modified, cur.getLong(3), modified, video));
           }
-          if (isTrashedDocument(tree, name)) continue;
-          boolean video = mime.startsWith("video/");
-          boolean supported = video || mime.startsWith("image/");
-          if (!supported) {
-            int dot = name.lastIndexOf('.');
-            if (dot < 0 || dot + 1 >= name.length()) continue;
-            String ext = name.substring(dot + 1).toLowerCase(Locale.ROOT);
-            video = videoExtensions.contains(ext);
-            if (!video && !imageExtensions.contains(ext) && !rawExtensions.contains(ext)) continue;
-          }
-          Uri uri = DocumentsContract.buildDocumentUriUsingTree(tree, id);
-          long modified = cur.getLong(4);
-          items.add(
-              new Item(uri, name, mime, dirFolder, modified, cur.getLong(3), modified, video));
         }
+      } catch (SecurityException | IllegalArgumentException | UnsupportedOperationException e) {
+        // Skip this directory; keep scanning the rest of the tree.
       }
     }
   }
 
   static String album(Item i) {
-    String folder = i.folder();
+    return albumName(i.folder());
+  }
+
+  static String albumName(String folder) {
     int end = folder.length();
     while (end > 0 && folder.charAt(end - 1) == '/') end--;
     int start = folder.lastIndexOf('/', end - 1) + 1;

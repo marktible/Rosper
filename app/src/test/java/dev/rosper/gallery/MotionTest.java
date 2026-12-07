@@ -1,0 +1,138 @@
+package dev.rosper.gallery;
+
+import static org.junit.Assert.*;
+
+import android.view.animation.Interpolator;
+import org.junit.Test;
+
+public class MotionTest {
+  @Test
+  public void staticInterpolatorsConstructOnJvm() {
+    assertNotNull(Motion.EMPHASIZED);
+    assertNotNull(Motion.EMPHASIZED_DECELERATE);
+    assertNotNull(Motion.EMPHASIZED_ACCELERATE);
+    assertNotNull(Motion.DECELERATE);
+    assertNotNull(Motion.SPRING_POP);
+  }
+
+  @Test
+  public void rubberBandIsMonotonicBoundedAndSymmetric() {
+    float limit = 120f;
+    assertEquals(0f, Motion.rubberBand(0f, limit), 0f);
+    assertEquals(0f, Motion.rubberBand(50f, 0f), 0f);
+    assertEquals(0f, Motion.rubberBand(50f, -10f), 0f);
+
+    float prev = 0f;
+    float[] samples = {1f, 5f, 20f, 60f, 120f, 400f, 2000f, 50_000f};
+    for (float offset : samples) {
+      float pulled = Motion.rubberBand(offset, limit);
+      assertTrue("Strictly monotonic for offset=" + offset, pulled > prev);
+      assertTrue("Asymptotically below limit for offset=" + offset, pulled < limit);
+      assertEquals(-pulled, Motion.rubberBand(-offset, limit), 1e-6f);
+      prev = pulled;
+    }
+    assertTrue(prev > limit * 0.99f);
+  }
+
+  @Test
+  public void unRubberBandRoundTripsAndClampsNearLimit() {
+    float limit = 100f;
+    assertEquals(0f, Motion.unRubberBand(0f, limit), 0f);
+    assertEquals(0f, Motion.unRubberBand(30f, 0f), 0f);
+    assertEquals(0f, Motion.unRubberBand(30f, -5f), 0f);
+
+    float[] offsets = {-500f, -120f, -25f, -1f, 1f, 25f, 120f, 500f};
+    for (float offset : offsets) {
+      float shown = Motion.rubberBand(offset, limit);
+      float recovered = Motion.unRubberBand(shown, limit);
+      assertEquals("Round-trip offset=" + offset, offset, recovered, 1e-3f);
+    }
+
+    // Shown values beyond 0.94 * limit clamp cleanly and remain finite and symmetric.
+    float clampedPos = Motion.unRubberBand(limit * 2f, limit);
+    float clampedAtCap = Motion.unRubberBand(limit * 0.94f, limit);
+    assertTrue(Float.isFinite(clampedPos));
+    assertEquals(clampedAtCap, clampedPos, 1e-4f);
+    assertEquals(-clampedPos, Motion.unRubberBand(-limit * 2f, limit), 1e-4f);
+  }
+
+  @Test
+  public void settleHitsExactBoundariesAndStaysFinite() {
+    float[] velocities = {-5000f, -800f, 0f, 800f, 5000f};
+    for (float velocity : velocities) {
+      Interpolator curve = Motion.settle(200f, velocity, 300);
+      assertEquals(0f, curve.getInterpolation(-0.2f), 0f);
+      assertEquals(0f, curve.getInterpolation(0f), 0f);
+      assertEquals(1f, curve.getInterpolation(1f), 0f);
+      assertEquals(1f, curve.getInterpolation(1.5f), 0f);
+      for (int i = 1; i < 20; i++) {
+        float u = i / 20f;
+        float val = curve.getInterpolation(u);
+        assertTrue("Finite at u=" + u + " v=" + velocity, Float.isFinite(val));
+      }
+    }
+
+    assertSame(Motion.EMPHASIZED, Motion.settle(0f, 100f, 300));
+    assertSame(Motion.EMPHASIZED, Motion.settle(200f, 100f, 0));
+    assertSame(Motion.EMPHASIZED, Motion.settle(200f, 100f, -10));
+  }
+
+  @Test
+  public void momentumDriftBoundariesSignAndClamping() {
+    assertEquals(0f, Motion.momentumDrift(-0.1f, 500f, 0.3f, 80f), 0f);
+    assertEquals(0f, Motion.momentumDrift(0f, 500f, 0.3f, 80f), 0f);
+    assertEquals(0f, Motion.momentumDrift(1f, 500f, 0.3f, 80f), 0f);
+    assertEquals(0f, Motion.momentumDrift(1.2f, 500f, 0.3f, 80f), 0f);
+    assertEquals(0f, Motion.momentumDrift(0.2f, 0f, 0.3f, 80f), 0f);
+    assertEquals(0f, Motion.momentumDrift(0.2f, 500f, 0f, 80f), 0f);
+    assertEquals(0f, Motion.momentumDrift(0.2f, 500f, 0.3f, 0f), 0f);
+
+    float maxDrift = 60f;
+    float pos = Motion.momentumDrift(0.2f, 500f, 0.25f, maxDrift);
+    float neg = Motion.momentumDrift(0.2f, -500f, 0.25f, maxDrift);
+    assertTrue(pos > 0f);
+    assertEquals(-pos, neg, 1e-6f);
+
+    // Extreme velocity is clamped so drift never exceeds maxDrift.
+    for (int i = 1; i < 40; i++) {
+      float u = i / 40f;
+      float clampedPos = Motion.momentumDrift(u, 1_000_000f, 0.5f, maxDrift);
+      float evenLarger = Motion.momentumDrift(u, 10_000_000f, 0.5f, maxDrift);
+      assertEquals(clampedPos, evenLarger, 0f);
+      assertTrue("Bounded by maxDrift at u=" + u, clampedPos <= maxDrift);
+      assertTrue(Motion.momentumDrift(u, -1_000_000f, 0.5f, maxDrift) >= -maxDrift);
+    }
+  }
+
+  @Test
+  public void smoothstepClampsAndIsSymmetric() {
+    assertEquals(0f, Motion.smoothstep(-0.5f), 0f);
+    assertEquals(0f, Motion.smoothstep(0f), 0f);
+    assertEquals(0.5f, Motion.smoothstep(0.5f), 1e-6f);
+    assertEquals(1f, Motion.smoothstep(1f), 0f);
+    assertEquals(1f, Motion.smoothstep(2f), 0f);
+
+    float prev = 0f;
+    for (int i = 1; i <= 10; i++) {
+      float t = i / 10f;
+      float s = Motion.smoothstep(t);
+      assertTrue(s >= prev);
+      assertEquals(1f, s + Motion.smoothstep(1f - t), 1e-6f);
+      prev = s;
+    }
+  }
+
+  @Test
+  public void scaledDurationHonorsAnimationSpeedAndDisabledFlag() {
+    assertEquals(0, GallerySettings.scaledDuration(300, false, 1.0f));
+    assertEquals(0, GallerySettings.scaledDuration(0, true, 1.0f));
+    assertEquals(0, GallerySettings.scaledDuration(-50, true, 1.0f));
+    assertEquals(600, GallerySettings.scaledDuration(300, true, 0.5f));
+    assertEquals(400, GallerySettings.scaledDuration(300, true, 0.75f));
+    assertEquals(300, GallerySettings.scaledDuration(300, true, 1.0f));
+    assertEquals(200, GallerySettings.scaledDuration(300, true, 1.5f));
+    assertEquals(150, GallerySettings.scaledDuration(300, true, 2.0f));
+    assertEquals(1, GallerySettings.scaledDuration(1, true, 2.0f));
+    assertEquals(300, GallerySettings.scaledDuration(300, true, 0f));
+  }
+}

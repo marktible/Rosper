@@ -1,0 +1,12 @@
+<resources>
+    <plurals name="selection_count">
+        <item quantity="one">%1$d selected</item>
+        <item quantity="other">%1$d selected</item>
+    </plurals>
+    <string name="embedded_raw_preview">Embedded RAW preview</string>
+    <string name="date_today">Today</string>
+    <plurals name="trash_items_size">
+        <item quantity="one">%1$d item · %2$s</item>
+        <item quantity="other">%1$d items · %2$s</item>
+    </plurals>
+</resources>

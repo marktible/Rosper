@@ -1,5 +1,6 @@
 package dev.rosper.gallery;
 
+import android.annotation.SuppressLint;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -8,6 +9,7 @@ import androidx.media3.ui.PlayerView;
 
 /** Transforms the video surface while the playback controls stay at their original size. */
 @androidx.annotation.OptIn(markerClass = UnstableApi.class)
+@SuppressLint("ViewConstructor")
 final class ZoomVideo extends View implements MediaGestures.Viewport {
   private final MediaGestures gestures;
   private final View surface;
@@ -98,6 +100,7 @@ final class ZoomVideo extends View implements MediaGestures.Viewport {
     return Math.max(viewport - size - origin, Math.min(-origin, offset));
   }
 
+  @SuppressLint("ClickableViewAccessibility")
   @Override
   public boolean onTouchEvent(MotionEvent e) {
     return gestures.touch(e);

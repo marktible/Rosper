@@ -128,10 +128,11 @@ final class Viewer {
   private androidx.core.graphics.Insets safeArea = androidx.core.graphics.Insets.NONE;
   private ZoomVideo videoZoom;
   private PlayerView video;
-  private boolean showChrome = true, opening;
+  private boolean showChrome = true, opening, passThroughTouches, closeStarted;
   private int colorMode = ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT;
   private final TextView name, caption;
   private final ZoomImage image;
+  private ImageView transitionTile;
   private TileTransition transition;
   private ValueAnimator exit;
   private Runnable interruptedClose;
@@ -216,6 +217,7 @@ final class Viewer {
         new FrameLayout(a) {
           @Override
           public boolean dispatchTouchEvent(MotionEvent event) {
+            if (passThroughTouches) return false;
             if (transition != null) return transition.touch(event);
             return closing || super.dispatchTouchEvent(event);
           }
@@ -572,6 +574,19 @@ final class Viewer {
 
   private void toggleImageAnimation() {
     if (!isAnimatedImage()) return;
+    if (animationFinished) {
+      // Restart so the next frame presented is frame 0 and the loop count begins afresh.
+      userPausedAnimation = false;
+      animationFinished = false;
+      frame = Math.max(0, info.optInt("frames", 1) - 1);
+      loops = -1;
+      nextFrameDeadline = 0L;
+      animationEpoch++;
+      cancelPendingFrame();
+      startImageAnimation();
+      controls();
+      return;
+    }
     userPausedAnimation = !userPausedAnimation;
     if (userPausedAnimation) {
       animationEpoch++;
@@ -833,6 +848,14 @@ final class Viewer {
     swipe.stopMotion();
     image.stopMotion();
     if (videoZoom != null) videoZoom.stopMotion();
+    stage.animate().cancel();
+    if (exit != null) {
+      exit.removeAllListeners();
+      exit.cancel();
+      exit = null;
+      setChromeHardwareLayer(false);
+      setSwipeHardwareLayer(false);
+    }
     detailRequest++;
     detailScheduled = false;
     main.removeCallbacks(loadDetail);
@@ -982,12 +1005,50 @@ final class Viewer {
             }));
   }
 
+  boolean isOpening() {
+    return opening;
+  }
+
+  boolean isDismissing() {
+    return dismissing || backPreviewing;
+  }
+
+  ImageView transitionTile() {
+    return transition != null ? transition.tile() : transitionTile;
+  }
+
+  TileTransition activeTransition() {
+    return transition;
+  }
+
+  void beginPassThrough() {
+    if (passThroughTouches) return;
+    passThroughTouches = true;
+    closing = true;
+    view.setClickable(false);
+    view.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+    updatePaused();
+  }
+
   void openFrom(ImageView tile, Runnable finished, Runnable canceled) {
+    openFrom(tile, null, 0f, 0f, finished, canceled, null);
+  }
+
+  void openFrom(
+      ImageView tile,
+      RectF catchBounds,
+      float catchCorner,
+      float catchBackdrop,
+      Runnable finished,
+      Runnable canceled,
+      Runnable onStartClosing) {
     int duration = a.settings.duration(325);
     if (duration == 0 || !(tile.getDrawable() instanceof BitmapDrawable source)) {
+      tile.setVisibility(View.VISIBLE);
       finished.run();
       return;
     }
+    transitionTile = tile;
     Bitmap bitmap = source.getBitmap();
     if (!item().video()) image.display(new BitmapDrawable(a.getResources(), bitmap), true);
     else if (video != null) showVideoPoster(bitmap);
@@ -1009,12 +1070,24 @@ final class Viewer {
               else if (interruptedClose != null) interruptedClose.run();
               else canceled.run();
             });
-    transition.start();
+    transition.onStartClosing =
+        () -> {
+          beginPassThrough();
+          if (onStartClosing != null) onStartClosing.run();
+        };
+    if (catchBounds != null && !catchBounds.isEmpty()) {
+      transition.startFromMidFlight(catchBounds, catchCorner, catchBackdrop);
+    } else {
+      transition.start();
+    }
   }
 
   void closeTo(ImageView tile, float velocityX, float velocityY, Runnable finished) {
-    if (closing) return;
+    if (closeStarted) return;
+    closeStarted = true;
     closing = true;
+    transitionTile = tile;
+    beginPassThrough();
     if (transition != null) {
       interruptedClose = finished;
       transition.returnToTile();
@@ -1030,6 +1103,14 @@ final class Viewer {
     swipe.stopMotion();
     image.stopMotion();
     if (videoZoom != null) videoZoom.stopMotion();
+    stage.animate().cancel();
+    if (exit != null) {
+      exit.removeAllListeners();
+      exit.cancel();
+      exit = null;
+      setChromeHardwareLayer(false);
+      setSwipeHardwareLayer(false);
+    }
     detailRequest++;
     detailScheduled = false;
     main.removeCallbacks(loadDetail);
@@ -1058,7 +1139,10 @@ final class Viewer {
       float velocityX,
       float velocityY,
       Runnable finished) {
-    Runnable fallback = () -> fadeOut(background, chrome, velocityX, velocityY, finished);
+    Runnable fallback =
+        () -> {
+          if (!closed) fadeOut(background, chrome, velocityX, velocityY, finished);
+        };
     if (!firstVideoFrame || !surface.getHolder().getSurface().isValid()) {
       if (poster != null && poster.getDrawable() != null) {
         RectF bounds = new RectF(poster.getDrawable().getBounds());
@@ -1091,7 +1175,7 @@ final class Viewer {
             1f, (float) VIDEO_FRAME_MAX_EDGE / Math.max(frameSize.width(), frameSize.height()));
     int width = Math.max(1, Math.round(frameSize.width() * scale));
     int height = Math.max(1, Math.round(frameSize.height() * scale));
-    Format format = player.getVideoFormat();
+    Format format = player != null ? player.getVideoFormat() : null;
     boolean hdr =
         !a.settings.hdrDisabled() && format != null && ColorInfo.isTransferHdr(format.colorInfo);
     try {
@@ -1108,9 +1192,13 @@ final class Viewer {
           surface,
           frame,
           result -> {
-            if (closed || !main.hasCallbacks(fallback)) return;
+            if (closed || !main.hasCallbacks(fallback)) {
+              frame.recycle();
+              return;
+            }
             main.removeCallbacks(fallback);
             if (result != PixelCopy.SUCCESS) {
+              frame.recycle();
               fallback.run();
               return;
             }
@@ -1200,6 +1288,7 @@ final class Viewer {
 
   private void fadeOut(
       float background, float chrome, float velocityX, float velocityY, Runnable finished) {
+    if (closed) return;
     int duration = a.settings.duration(230);
     if (duration == 0) {
       setChromeHardwareLayer(false);
@@ -1556,7 +1645,8 @@ final class Viewer {
                             still.getBitmap(), cacheFullRes, sourceWidth, sourceHeight, hasGainmap);
                     nearby.put(item, storedEntry);
                   }
-                  if (usingRawPreview && !a.inTrash()) caption.setText("Embedded RAW preview");
+                  if (usingRawPreview && !a.inTrash())
+                    caption.setText(a.getString(R.string.embedded_raw_preview));
                   boolean needsHdr =
                       (info != null && info.optString("space").startsWith("BT2020")) || hasGainmap;
                   updateColorMode(
@@ -1624,6 +1714,7 @@ final class Viewer {
       int limit = info.optInt("loops", 1);
       if (limit > 0 && loops + 1 >= limit) {
         animationFinished = true;
+        controls();
         return;
       }
       next = 0;
@@ -1715,8 +1806,13 @@ final class Viewer {
     animToggleButton.setVisibility(animated ? View.VISIBLE : View.GONE);
     if (animated) {
       animToggleButton.setImageResource(
-          userPausedAnimation ? R.drawable.ic_video_play : R.drawable.ic_video_pause);
-      String animDesc = userPausedAnimation ? "Play animation" : "Pause animation";
+          userPausedAnimation || animationFinished
+              ? R.drawable.ic_video_play
+              : R.drawable.ic_video_pause);
+      String animDesc =
+          animationFinished
+              ? "Replay animation"
+              : userPausedAnimation ? "Play animation" : "Pause animation";
       animToggleButton.setContentDescription(animDesc);
       animToggleButton.setTooltipText(animDesc);
     }
@@ -1934,7 +2030,7 @@ final class Viewer {
             a,
             "Couldn’t display this file" + (message == null ? "" : "\n" + message),
             16,
-            a.color(R.color.ink));
+            viewerInkColor);
     Ui.pad(t, 24, 0, 24, 0);
     t.setGravity(Gravity.CENTER);
     t.setOnClickListener(v -> toggleChrome());
@@ -2040,15 +2136,24 @@ final class Viewer {
   }
 
   void close() {
+    close(true, true);
+  }
+
+  void close(boolean restoreBrightness, boolean restoreTile) {
     closed = true;
-    applyViewerBrightness(false);
+    main.removeCallbacksAndMessages(null);
+    if (restoreBrightness) applyViewerBrightness(false);
     stage.animate().cancel();
     if (exit != null) {
       exit.removeAllListeners();
       exit.cancel();
       exit = null;
     }
-    if (transition != null) transition.cancel();
+    if (transition != null) {
+      transition.cancel(restoreTile);
+      transition = null;
+    }
+    transitionTile = null;
     favoriteButton.animate().cancel();
     headerLabels.animate().cancel();
     setChromeHardwareLayer(false);
@@ -2106,13 +2211,22 @@ final class Viewer {
                   android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
                       | android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
       a.startActivity(android.content.Intent.createChooser(intent, "Open with"));
-    } catch (android.content.ActivityNotFoundException | SecurityException e) {
-      a.toast("No compatible app found to edit this file.");
+    } catch (android.content.ActivityNotFoundException | SecurityException editFailure) {
+      try {
+        android.content.Intent view =
+            new android.content.Intent(android.content.Intent.ACTION_VIEW)
+                .setDataAndType(item.uri(), mime)
+                .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        a.startActivity(android.content.Intent.createChooser(view, "Open with"));
+      } catch (android.content.ActivityNotFoundException | SecurityException e) {
+        a.toast("No compatible app found to edit this file.");
+      }
     }
   }
 
   private void setAsWallpaper(Library.Item item) {
-    String mime = item.mime().isEmpty() ? "image/*" : item.mime();
+    String mime = item.jxl() ? "image/jxl" : item.mime();
+    if (mime.isEmpty() || "application/octet-stream".equals(mime)) mime = "image/*";
     try {
       android.content.Intent intent =
           new android.content.Intent(android.content.Intent.ACTION_ATTACH_DATA)
@@ -2228,6 +2342,18 @@ final class Viewer {
                   dialog.dismiss();
                   a.exportJpeg(selected);
                 }));
+      String nativeSummary = nativeInfo.optString("camera_summary", "");
+      if (!nativeSummary.isEmpty()) {
+        cameraCard.setText(nativeSummary);
+        cameraCard.setVisibility(View.VISIBLE);
+      }
+      JSONArray gps = nativeInfo.optJSONArray("gps");
+      if (gps != null && gps.length() >= 2) {
+        double lat = gps.optDouble(0, Double.NaN), lon = gps.optDouble(1, Double.NaN);
+        if (Double.isFinite(lat) && Double.isFinite(lon)) {
+          addMapsButton(list, new double[] {lat, lon});
+        }
+      }
     } else if (!closed && !metadata.isShutdown()) {
       metadata.execute(
           () -> {
@@ -2272,36 +2398,37 @@ final class Viewer {
                         if (v != null && !v.isEmpty()) field(list, k, v);
                       });
                   double[] latLong = gpsHolder[0];
-                  if (latLong != null) {
-                    var mapBtn =
-                        Ui.button(
-                            a,
-                            "Open in Maps",
-                            () -> {
-                              try {
-                                String uri =
-                                    String.format(
-                                        Locale.US,
-                                        "geo:%.6f,%.6f?q=%.6f,%.6f",
-                                        latLong[0],
-                                        latLong[1],
-                                        latLong[0],
-                                        latLong[1]);
-                                a.startActivity(
-                                    new android.content.Intent(
-                                        android.content.Intent.ACTION_VIEW, Uri.parse(uri)));
-                              } catch (android.content.ActivityNotFoundException e) {
-                                a.toast("No maps app installed.");
-                              }
-                            });
-                    var btnParams = new LinearLayout.LayoutParams(-2, -2);
-                    btnParams.topMargin = a.dp(12);
-                    list.addView(mapBtn, btnParams);
-                  }
+                  if (latLong != null) addMapsButton(list, latLong);
                 });
           });
     }
     dialog.show();
+  }
+
+  private void addMapsButton(LinearLayout list, double[] latLong) {
+    var mapBtn =
+        Ui.button(
+            a,
+            "Open in Maps",
+            () -> {
+              try {
+                String uri =
+                    String.format(
+                        Locale.US,
+                        "geo:%.6f,%.6f?q=%.6f,%.6f",
+                        latLong[0],
+                        latLong[1],
+                        latLong[0],
+                        latLong[1]);
+                a.startActivity(
+                    new android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(uri)));
+              } catch (android.content.ActivityNotFoundException e) {
+                a.toast("No maps app installed.");
+              }
+            });
+    var btnParams = new LinearLayout.LayoutParams(-2, -2);
+    btnParams.topMargin = a.dp(12);
+    list.addView(mapBtn, btnParams);
   }
 
   private void selectChannel(int channel) {

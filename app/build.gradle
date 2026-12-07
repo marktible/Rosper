@@ -18,6 +18,7 @@ android {
     }
     sourceSets.androidTest.assets.srcDir "../native/tests/fixtures"
     sourceSets.main.jniLibs.srcDir layout.buildDirectory.dir("rust-libs")
+    testOptions { unitTests.returnDefaultValues = true }
 }
 
 def rustBuild = tasks.register('buildRust', Exec) {
@@ -32,6 +33,7 @@ def rustBuild = tasks.register('buildRust', Exec) {
 tasks.named('preBuild').configure { dependsOn rustBuild }
 
 dependencies {
+    testImplementation 'junit:junit:4.13.2'
     androidTestImplementation 'androidx.test.ext:junit:1.2.1'
     androidTestImplementation 'androidx.test:runner:1.6.2'
     implementation 'com.google.android.material:material:1.12.0'

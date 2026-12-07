@@ -28,7 +28,7 @@ static NEXT: AtomicI64 = AtomicI64::new(1);
 fn photo(id: i64) -> Result<Arc<Photo>> {
     PHOTOS
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .get(&id)
         .cloned()
         .ok_or_else(|| "Image session is closed".into())
@@ -72,7 +72,7 @@ pub extern "system" fn Java_dev_rosper_gallery_Native_open(
         let name: Cow<str> = (&name_str).into();
         let p = Photo::open(file, &name, edge.max(1) as u32, display)?;
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        PHOTOS.lock().unwrap().insert(id, Arc::new(p));
+        PHOTOS.lock().unwrap_or_else(|e| e.into_inner()).insert(id, Arc::new(p));
         Ok(id)
     })
 }
@@ -100,9 +100,10 @@ pub extern "system" fn Java_dev_rosper_gallery_Native_frame<'j>(
     channel: jint,
     bitmap: jni::objects::JObject<'j>,
 ) -> jlong {
-    let p = photo(id);
     call(env, |env| {
-        bitmap::draw(env, &bitmap, &*p?, index as usize, channel)
+        let p = photo(id)?;
+        let index = usize::try_from(index).map_err(|_| "Invalid frame index")?;
+        bitmap::draw(env, &bitmap, &p, index, channel)
     })
 }
 
@@ -122,20 +123,17 @@ pub extern "system" fn Java_dev_rosper_gallery_Native_region<'j>(
 ) {
     call(env, |env| {
         let p = photo(id)?;
+        let param = |v: jint| u32::try_from(v).map_err(|_| "Invalid region parameter");
         let crop = jxl_oxide::CropInfo {
-            left: left as u32,
-            top: top as u32,
-            width: width as u32,
-            height: height as u32,
+            left: param(left)?,
+            top: param(top)?,
+            width: param(width)?,
+            height: param(height)?,
         };
-        bitmap::with_pixels(
-            env,
-            &bitmap,
-            w as u32,
-            h as u32,
-            p.info.half_float,
-            |out, pitch| p.render_region(crop, [w as usize, h as usize], out, pitch),
-        )
+        let (w, h) = (param(w)?, param(h)?);
+        bitmap::with_pixels(env, &bitmap, w, h, p.info.half_float, |out, pitch| {
+            p.render_region(crop, [w as usize, h as usize], out, pitch)
+        })
     })
 }
 
@@ -181,7 +179,7 @@ pub extern "system" fn Java_dev_rosper_gallery_Native_exportJpeg(
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_rosper_gallery_Native_close(_: JNIEnv, _: JClass, id: jlong) {
-    PHOTOS.lock().unwrap().remove(&id);
+    PHOTOS.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_rosper_gallery_Native_group(

@@ -26,6 +26,7 @@ final class GallerySettings {
   private volatile int sizeChoice,
       photoColumnsChoice,
       zoomChoice,
+      animSpeedChoice,
       tileCornersChoice,
       tileSpacingChoice,
       groupModeChoice,
@@ -47,7 +48,7 @@ final class GallerySettings {
       trashLaunchReminder;
   private volatile Set<String> hiddenAlbums = Set.of();
 
-  private View trashCleanupRow, trashCleanupDivider;
+  private View trashCleanupRow, trashCleanupDivider, animSpeedRow;
   private TextView trashCleanupValue,
       trashSummaryValue,
       trashScheduleValue,
@@ -58,6 +59,7 @@ final class GallerySettings {
       cacheSizeValue,
       sizeValue,
       photoColumnsValue,
+      animSpeedValue,
       hdrBrightnessValue,
       photoSortValue,
       albumSortValue;
@@ -77,6 +79,10 @@ final class GallerySettings {
   private static final float[] HDR_HEADROOM_CAPS = {0f, 2.0f, 1.35f, 1.0f};
   private static final String[] ZOOM_LABELS = {"2×", "2.5×", "4×"};
   private static final float[] ZOOMS = {2f, 2.5f, 4f};
+  private static final String[] ANIM_SPEED_LABELS = {
+    "0.5× (Slow)", "0.75×", "1× (Normal)", "1.5× (Fast)", "2× (Snappy)"
+  };
+  private static final float[] ANIM_SPEEDS = {0.5f, 0.75f, 1.0f, 1.5f, 2.0f};
   private static final String[] PHOTO_SORT_LABELS = {
     "Newest first", "Oldest first", "Name (A–Z)", "Largest first"
   };
@@ -108,6 +114,7 @@ final class GallerySettings {
     sizeChoice = choice("size");
     photoColumnsChoice = choice("photoColumns", COLUMN_LABELS.length, 0);
     zoomChoice = choice("zoom");
+    animSpeedChoice = choice("animSpeed", ANIM_SPEED_LABELS.length, 2);
     tileCornersChoice = choice("tileCorners", CORNER_LABELS.length, 0);
     tileSpacingChoice = choice("tileSpacing", SPACING_LABELS.length, 0);
     groupModeChoice = choice("groupMode", GROUP_LABELS.length, 0);
@@ -185,8 +192,19 @@ final class GallerySettings {
     return pinnedScrollbar;
   }
 
+  float animationSpeed() {
+    return ANIM_SPEEDS[animSpeedChoice];
+  }
+
+  static int scaledDuration(int millis, boolean enabled, float speed) {
+    if (!enabled || millis <= 0) return 0;
+    float s = speed > 0f ? speed : 1f;
+    return Math.max(1, Math.round(millis / s));
+  }
+
   int duration(int millis) {
-    return motionEnabled && android.animation.ValueAnimator.areAnimatorsEnabled() ? millis : 0;
+    return scaledDuration(
+        millis, motionEnabled && android.animation.ValueAnimator.areAnimatorsEnabled(), animationSpeed());
   }
 
   boolean hapticsEnabled() {
@@ -427,7 +445,16 @@ final class GallerySettings {
 
     LinearLayout viewer = section(list, "Motion and gestures");
     choiceRow(viewer, "Double-tap zoom", "zoom", ZOOM_LABELS, 1, index -> {});
-    switchRow(viewer, "Animate transitions", "motion", true, null);
+    switchRow(
+        viewer,
+        "Animate transitions",
+        "motion",
+        true,
+        enabled -> updateAnimSpeedRowState(enabled));
+    animSpeedValue =
+        choiceRow(viewer, "Animation speed", "animSpeed", ANIM_SPEED_LABELS, 2, index -> {});
+    animSpeedRow = (View) animSpeedValue.getParent();
+    updateAnimSpeedRowState(motionEnabled);
     switchRow(viewer, "Haptic feedback", "haptics", true, null);
 
     LinearLayout playback = section(list, "Video and viewer");
@@ -504,6 +531,13 @@ final class GallerySettings {
     return scroll;
   }
 
+  private void updateAnimSpeedRowState(boolean enabled) {
+    if (animSpeedRow == null) return;
+    animSpeedRow.setEnabled(enabled);
+    animSpeedRow.setClickable(enabled);
+    animSpeedRow.setAlpha(enabled ? 1f : .45f);
+  }
+
   private String hiddenAlbumsSummary() {
     int count = hiddenAlbums.size();
     return count == 0 ? "None" : count + (count == 1 ? " album" : " albums");
@@ -514,6 +548,8 @@ final class GallerySettings {
     if (hiddenAlbumsValue != null) hiddenAlbumsValue.setText(hiddenAlbumsSummary());
     if (sizeValue != null) sizeValue.setText(SIZES[sizeChoice]);
     if (photoColumnsValue != null) photoColumnsValue.setText(COLUMN_LABELS[photoColumnsChoice]);
+    if (animSpeedValue != null) animSpeedValue.setText(ANIM_SPEED_LABELS[animSpeedChoice]);
+    updateAnimSpeedRowState(motionEnabled);
     if (hdrBrightnessValue != null) hdrBrightnessValue.setText(HDR_LABELS[hdrBrightnessChoice]);
     if (photoSortValue != null) photoSortValue.setText(PHOTO_SORT_LABELS[photoSortChoice]);
     if (albumSortValue != null) albumSortValue.setText(ALBUM_SORT_LABELS[albumSortChoice]);
@@ -642,7 +678,8 @@ final class GallerySettings {
       if (summary.expiredStacks() > 0) {
         int n = summary.expiredStacks();
         String size = Formatter.formatShortFileSize(a, summary.expiredBytes());
-        trashCleanupValue.setText(n + (n == 1 ? " item · " : " items · ") + size);
+        trashCleanupValue.setText(
+            a.getResources().getQuantityString(R.plurals.trash_items_size, n, n, size));
         trashCleanupRow.setVisibility(View.VISIBLE);
         if (trashCleanupDivider != null) trashCleanupDivider.setVisibility(View.VISIBLE);
       } else {

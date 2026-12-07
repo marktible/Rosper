@@ -4,7 +4,7 @@
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO"/>
     <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED"/>
     <uses-permission android:name="android.permission.MANAGE_MEDIA" tools:ignore="ProtectedPermissions"/>
-    <application android:theme="@style/Theme.Rosper" android:label="Rosper" android:icon="@drawable/mark" android:allowBackup="false" android:supportsRtl="true">
+    <application android:theme="@style/Theme.Rosper" android:label="Rosper" android:icon="@drawable/mark" android:allowBackup="false" android:fullBackupContent="false" android:dataExtractionRules="@xml/data_extraction_rules" android:supportsRtl="true" tools:targetApi="s">
         <activity android:name=".MainActivity" android:exported="true" android:colorMode="wideColorGamut" android:windowSoftInputMode="adjustResize" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden">
             <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
             <intent-filter><action android:name="android.intent.action.VIEW"/><category android:name="android.intent.category.DEFAULT"/><data android:mimeType="image/*"/><data android:mimeType="video/*"/></intent-filter>

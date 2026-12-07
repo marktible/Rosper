@@ -38,7 +38,9 @@ final class ExifFormat {
     String model = trim(ex.getAttribute(ExifInterface.TAG_MODEL));
     String camera = combineCamera(make, model);
     String lens = trim(ex.getAttribute(ExifInterface.TAG_LENS_MODEL));
-    String focal = formatFocal(ex.getAttributeDouble(ExifInterface.TAG_FOCAL_LENGTH, -1));
+    double focalMm = ex.getAttributeDouble(ExifInterface.TAG_FOCAL_LENGTH, -1);
+    String focal = formatFocal(focalMm);
+    int focal35 = ex.getAttributeInt(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, 0);
     String aperture = formatAperture(ex.getAttributeDouble(ExifInterface.TAG_F_NUMBER, -1));
     String shutter = formatExposure(ex.getAttributeDouble(ExifInterface.TAG_EXPOSURE_TIME, -1));
     String iso = formatIso(ex.getAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY));
@@ -50,10 +52,20 @@ final class ExifFormat {
     if (!camera.isEmpty()) fields.put("Camera", camera);
     if (!lens.isEmpty()) fields.put("Lens", lens);
     if (!captured.isEmpty()) fields.put("Captured", captured);
-    if (!focal.isEmpty()) fields.put("Focal length", focal);
+    if (!focal.isEmpty()) fields.put("Focal length", withEquivalent(focal, focal35, focalMm));
     if (!aperture.isEmpty()) fields.put("Aperture", aperture);
     if (!shutter.isEmpty()) fields.put("Shutter speed", shutter);
     if (!iso.isEmpty()) fields.put("ISO", iso);
+    String bias =
+        formatExposureBias(ex.getAttributeDouble(ExifInterface.TAG_EXPOSURE_BIAS_VALUE, 0));
+    if (!bias.isEmpty()) fields.put("Exposure bias", bias);
+    if (ex.hasAttribute(ExifInterface.TAG_FLASH)) {
+      fields.put("Flash", formatFlash(ex.getAttributeInt(ExifInterface.TAG_FLASH, 0)));
+    }
+    if (ex.hasAttribute(ExifInterface.TAG_WHITE_BALANCE)) {
+      String wb = formatWhiteBalance(ex.getAttributeInt(ExifInterface.TAG_WHITE_BALANCE, -1));
+      if (!wb.isEmpty()) fields.put("White balance", wb);
+    }
     if (!colorSpace.isEmpty()) fields.put("Color space", colorSpace);
     if (!description.isEmpty()) fields.put("Description", description);
     if (!copyright.isEmpty()) fields.put("Copyright", copyright);
@@ -83,28 +95,48 @@ final class ExifFormat {
     return value == null ? "" : value.trim();
   }
 
-  private static String combineCamera(String make, String model) {
+  static String combineCamera(String make, String model) {
     if (model.isEmpty()) return make;
     if (make.isEmpty()) return model;
     if (model.toLowerCase(Locale.ROOT).startsWith(make.toLowerCase(Locale.ROOT))) return model;
     return make + " " + model;
   }
 
-  private static String formatFocal(double mm) {
+  static String formatFocal(double mm) {
     if (mm <= 0 || Double.isNaN(mm)) return "";
     long rounded = Math.round(mm);
     if (Math.abs(mm - rounded) < 0.05) return rounded + " mm";
     return String.format(Locale.US, "%.1f mm", mm);
   }
 
-  private static String formatAperture(double fNumber) {
+  private static String withEquivalent(String focal, int focal35, double focalMm) {
+    if (focal35 <= 0 || Math.round(focalMm) == focal35) return focal;
+    return focal + " (" + focal35 + " mm eq.)";
+  }
+
+  static String formatExposureBias(double ev) {
+    if (Double.isNaN(ev) || Math.abs(ev) < 0.05) return "";
+    return String.format(Locale.US, "%+.1f EV", ev);
+  }
+
+  static String formatFlash(int value) {
+    return (value & 1) != 0 ? "Fired" : "Did not fire";
+  }
+
+  static String formatWhiteBalance(int value) {
+    if (value == 0) return "Auto";
+    if (value == 1) return "Manual";
+    return "";
+  }
+
+  static String formatAperture(double fNumber) {
     if (fNumber <= 0 || Double.isNaN(fNumber)) return "";
     long rounded = Math.round(fNumber);
     if (Math.abs(fNumber - rounded) < 0.04) return "f/" + rounded;
     return String.format(Locale.US, "f/%.1f", fNumber);
   }
 
-  private static String formatExposure(double seconds) {
+  static String formatExposure(double seconds) {
     if (seconds <= 0 || Double.isNaN(seconds)) return "";
     if (seconds >= 0.5) {
       long whole = Math.round(seconds);
@@ -115,14 +147,14 @@ final class ExifFormat {
     return "1/" + denom + " s";
   }
 
-  private static String formatIso(String raw) {
+  static String formatIso(String raw) {
     String clean = trim(raw);
     if (clean.isEmpty()) return "";
     int space = clean.indexOf(' ');
     return space > 0 ? clean.substring(0, space) : clean;
   }
 
-  private static String formatDate(String raw) {
+  static String formatDate(String raw) {
     if (raw.length() >= 19 && raw.charAt(4) == ':' && raw.charAt(7) == ':') {
       return raw.substring(0, 4)
           + "-"
@@ -135,7 +167,7 @@ final class ExifFormat {
     return raw;
   }
 
-  private static String formatColorSpace(int value) {
+  static String formatColorSpace(int value) {
     if (value == ExifInterface.COLOR_SPACE_S_RGB) return "sRGB";
     if (value == ExifInterface.COLOR_SPACE_UNCALIBRATED) return "Uncalibrated / Wide gamut";
     return "";

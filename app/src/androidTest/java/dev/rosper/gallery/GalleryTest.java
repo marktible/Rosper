@@ -1987,4 +1987,101 @@ public class GalleryTest {
       }
     }
   }
+
+  @Test
+  public void parallelViewerTransitionsAllowOpeningNextPhotoWhilePreviousCloses() throws Exception {
+    var first = asset("original.jpg");
+    var second = asset("alpha.jxl");
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      await(
+          activity,
+          a ->
+              activePage(a) != null
+                  && described(a.getWindow().getDecorView(), "Reading library…") == null);
+      activity.onActivity(
+          a ->
+              galleryTimeline(a)
+                  .show(
+                      List.of(
+                          new Library.Stack(List.of(first), null),
+                          new Library.Stack(List.of(second), null)),
+                      false));
+      await(
+          activity,
+          a ->
+              galleryTimeline(a).visibleTile(first) != null
+                  && galleryTimeline(a).visibleTile(second) != null);
+      var firstTile = new android.widget.ImageView[1];
+      var secondTile = new android.widget.ImageView[1];
+      var parallelObserved = new AtomicBoolean();
+      activity.onActivity(
+          a -> {
+            firstTile[0] = galleryTimeline(a).visibleTile(first);
+            secondTile[0] = galleryTimeline(a).visibleTile(second);
+            ((View) firstTile[0].getParent().getParent()).performClick();
+            var root = (ViewGroup) a.findViewById(android.R.id.content);
+            var appRoot = (ViewGroup) root.getChildAt(0);
+            appRoot.postDelayed(
+                () -> {
+                  // Immediately exit while the first photo is still opening, then open the second.
+                  a.getOnBackPressedDispatcher().onBackPressed();
+                  ((View) secondTile[0].getParent().getParent()).performClick();
+                  // Library + closing first viewer + opening second viewer run in parallel.
+                  if (appRoot.getChildCount() >= 3) parallelObserved.set(true);
+                },
+                85);
+          });
+      await(
+          activity,
+          a ->
+              parallelObserved.get()
+                  && described(a.getWindow().getDecorView(), "alpha.jxl") != null
+                  && photo(a) != null
+                  && photo(a).getDrawable() != null);
+      activity.onActivity(
+          a -> {
+            assertEquals(View.VISIBLE, firstTile[0].getVisibility());
+            a.getOnBackPressedDispatcher().onBackPressed();
+          });
+      await(activity, a -> described(a.getWindow().getDecorView(), "Back to library") == null);
+      activity.onActivity(
+          a -> {
+            assertEquals(View.VISIBLE, firstTile[0].getVisibility());
+            assertEquals(View.VISIBLE, secondTile[0].getVisibility());
+          });
+    }
+  }
+
+  @Test
+  public void animationSpeedSettingScalesDurationsAndPersists() throws Exception {
+    var prefs = context.getSharedPreferences("appearance", 0);
+    boolean hadSpeed = prefs.contains("animSpeed");
+    int priorSpeed = prefs.getInt("animSpeed", 2);
+    prefs.edit().remove("animSpeed").commit();
+    try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+      openFromOptions(activity, "Settings");
+      await(activity, GalleryTest::settingsOpen);
+      activity.onActivity(
+          a -> {
+            assertEquals(1.0f, a.settings.animationSpeed(), .0001f);
+            assertEquals(200, a.settings.duration(200));
+            assertTrue(
+                ((View) described(a.getWindow().getDecorView(), "Animation speed").getParent())
+                    .performClick());
+          });
+      tapText("2× (Snappy)");
+      await(activity, a -> a.settings.animationSpeed() == 2.0f && a.settings.duration(200) == 100);
+      activity.recreate();
+      await(activity, GalleryTest::settingsOpen);
+      activity.onActivity(
+          a -> {
+            assertEquals(2.0f, a.settings.animationSpeed(), .0001f);
+            assertEquals(100, a.settings.duration(200));
+            assertNotNull(described(a.getWindow().getDecorView(), "2× (Snappy)"));
+          });
+    } finally {
+      if (hadSpeed) prefs.edit().putInt("animSpeed", priorSpeed).commit();
+      else prefs.edit().remove("animSpeed").commit();
+    }
+  }
 }

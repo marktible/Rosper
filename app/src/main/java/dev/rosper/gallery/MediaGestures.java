@@ -192,11 +192,13 @@ final class MediaGestures {
 
   private void stepBounce() {
     if (!bouncing) return;
+    float speed = settings.animationSpeed();
+    float omega = BOUNCE_OMEGA * speed;
     float t = Math.max(0f, (AnimationUtils.currentAnimationTimeMillis() - bounceStartMs) / 1000f);
     float d0 = bounceFrom - 1f;
-    float exp = (float) Math.exp(-BOUNCE_OMEGA * t);
-    float displacement = d0 * (1f + BOUNCE_OMEGA * t) * exp;
-    if (t >= 0.45f || Math.abs(displacement) < .001f) {
+    float exp = (float) Math.exp(-omega * t);
+    float displacement = d0 * (1f + omega * t) * exp;
+    if (t >= 0.45f / Math.max(0.25f, speed) || Math.abs(displacement) < .001f) {
       bouncing = false;
       overscale = 1f;
       viewport.overscale(1f, bouncePivotX, bouncePivotY);

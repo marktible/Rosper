@@ -1,6 +1,7 @@
 package dev.rosper.gallery;
 
 import android.animation.ValueAnimator;
+import android.annotation.SuppressLint;
 import android.graphics.*;
 import android.os.Bundle;
 import android.os.SystemClock;
@@ -13,6 +14,7 @@ import com.google.android.material.appbar.AppBarLayout;
 import java.util.List;
 
 /** A right-edge handle with its own touch target, independent of grid paging gestures. */
+@SuppressLint("ViewConstructor")
 final class ScrollHandle extends View {
   private static final long EXCLUSION_THROTTLE_MS = 120L;
   private final MainActivity a;
@@ -158,14 +160,17 @@ final class ScrollHandle extends View {
   private boolean usable() {
     return timeline != null
         && getVisibility() == VISIBLE
-        && stage.getVisibility() == VISIBLE
-        && timeline.view.getVisibility() == VISIBLE
+        && timeline.view.isShown()
         && timeline.view.getWidth() > 0
         && timeline.scrollDistance() > 0;
   }
 
   private float trackTop() {
-    return dragging ? dragTop : Math.max(0, stage.getTop()) + dp4;
+    if (dragging) return dragTop;
+    return (stage.getVisibility() == VISIBLE
+            ? Math.max(0, stage.getTop())
+            : Math.max(0, header.getBottom()))
+        + dp4;
   }
 
   private float thumbHeight(float topTrack) {

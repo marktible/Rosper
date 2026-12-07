@@ -107,6 +107,12 @@ final class TrashRetention {
 
   void applySync(SyncResult sync) {
     if (sync == null) return;
+    synchronized (prefsLock) {
+      applySyncLocked(sync);
+    }
+  }
+
+  private void applySyncLocked(SyncResult sync) {
     boolean changed = false;
     if (prefs.getString(KEY_SEEN, "{}").equals(sync.seenRaw)) {
       if (!sync.seenRaw.equals(lastSeenRaw)) {
@@ -132,13 +138,18 @@ final class TrashRetention {
   }
 
   void ensureLoaded() {
-    ensureSeenLoaded();
-    ensureSnoozedLoaded();
+    synchronized (prefsLock) {
+      ensureSeenLoaded();
+      ensureSnoozedLoaded();
+    }
   }
 
   long revision() {
-    ensureLoaded();
-    return revision;
+    synchronized (prefsLock) {
+      ensureSeenLoaded();
+      ensureSnoozedLoaded();
+      return revision;
+    }
   }
 
   private void ensureSeenLoaded() {
@@ -206,9 +217,11 @@ final class TrashRetention {
   }
 
   long seenAt(Library.Item item) {
-    ensureSeenLoaded();
-    Long ts = seenCache.get(item.uri().toString());
-    return ts != null ? ts : 0L;
+    synchronized (prefsLock) {
+      ensureSeenLoaded();
+      Long ts = seenCache.get(item.uri().toString());
+      return ts != null ? ts : 0L;
+    }
   }
 
   long expiresAt(Library.Item item, int autoDeleteDays) {
@@ -248,7 +261,14 @@ final class TrashRetention {
   }
 
   Summary summarize(List<Library.Stack> trash, int autoDeleteDays, long nowMs) {
-    ensureLoaded();
+    synchronized (prefsLock) {
+      return summarizeLocked(trash, autoDeleteDays, nowMs);
+    }
+  }
+
+  private Summary summarizeLocked(List<Library.Stack> trash, int autoDeleteDays, long nowMs) {
+    ensureSeenLoaded();
+    ensureSnoozedLoaded();
     if (trash.isEmpty()) return Summary.EMPTY;
     int totalStacks = 0, expiredStacks = 0, dueStacks = 0, urgentStacks = 0;
     long totalBytes = 0L, expiredBytes = 0L, dueBytes = 0L, nextExpiryMs = 0L;

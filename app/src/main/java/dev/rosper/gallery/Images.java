@@ -74,7 +74,7 @@ final class Images {
           1,
           5,
           TimeUnit.SECONDS,
-          new ArrayBlockingQueue<>(32),
+          new LinkedBlockingQueue<>(),
           task ->
               new Thread(
                   () -> {
@@ -82,8 +82,8 @@ final class Images {
                         android.os.Process.THREAD_PRIORITY_BACKGROUND);
                     task.run();
                   },
-                  "rosper-tile-cache"),
-          new ThreadPoolExecutor.DiscardPolicy());
+                  "rosper-tile-cache"));
+  private final AtomicInteger pendingDiskSaves = new AtomicInteger();
   private final ArrayDeque<Library.Item> waiting = new ArrayDeque<>();
   private final Runnable warmNext = this::warmNext;
   private Future<?> warmJob;
@@ -102,7 +102,7 @@ final class Images {
         @Override
         public void onTrimMemory(int level) {
           if (level >= TRIM_MEMORY_BACKGROUND) cache.evictAll();
-          else if (level >= TRIM_MEMORY_UI_HIDDEN) cache.trimToSize(cache.maxSize() / 2);
+          else if (level >= TRIM_MEMORY_RUNNING_LOW) cache.trimToSize(cache.maxSize() / 2);
         }
 
         @Override
@@ -156,16 +156,45 @@ final class Images {
       if (done != null) done.run();
       return;
     }
-    diskWriter.execute(
-        () -> {
-          if (diskDir.isDirectory()) {
-            File[] files = diskDir.listFiles();
-            if (files != null) {
-              for (File file : files) file.delete();
+    boolean queued =
+        submitDiskTask(
+            () -> {
+              if (diskDir.isDirectory()) {
+                File[] files = diskDir.listFiles();
+                if (files != null) {
+                  for (File file : files) file.delete();
+                }
+              }
+              if (done != null && !closed) main.post(done);
+            },
+            true);
+    if (!queued && done != null) {
+      if (closed) done.run();
+      else main.post(done);
+    }
+  }
+
+  /**
+   * Queues work on the single disk thread. Non-essential tasks are skipped when too many are
+   * pending; essential tasks always run. Returns false if the task was not queued.
+   */
+  private boolean submitDiskTask(Runnable task, boolean essential) {
+    if (!essential && pendingDiskSaves.get() >= 32) return false;
+    pendingDiskSaves.incrementAndGet();
+    try {
+      diskWriter.execute(
+          () -> {
+            try {
+              task.run();
+            } finally {
+              pendingDiskSaves.decrementAndGet();
             }
-          }
-          if (done != null && !closed) main.post(done);
-        });
+          });
+      return true;
+    } catch (RejectedExecutionException ignored) {
+      pendingDiskSaves.decrementAndGet();
+      return false;
+    }
   }
 
   void cancel(Future<?> task) {
@@ -201,7 +230,7 @@ final class Images {
     if (Looper.myLooper() == Looper.getMainLooper()) pruneWaiting.run();
     else if (!closed) main.post(pruneWaiting);
     if (purgeDisk && !closed) {
-      diskWriter.execute(() -> purgeDiskTiles(targets, removedKeys));
+      submitDiskTask(() -> purgeDiskTiles(targets, removedKeys), true);
     }
   }
 
@@ -391,7 +420,7 @@ final class Images {
         long now = System.currentTimeMillis();
         if (now - existing.lastModified() > DISK_TOUCH_INTERVAL_MS && !closed) {
           File touch = existing;
-          diskWriter.execute(() -> touch.setLastModified(now));
+          submitDiskTask(() -> touch.setLastModified(now), false);
         }
       } else {
         existing.delete();
@@ -479,7 +508,7 @@ final class Images {
       }
       if (path != null && !fromDisk && b.getConfig() != Bitmap.Config.HARDWARE) {
         Bitmap toSave = b;
-        diskWriter.execute(() -> saveTile(path, toSave));
+        submitDiskTask(() -> saveTile(path, toSave), false);
       }
     }
     return b;
@@ -795,8 +824,14 @@ final class Images {
       }
     }
 
+    private void requireOpen() throws IOException {
+      if (handle == 0) throw new IOException("Image session is closed");
+    }
+
     synchronized Bitmap thumbnail() throws IOException {
-      int reduction = Math.min(info.optInt("width") / w, info.optInt("height") / h);
+      requireOpen();
+      int reduction =
+          w > 0 && h > 0 ? Math.min(info.optInt("width") / w, info.optInt("height") / h) : 0;
       if (reduction >= 4) {
         byte[] jpeg = Native.thumbnailJpeg(handle);
         if (jpeg != null) {
@@ -827,6 +862,7 @@ final class Images {
     }
 
     synchronized Bitmap detail(Rect area, int width, int height) throws IOException {
+      requireOpen();
       Bitmap b = Bitmap.createBitmap(width, height, config, true, color);
       Native.region(handle, area.left, area.top, area.width(), area.height(), width, height, b);
       return b;
@@ -837,6 +873,7 @@ final class Images {
     }
 
     synchronized Bitmap render(int index, Bitmap reuse) throws IOException {
+      requireOpen();
       Bitmap b =
           reuse != null
                   && !reuse.isRecycled()
@@ -859,6 +896,10 @@ final class Images {
 
     @androidx.annotation.RequiresApi(34)
     private void applyGainmap(Bitmap base, JSONObject config) throws IOException {
+      if (config == null || !hasGainmapArrays(config)) {
+        if (base.hasGainmap()) base.setGainmap(null);
+        return;
+      }
       if (gainmapBitmap == null) {
         Bitmap map =
             Bitmap.createBitmap(
@@ -887,12 +928,22 @@ final class Images {
       base.setGainmap(map);
     }
 
+    private static boolean hasGainmapArrays(JSONObject config) {
+      return config.optJSONArray("ratio_min") != null
+          && config.optJSONArray("ratio_max") != null
+          && config.optJSONArray("gamma") != null
+          && config.optJSONArray("epsilon_sdr") != null
+          && config.optJSONArray("epsilon_hdr") != null;
+    }
+
     private static float[] triple(JSONObject config, String name) {
-      JSONArray a = config.optJSONArray(name);
+      JSONArray a = config == null ? null : config.optJSONArray(name);
+      if (a == null) return new float[] {0f, 0f, 0f};
       return new float[] {(float) a.optDouble(0), (float) a.optDouble(1), (float) a.optDouble(2)};
     }
 
     synchronized void export(Context ctx, android.net.Uri uri) throws IOException {
+      requireOpen();
       try (ParcelFileDescriptor fd = ctx.getContentResolver().openFileDescriptor(uri, "wt")) {
         if (fd == null) throw new IOException("Cannot open destination");
         Native.exportJpeg(handle, fd.detachFd());

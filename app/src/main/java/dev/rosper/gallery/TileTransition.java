@@ -1,8 +1,10 @@
 package dev.rosper.gallery;
 
 import android.animation.*;
+import android.annotation.SuppressLint;
 import android.graphics.*;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
 import android.view.*;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -10,33 +12,49 @@ import androidx.core.view.OneShotPreDrawListener;
 import java.util.function.Consumer;
 
 /** Draws moving media and its backdrop between a gallery tile and the viewer controls. */
+@SuppressLint("ViewConstructor")
 final class TileTransition extends View {
   private final FrameLayout viewer;
   private final SwipeStage media;
   private final ImageView tile;
+  private final Drawable initialTileDrawable;
   private final ColorDrawable backdrop;
   private boolean towardViewer;
   private final int duration;
   private final Consumer<Float> chrome;
   private final Consumer<Boolean> complete;
   private final Bitmap bitmap;
+  private final GallerySettings settings;
   private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
   private final Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
   private final BitmapShader shader;
   private final Matrix transform = new Matrix();
   private final Rect tileClip = new Rect();
   private final RectF start = new RectF(), end = new RectF(), bounds = new RectF();
-  private final RectF mediaBounds = new RectF(), endClip = new RectF(), shadowBounds = new RectF();
+  private final RectF startClip = new RectF(), endClip = new RectF(), activeClip = new RectF();
+  private final RectF mediaBounds = new RectF(), shadowBounds = new RectF();
+  private final RectF grabBounds = new RectF(), grabClip = new RectF();
+  private final RectF fromBounds = new RectF(), fromClip = new RectF();
+  private final RectF lastDrawnBounds = new RectF(), lastDrawnClip = new RectF();
+  private final int[] tmpOrigin = new int[2], tmpPoint = new int[2];
   private final Path outline = new Path();
   private View exitMedia;
   private float initialBackdrop = 1f, initialChrome = 1f;
   private float releaseVelocityX, releaseVelocityY, driftX, driftY;
   private float lastChrome = -1f;
+  private float currentBackdropFactor, currentChromeFactor, lastDrawnCorner;
+  private float grabBackdrop, grabChrome, grabCorner;
+  private float fromBackdrop, fromChrome, fromCorner, fromProgress;
+  private float settleFraction, mediaAlpha = 1f;
+  private boolean customPath;
+  private RectF midFlightStartBounds;
+  private float midFlightStartCorner, midFlightStartBackdrop;
+  Runnable onStartClosing;
   private ValueAnimator animator;
   private VelocityTracker velocityTracker;
   private float downX, downY, heldProgress;
   private boolean tracking, dragging;
-  private final int slop, radius, dragMinTravel, dismissDragThreshold, flingVelocity;
+  private final int slop, radius, dismissCornerMax, dragMinTravel, dismissDragThreshold, flingVelocity;
   private final int shadowSpreadOuter, shadowSpreadInner, shadowOffsetOuter, shadowOffsetInner;
   private OneShotPreDrawListener pending;
   private boolean finished;
@@ -56,6 +74,7 @@ final class TileTransition extends View {
     this.viewer = viewer;
     this.media = media;
     this.tile = tile;
+    this.initialTileDrawable = tile.getDrawable();
     this.bitmap = bitmap;
     this.towardViewer = opening;
     this.duration = duration;
@@ -68,7 +87,12 @@ final class TileTransition extends View {
             : new BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
     paint.setShader(shader);
     var context = getContext();
-    radius = Ui.dp(context, 9);
+    settings = context instanceof MainActivity ma ? ma.settings : null;
+    radius =
+        context instanceof MainActivity ma
+            ? ma.dp(ma.settings.tileCornerRadiusDp())
+            : Ui.dp(context, 9);
+    dismissCornerMax = Ui.dp(context, 16);
     dragMinTravel = Ui.dp(context, 96);
     dismissDragThreshold = Ui.dp(context, 36);
     shadowSpreadOuter = Ui.dp(context, 8);
@@ -78,6 +102,37 @@ final class TileTransition extends View {
     var config = ViewConfiguration.get(context);
     slop = config.getScaledTouchSlop();
     flingVelocity = Math.max(config.getScaledMinimumFlingVelocity(), Ui.dp(context, 420));
+  }
+
+  ImageView tile() {
+    return tile;
+  }
+
+  boolean isTileBound() {
+    return tile.getDrawable() == initialTileDrawable;
+  }
+
+  boolean currentVisualBounds(RectF out) {
+    if (finished || lastDrawnBounds.isEmpty()) return false;
+    out.set(lastDrawnBounds);
+    return true;
+  }
+
+  float currentVisualCorner() {
+    return lastDrawnCorner;
+  }
+
+  float currentVisualBackdrop() {
+    return currentBackdropFactor;
+  }
+
+  void startFromMidFlight(RectF initialBounds, float initialCorner, float initialBackdropFactor) {
+    if (initialBounds != null && !initialBounds.isEmpty()) {
+      midFlightStartBounds = new RectF(initialBounds);
+      midFlightStartCorner = initialCorner;
+      midFlightStartBackdrop = Math.max(0f, Math.min(1f, initialBackdropFactor));
+    }
+    start();
   }
 
   void startFrom(
@@ -97,12 +152,30 @@ final class TileTransition extends View {
   }
 
   void start() {
-    tile.getLocalVisibleRect(tileClip);
+    boolean tileVisible = tile.getLocalVisibleRect(tileClip);
     viewer.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
     if (towardViewer) media.setVisibility(INVISIBLE);
     tile.setVisibility(INVISIBLE);
     viewer.addView(this, 1, new FrameLayout.LayoutParams(-1, -1));
-    update(towardViewer ? 0 : 1);
+    if (midFlightStartBounds != null) {
+      fromBounds.set(midFlightStartBounds);
+      fromClip.set(midFlightStartBounds);
+      fromCorner = midFlightStartCorner;
+      fromBackdrop = midFlightStartBackdrop;
+      fromChrome = 0f;
+      fromProgress = midFlightStartBackdrop;
+      customPath = true;
+      settleFraction = 0f;
+      applyVisualState(
+          midFlightStartBounds,
+          midFlightStartBounds,
+          midFlightStartCorner,
+          midFlightStartBackdrop,
+          0f,
+          midFlightStartBackdrop);
+    } else {
+      updateStandard(towardViewer ? 0f : 1f);
+    }
     pending =
         OneShotPreDrawListener.add(
             viewer,
@@ -110,29 +183,54 @@ final class TileTransition extends View {
               pending = null;
               if (!tile.isAttachedToWindow()
                   || tile.getWidth() == 0
+                  || !tileVisible
                   || tileClip.isEmpty()
                   || media.getWidth() == 0
                   || media.getHeight() == 0) {
                 finish();
                 return;
               }
-              int[] origin = new int[2], point = new int[2];
-              viewer.getLocationInWindow(origin);
-              tile.getLocationInWindow(point);
-              start.set(
-                  point[0] - origin[0],
-                  point[1] - origin[1],
-                  point[0] - origin[0] + tile.getWidth(),
-                  point[1] - origin[1] + tile.getHeight());
-              media.getLocationInWindow(point);
-              setMediaBounds(point[0] - origin[0], point[1] - origin[1]);
+              if (!updateTileRects()) {
+                finish();
+                return;
+              }
+              media.getLocationInWindow(tmpPoint);
+              setMediaBounds(tmpPoint[0] - tmpOrigin[0], tmpPoint[1] - tmpOrigin[1]);
               media.setVisibility(INVISIBLE);
-              if (!tracking) settle(towardViewer, duration, 0f);
+              if (midFlightStartBounds != null) {
+                midFlightStartBounds = null;
+                if (!tracking) settleCustom(true, scaledRemainingDuration(true), 0f, 0f);
+              } else {
+                updateStandard(towardViewer ? 0f : 1f);
+                if (!tracking) settleStandard(towardViewer, duration, 0f);
+              }
             });
+  }
+
+  private boolean updateTileRects() {
+    viewer.getLocationInWindow(tmpOrigin);
+    tile.getLocationInWindow(tmpPoint);
+    float left = tmpPoint[0] - tmpOrigin[0];
+    float top = tmpPoint[1] - tmpOrigin[1];
+    start.set(left, top, left + tile.getWidth(), top + tile.getHeight());
+    if (!tile.getLocalVisibleRect(tileClip) || tileClip.isEmpty()) {
+      return false;
+    }
+    startClip.set(
+        left + tileClip.left,
+        top + tileClip.top,
+        left + tileClip.right,
+        top + tileClip.bottom);
+    return true;
   }
 
   private void setMediaBounds(float x, float y) {
     if (exitMedia == null) {
+      if (bitmap == null || bitmap.getWidth() <= 0 || bitmap.getHeight() <= 0) {
+        end.set(x, y, x + media.getWidth(), y + media.getHeight());
+        endClip.set(end);
+        return;
+      }
       float scale =
           Math.min(
               (float) media.getWidth() / bitmap.getWidth(),
@@ -154,48 +252,145 @@ final class TileTransition extends View {
     if (!endClip.intersect(end)) endClip.set(end);
   }
 
-  private void update(float t) {
+  private void applyChromeAndBackdrop(float backdropFactor, float chromeFactor) {
+    currentBackdropFactor = Math.max(0f, Math.min(1f, backdropFactor));
+    currentChromeFactor = Math.max(0f, Math.min(1f, chromeFactor));
+    backdrop.setAlpha(Math.round(255f * currentBackdropFactor));
+    if (currentChromeFactor != lastChrome) {
+      lastChrome = currentChromeFactor;
+      chrome.accept(currentChromeFactor);
+    }
+  }
+
+  private void applyVisualState(
+      RectF drawBounds,
+      RectF drawClip,
+      float corner,
+      float backdropFactor,
+      float chromeFactor,
+      float nextProgress) {
+    progress = Math.max(0f, Math.min(1f, nextProgress));
+    lastDrawnBounds.set(drawBounds);
+    lastDrawnClip.set(drawClip);
+    lastDrawnCorner = corner;
+    applyChromeAndBackdrop(backdropFactor, chromeFactor);
+    invalidate();
+  }
+
+  private void updateStandard(float t) {
     progress = t;
-    // Ease backdrop softly so the gallery dims gracefully beneath the moving photo.
     float clamped = Math.max(0f, Math.min(1f, t));
-    float bg = 1f - (float) Math.pow(1f - clamped, 1.45f);
-    backdrop.setAlpha(Math.round(255 * initialBackdrop * bg));
+    float bg = initialBackdrop * (1f - (float) Math.pow(1f - clamped, 1.45f));
     float tools = Math.max(0f, (t - .52f) / .48f);
     float nextChrome = initialChrome * Motion.smoothstep(tools);
-    if (nextChrome != lastChrome) {
-      lastChrome = nextChrome;
-      chrome.accept(nextChrome);
+    applyChromeAndBackdrop(bg, nextChrome);
+    invalidate();
+  }
+
+  private void updateCustom(float u) {
+    settleFraction = u;
+    float clamped = Math.max(0f, Math.min(1f, u));
+    float bg;
+    float ch;
+    float nextP;
+    if (towardViewer) {
+      bg = mix(fromBackdrop, 1f, 1f - (float) Math.pow(1f - clamped, 1.35f));
+      float tools = Math.max(0f, (clamped - .38f) / .62f);
+      ch = mix(fromChrome, initialChrome, Motion.smoothstep(tools));
+      nextP = mix(fromProgress, 1f, clamped);
+    } else {
+      bg = fromBackdrop * (1f - clamped);
+      ch = fromChrome * (1f - clamped) * (1f - clamped);
+      nextP = fromProgress * (1f - clamped);
     }
+    progress = Math.max(0f, Math.min(1f, nextP));
+    applyChromeAndBackdrop(bg, ch);
     invalidate();
   }
 
   @Override
   protected void onDraw(Canvas canvas) {
-    float t = progress;
-    bounds.set(
-        mix(start.left, end.left, t), mix(start.top, end.top, t),
-        mix(start.right, end.right, t), mix(start.bottom, end.bottom, t));
-    bounds.offset(driftX, driftY);
-    if (bounds.isEmpty()) return;
+    // Track moving tiles if the user starts scrolling the grid while this photo is still landing.
+    if (!towardViewer && pending == null) {
+      if (tile.isAttachedToWindow()
+          && tile.getWidth() > 0
+          && isTileBound()
+          && updateTileRects()) {
+        mediaAlpha = 1f;
+      } else {
+        mediaAlpha = Math.max(0f, Math.min(1f, progress));
+      }
+    }
 
-    float cl = mix(start.left + tileClip.left, endClip.left, t) + driftX;
-    float ct = mix(start.top + tileClip.top, endClip.top, t) + driftY;
-    float cr = mix(start.left + tileClip.right, endClip.right, t) + driftX;
-    float cb = mix(start.top + tileClip.bottom, endClip.bottom, t) + driftY;
+    float corner;
+    float shadowProgress;
+    if (dragging) {
+      bounds.set(lastDrawnBounds);
+      activeClip.set(lastDrawnClip);
+      corner = lastDrawnCorner;
+      shadowProgress = progress;
+    } else if (customPath) {
+      float u = settleFraction;
+      RectF target = towardViewer ? end : start;
+      RectF targetClip = towardViewer ? endClip : startClip;
+      float targetCorner = towardViewer ? 0f : radius;
+      bounds.set(
+          mix(fromBounds.left, target.left, u),
+          mix(fromBounds.top, target.top, u),
+          mix(fromBounds.right, target.right, u),
+          mix(fromBounds.bottom, target.bottom, u));
+      bounds.offset(driftX, driftY);
+      activeClip.set(
+          mix(fromClip.left, targetClip.left, u),
+          mix(fromClip.top, targetClip.top, u),
+          mix(fromClip.right, targetClip.right, u),
+          mix(fromClip.bottom, targetClip.bottom, u));
+      activeClip.offset(driftX, driftY);
+      corner = mix(fromCorner, targetCorner, u);
+      lastDrawnBounds.set(bounds);
+      lastDrawnClip.set(activeClip);
+      lastDrawnCorner = corner;
+      shadowProgress = progress;
+    } else {
+      float t = progress;
+      bounds.set(
+          mix(start.left, end.left, t),
+          mix(start.top, end.top, t),
+          mix(start.right, end.right, t),
+          mix(start.bottom, end.bottom, t));
+      bounds.offset(driftX, driftY);
+      activeClip.set(
+          mix(startClip.left, endClip.left, t),
+          mix(startClip.top, endClip.top, t),
+          mix(startClip.right, endClip.right, t),
+          mix(startClip.bottom, endClip.bottom, t));
+      activeClip.offset(driftX, driftY);
+      corner = (1f - t) * radius;
+      lastDrawnBounds.set(bounds);
+      lastDrawnClip.set(activeClip);
+      lastDrawnCorner = corner;
+      shadowProgress = t;
+    }
+
+    if (bounds.isEmpty() || mediaAlpha <= .005f) return;
+
     boolean needClip =
-        cl > bounds.left + .5f
-            || ct > bounds.top + .5f
-            || cr < bounds.right - .5f
-            || cb < bounds.bottom - .5f;
-    float corner = (1f - t) * radius;
-    float shadowStrength = (float) Math.sin(Math.PI * Math.max(0f, Math.min(1f, t)));
+        activeClip.left > bounds.left + .5f
+            || activeClip.top > bounds.top + .5f
+            || activeClip.right < bounds.right - .5f
+            || activeClip.bottom < bounds.bottom - .5f;
+    float shadowStrength =
+        (float) Math.sin(Math.PI * Math.max(0f, Math.min(1f, shadowProgress))) * mediaAlpha;
     if (shadowStrength > .02f && !needClip) {
       drawElevationShadow(canvas, corner, shadowStrength);
     }
     int saved = -1;
-    if (needClip || exitMedia != null) {
-      saved = canvas.save();
-      if (needClip) canvas.clipRect(cl, ct, cr, cb);
+    if (needClip || exitMedia != null || mediaAlpha < .995f) {
+      saved =
+          mediaAlpha < .995f
+              ? canvas.saveLayerAlpha(bounds, Math.round(255f * mediaAlpha))
+              : canvas.save();
+      if (needClip) canvas.clipRect(activeClip);
     }
     if (exitMedia != null) {
       if (corner >= .5f) {
@@ -218,7 +413,7 @@ final class TileTransition extends View {
     if (shader != null) {
       if (exitMedia != null) {
         // A video's current frame may look different from its thumbnail.
-        float blend = Math.max(0f, 1f - t / .65f);
+        float blend = Math.max(0f, 1f - progress / .65f);
         if (blend > 0f) {
           int alpha = Math.round(255 * Motion.smoothstep(blend));
           if (alpha > 0) {
@@ -229,6 +424,7 @@ final class TileTransition extends View {
         }
       } else {
         updateShaderMatrix();
+        paint.setAlpha(255);
         if (corner >= .5f) canvas.drawRoundRect(bounds, corner, corner, paint);
         else canvas.drawRect(bounds, paint);
       }
@@ -262,6 +458,9 @@ final class TileTransition extends View {
   }
 
   private void updateShaderMatrix() {
+    if (bitmap == null || shader == null || bitmap.getWidth() <= 0 || bitmap.getHeight() <= 0) {
+      return;
+    }
     float scale =
         Math.max(bounds.width() / bitmap.getWidth(), bounds.height() / bitmap.getHeight());
     transform.setScale(scale, scale);
@@ -271,7 +470,7 @@ final class TileTransition extends View {
     shader.setLocalMatrix(transform);
   }
 
-  private float mix(float a, float b, float t) {
+  private static float mix(float a, float b, float t) {
     return a + (b - a) * t;
   }
 
@@ -282,8 +481,29 @@ final class TileTransition extends View {
     }
   }
 
+  private void captureCurrentFrameInto(RectF targetBounds, RectF targetClip) {
+    if (!lastDrawnBounds.isEmpty()) {
+      targetBounds.set(lastDrawnBounds);
+      targetClip.set(lastDrawnClip.isEmpty() ? lastDrawnBounds : lastDrawnClip);
+    } else if (!start.isEmpty() && !end.isEmpty()) {
+      float t = progress;
+      targetBounds.set(
+          mix(start.left, end.left, t),
+          mix(start.top, end.top, t),
+          mix(start.right, end.right, t),
+          mix(start.bottom, end.bottom, t));
+      targetBounds.offset(driftX, driftY);
+      targetClip.set(
+          mix(startClip.left, endClip.left, t),
+          mix(startClip.top, endClip.top, t),
+          mix(startClip.right, endClip.right, t),
+          mix(startClip.bottom, endClip.bottom, t));
+      targetClip.offset(driftX, driftY);
+    }
+  }
+
   boolean touch(MotionEvent event) {
-    if (!towardViewer || finished) return true;
+    if (!towardViewer || finished) return false;
     switch (event.getActionMasked()) {
       case MotionEvent.ACTION_DOWN:
         tracking = true;
@@ -299,12 +519,47 @@ final class TileTransition extends View {
       case MotionEvent.ACTION_MOVE:
         if (!tracking) break;
         if (velocityTracker != null) velocityTracker.addMovement(event);
+        float dx = event.getX() - downX;
         float dy = event.getY() - downY;
-        if (dy > slop && dy > Math.abs(event.getX() - downX) * 1.2f) dragging = true;
-        if (dragging) {
+        if (!dragging && pending == null && dy > slop && dy > Math.abs(dx) * 1.2f) {
+          dragging = true;
+          captureCurrentFrameInto(grabBounds, grabClip);
+          grabBackdrop = currentBackdropFactor;
+          grabChrome = currentChromeFactor;
+          grabCorner = lastDrawnCorner;
+        }
+        if (dragging && !grabBounds.isEmpty()) {
           float travel = Math.max(dragMinTravel, getHeight() * .30f);
-          update(Math.min(heldProgress, Math.max(0f, heldProgress - (dy - slop) / travel)));
-          if (progress == 0f) returnToTile();
+          float travelY = Math.max(0f, dy - slop);
+          float dismissP = Math.min(1f, travelY / travel);
+          float scale = 1f - .24f * dismissP;
+          float lateralBlend = Math.min(1f, travelY / Math.max(1f, slop * 2f));
+          float moveX = dx * .78f * lateralBlend;
+          float moveY = travelY * .85f;
+          float cx = grabBounds.centerX();
+          float cy = grabBounds.centerY();
+          bounds.set(
+              cx + (grabBounds.left - cx) * scale + moveX,
+              cy + (grabBounds.top - cy) * scale + moveY,
+              cx + (grabBounds.right - cx) * scale + moveX,
+              cy + (grabBounds.bottom - cy) * scale + moveY);
+          activeClip.set(
+              cx + (grabClip.left - cx) * scale + moveX,
+              cy + (grabClip.top - cy) * scale + moveY,
+              cx + (grabClip.right - cx) * scale + moveX,
+              cy + (grabClip.bottom - cy) * scale + moveY);
+          float corner = mix(grabCorner, Math.max(radius, dismissCornerMax), dismissP);
+          float nextBg = grabBackdrop * (1f - dismissP);
+          float nextChrome = grabChrome * (1f - dismissP) * (1f - dismissP);
+          float nextP = heldProgress * (1f - dismissP);
+          applyVisualState(bounds, activeClip, corner, nextBg, nextChrome, nextP);
+          if (dismissP >= 1f) {
+            tracking = false;
+            dragging = false;
+            towardViewer = false;
+            releaseVelocity();
+            finish();
+          }
         }
         break;
       case MotionEvent.ACTION_UP:
@@ -320,14 +575,24 @@ final class TileTransition extends View {
           releaseVelocity();
         }
         tracking = false;
+        boolean wasDragging = dragging;
         float dragDy = event.getY() - downY;
         boolean dismiss =
             event.getActionMasked() == MotionEvent.ACTION_UP
-                && dragging
+                && wasDragging
                 && (dragDy > dismissDragThreshold || (dragDy > slop && vy > flingVelocity));
         dragging = false;
-        if (dismiss) returnToTile(vx, Math.max(0f, vy));
-        else settle(true, remainingDuration(true), vy);
+        if (dismiss) {
+          dismissFromCurrentFrame(vx, Math.max(0f, vy));
+        } else if (pending != null) {
+          // Pre-draw listener will launch the opening animation as soon as layout is ready.
+        } else if (wasDragging) {
+          resumeOpenFromCurrentFrame(vx, vy);
+        } else if (customPath) {
+          resumeOpenFromCurrentFrame(0f, 0f);
+        } else {
+          settleStandard(true, scaledRemainingDuration(true), 0f);
+        }
         break;
       default:
         break;
@@ -335,12 +600,83 @@ final class TileTransition extends View {
     return true;
   }
 
-  private int remainingDuration(boolean opening) {
-    float distance = Math.abs((opening ? 1f : 0f) - progress);
-    return Math.round(Math.min(duration, 120 + 130 * distance));
+  private void dismissFromCurrentFrame(float vx, float vy) {
+    if (!towardViewer || finished) return;
+    towardViewer = false;
+    captureCurrentFrameInto(fromBounds, fromClip);
+    fromCorner = lastDrawnCorner;
+    fromBackdrop = currentBackdropFactor;
+    fromChrome = currentChromeFactor;
+    fromProgress = progress;
+    customPath = true;
+    driftX = 0f;
+    driftY = 0f;
+    if (onStartClosing != null) onStartClosing.run();
+    if (pending != null || fromBounds.isEmpty()) {
+      finish();
+      return;
+    }
+    int millis = scaledRemainingDuration(false);
+    settleCustom(false, millis, vx, vy);
   }
 
-  private void settle(boolean opening, int millis, float dragVelocityY) {
+  private void resumeOpenFromCurrentFrame(float vx, float vy) {
+    if (finished) return;
+    towardViewer = true;
+    captureCurrentFrameInto(fromBounds, fromClip);
+    fromCorner = lastDrawnCorner;
+    fromBackdrop = currentBackdropFactor;
+    fromChrome = currentChromeFactor;
+    fromProgress = progress;
+    customPath = true;
+    driftX = 0f;
+    driftY = 0f;
+    if (pending != null || fromBounds.isEmpty()) {
+      finish();
+      return;
+    }
+    int millis = scaledRemainingDuration(true);
+    settleCustom(true, millis, vx * .35f, vy * .35f);
+  }
+
+  private int scaledRemainingDuration(boolean opening) {
+    float distance = Math.abs((opening ? 1f : 0f) - progress);
+    int base = Math.round(150 + 150 * distance);
+    if (settings != null) return Math.min(duration, settings.duration(base));
+    return Math.round(Math.min(duration, base));
+  }
+
+  private void settleCustom(boolean opening, int millis, float vx, float vy) {
+    stopAnimator();
+    if (millis <= 0) {
+      finish();
+      return;
+    }
+    float durationSec = millis / 1000f;
+    float maxDriftX = getWidth() * .09f;
+    float maxDriftY = getHeight() * .12f;
+    animator = ValueAnimator.ofFloat(0f, 1f);
+    animator.setInterpolator(Motion.EMPHASIZED);
+    animator.setDuration(millis);
+    animator.addUpdateListener(
+        animation -> {
+          float frac = animation.getAnimatedFraction();
+          driftX = Motion.momentumDrift(frac, vx, durationSec, maxDriftX);
+          driftY = Motion.momentumDrift(frac, vy, durationSec, maxDriftY);
+          updateCustom((float) animation.getAnimatedValue());
+        });
+    animator.addListener(
+        new AnimatorListenerAdapter() {
+          @Override
+          public void onAnimationEnd(Animator animation) {
+            animator = null;
+            finish();
+          }
+        });
+    animator.start();
+  }
+
+  private void settleStandard(boolean opening, int millis, float dragVelocityY) {
     stopAnimator();
     float target = opening ? 1f : 0f;
     float dist = target - progress;
@@ -371,7 +707,7 @@ final class TileTransition extends View {
             driftX = Motion.momentumDrift(frac, vx, durationSec, maxDriftX);
             driftY = Motion.momentumDrift(frac, vy, durationSec, maxDriftY);
             float eased = (float) animation.getAnimatedValue();
-            update(Math.max(0f, Math.min(1f, from + dist * eased)));
+            updateStandard(Math.max(0f, Math.min(1f, from + dist * eased)));
           });
     } else {
       animator = ValueAnimator.ofFloat(from, target);
@@ -381,7 +717,7 @@ final class TileTransition extends View {
             float frac = animation.getAnimatedFraction();
             driftX = Motion.momentumDrift(frac, vx, durationSec, maxDriftX);
             driftY = Motion.momentumDrift(frac, vy, durationSec, maxDriftY);
-            update((float) animation.getAnimatedValue());
+            updateStandard((float) animation.getAnimatedValue());
           });
     }
     animator.setDuration(millis);
@@ -412,26 +748,47 @@ final class TileTransition extends View {
     towardViewer = false;
     releaseVelocityX = dragVelocityX;
     releaseVelocityY = dragVelocityY;
-    if (pending != null) finish();
-    else settle(false, remainingDuration(false), dragVelocityY);
+    if (onStartClosing != null) onStartClosing.run();
+    if (pending != null) {
+      finish();
+      return;
+    }
+    if (customPath || dragging) {
+      dragging = false;
+      tracking = false;
+      captureCurrentFrameInto(fromBounds, fromClip);
+      fromCorner = lastDrawnCorner;
+      fromBackdrop = currentBackdropFactor;
+      fromChrome = currentChromeFactor;
+      fromProgress = progress;
+      customPath = true;
+      settleCustom(false, scaledRemainingDuration(false), dragVelocityX, dragVelocityY);
+    } else {
+      settleStandard(false, scaledRemainingDuration(false), dragVelocityY);
+    }
   }
 
   void cancel() {
+    cancel(true);
+  }
+
+  void cancel(boolean restoreTile) {
     if (finished) return;
     stopAnimator();
-    cleanup();
+    cleanup(restoreTile);
   }
 
   private void finish() {
     if (finished) return;
     driftX = 0f;
     driftY = 0f;
-    update(towardViewer ? 1 : 0);
-    cleanup();
+    if (customPath) updateCustom(1f);
+    else updateStandard(towardViewer ? 1f : 0f);
+    cleanup(true);
     complete.accept(towardViewer);
   }
 
-  private void cleanup() {
+  private void cleanup(boolean restoreTile) {
     finished = true;
     releaseVelocity();
     if (pending != null) {
@@ -439,7 +796,7 @@ final class TileTransition extends View {
       pending = null;
     }
     viewer.removeView(this);
-    tile.setVisibility(VISIBLE);
+    if (restoreTile && isTileBound()) tile.setVisibility(VISIBLE);
     media.setVisibility(VISIBLE);
     viewer.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_AUTO);
   }

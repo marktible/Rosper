@@ -1,5 +1,6 @@
 package dev.rosper.gallery;
 
+import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -16,6 +17,7 @@ import java.util.function.IntConsumer;
 import java.util.function.IntPredicate;
 
 /** Routes taps and pinch gestures to the media until a single-finger browse or dismiss drag. */
+@SuppressLint("ViewConstructor")
 final class SwipeStage extends FrameLayout {
   private static final float SPRING_OMEGA_BASE = 24f;
   private static final float SPRING_OMEGA_MAX = 60f;
@@ -429,20 +431,23 @@ final class SwipeStage extends FrameLayout {
     settleDy0 = fromY;
     settleVx0 = settledAxis == 1 || dismissDrag ? velocityX : 0f;
     settleVy0 = settledAxis == 2 || fromY != 0f ? velocityY : 0f;
-    settleOmegaX = springOmega(settleDx0, settleVx0);
-    settleOmegaY = springOmega(settleDy0, settleVy0);
+    float speed = settings.animationSpeed();
+    settleOmegaX = springOmega(settleDx0, settleVx0, speed);
+    settleOmegaY = springOmega(settleDy0, settleVy0, speed);
     settleStartMs = AnimationUtils.currentAnimationTimeMillis();
     settling = true;
     postOnAnimation(settleTick);
   }
 
-  private static float springOmega(float d0, float v0) {
+  private static float springOmega(float d0, float v0, float speed) {
+    float base = SPRING_OMEGA_BASE * speed;
+    float max = Math.max(SPRING_OMEGA_MAX, SPRING_OMEGA_MAX * speed);
     // When release velocity points toward target (d0 * v0 < 0), raising omega to >= |v0 / d0|
     // keeps the critically-damped trajectory strictly monotonic without overshoot.
     if (Math.abs(d0) >= 1f && d0 * v0 < 0f) {
-      return Math.max(SPRING_OMEGA_BASE, Math.min(SPRING_OMEGA_MAX, Math.abs(v0 / d0)));
+      return Math.max(base, Math.min(max, Math.abs(v0 / d0)));
     }
-    return SPRING_OMEGA_BASE;
+    return base;
   }
 
   private void stepSettle() {

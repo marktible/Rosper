@@ -56,7 +56,7 @@
                 android:contentDescription="@string/video_rewind" />
             <ImageButton
                 android:id="@id/exo_play_pause"
-                android:contentDescription="@string/exo_controls_play_description"
+                android:contentDescription="@string/video_play_pause"
                 style="@style/Widget.Rosper.VideoButton.Primary"
                 android:layout_marginHorizontal="4dp" />
             <ImageButton

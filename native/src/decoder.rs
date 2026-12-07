@@ -121,6 +121,10 @@ pub struct Info {
     pub channels: Vec<String>,
     pub gainmap: Option<crate::gainmap::Metadata>,
     pub details: Vec<(String, String)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera_summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gps: Option<[f64; 2]>,
 }
 
 enum Source {
@@ -257,6 +261,175 @@ fn embedded_jpeg_thumbnail(image: &JxlImage) -> Option<Vec<u8>> {
         .then(|| bytes.to_vec())
 }
 
+fn exif_ascii(exif: &exif::Exif, tag: exif::Tag) -> Option<String> {
+    let field = exif.get_field(tag, exif::In::PRIMARY)?;
+    let exif::Value::Ascii(ref vals) = field.value else {
+        return None;
+    };
+    let s = String::from_utf8_lossy(vals.first()?).trim().to_owned();
+    (!s.is_empty()).then_some(s)
+}
+
+fn exif_rational_f64(exif: &exif::Exif, tag: exif::Tag) -> Option<f64> {
+    let field = exif.get_field(tag, exif::In::PRIMARY)?;
+    let exif::Value::Rational(ref vals) = field.value else {
+        return None;
+    };
+    let r = vals.first()?;
+    (r.denom != 0)
+        .then(|| r.to_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn combine_camera(make: Option<&str>, model: Option<&str>) -> Option<String> {
+    match (make, model) {
+        (Some(make), Some(model)) => {
+            if model.to_lowercase().starts_with(&make.to_lowercase()) {
+                Some(model.to_owned())
+            } else {
+                Some(format!("{make} {model}"))
+            }
+        }
+        (Some(make), None) => Some(make.to_owned()),
+        (None, Some(model)) => Some(model.to_owned()),
+        (None, None) => None,
+    }
+}
+
+fn format_focal(mm: f64) -> Option<String> {
+    if !mm.is_finite() || mm <= 0.0 {
+        return None;
+    }
+    let rounded = mm.round();
+    if (mm - rounded).abs() < 0.05 {
+        Some(format!("{rounded:.0} mm"))
+    } else {
+        Some(format!("{mm:.1} mm"))
+    }
+}
+
+fn format_aperture(f_number: f64) -> Option<String> {
+    if !f_number.is_finite() || f_number <= 0.0 {
+        return None;
+    }
+    let rounded = f_number.round();
+    if (f_number - rounded).abs() < 0.04 {
+        Some(format!("f/{rounded:.0}"))
+    } else {
+        Some(format!("f/{f_number:.1}"))
+    }
+}
+
+fn format_exposure(seconds: f64) -> Option<String> {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return None;
+    }
+    if seconds >= 0.5 {
+        let whole = seconds.round();
+        if (seconds - whole).abs() < 0.05 {
+            Some(format!("{whole:.0} s"))
+        } else {
+            Some(format!("{seconds:.1} s"))
+        }
+    } else {
+        let inv = (1.0 / seconds).round();
+        if !inv.is_finite() || inv > u32::MAX as f64 {
+            return None;
+        }
+        let denom = (inv as u64).max(2);
+        Some(format!("1/{denom} s"))
+    }
+}
+
+fn build_camera_summary(exif: &exif::Exif, width: u32, height: u32) -> Option<String> {
+    let make = exif_ascii(exif, exif::Tag::Make);
+    let model = exif_ascii(exif, exif::Tag::Model);
+    let mut parts = Vec::new();
+    if let Some(camera) = combine_camera(make.as_deref(), model.as_deref()) {
+        parts.push(camera);
+    }
+    if let Some(focal) = exif_rational_f64(exif, exif::Tag::FocalLength).and_then(format_focal) {
+        parts.push(focal);
+    }
+    if let Some(aperture) = exif_rational_f64(exif, exif::Tag::FNumber).and_then(format_aperture) {
+        parts.push(aperture);
+    }
+    if let Some(shutter) =
+        exif_rational_f64(exif, exif::Tag::ExposureTime).and_then(format_exposure)
+    {
+        parts.push(shutter);
+    }
+    if let Some(iso) = exif
+        .get_field(exif::Tag::PhotographicSensitivity, exif::In::PRIMARY)
+        .or_else(|| exif.get_field(exif::Tag::ISOSpeed, exif::In::PRIMARY))
+        .and_then(|f| f.value.get_uint(0))
+        .filter(|&v| v > 0)
+    {
+        parts.push(format!("ISO {iso}"));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    if width > 0 && height > 0 {
+        let megapixels = (width as f64 * height as f64) / 1_000_000.0;
+        let mp = if megapixels >= 1.0 {
+            format!("{megapixels:.1} MP")
+        } else {
+            format!("{megapixels:.2} MP")
+        };
+        parts.push(mp);
+    }
+    Some(parts.join(" · "))
+}
+
+fn dms_degrees(exif: &exif::Exif, tag: exif::Tag) -> Option<f64> {
+    let field = exif.get_field(tag, exif::In::PRIMARY)?;
+    let exif::Value::Rational(ref vals) = field.value else {
+        return None;
+    };
+    let [d, m, s] = vals.as_slice() else {
+        return None;
+    };
+    if d.denom == 0 || m.denom == 0 || s.denom == 0 {
+        return None;
+    }
+    let deg = d.to_f64() + m.to_f64() / 60.0 + s.to_f64() / 3600.0;
+    deg.is_finite().then_some(deg)
+}
+
+fn gps_ref_sign(exif: &exif::Exif, tag: exif::Tag, pos: u8, neg: u8) -> Option<f64> {
+    let field = exif.get_field(tag, exif::In::PRIMARY)?;
+    let exif::Value::Ascii(ref vals) = field.value else {
+        return None;
+    };
+    let s = std::str::from_utf8(vals.first()?).ok()?.trim();
+    if s.len() != 1 {
+        return None;
+    }
+    let ch = s.as_bytes()[0].to_ascii_uppercase();
+    if ch == pos {
+        Some(1.0)
+    } else if ch == neg {
+        Some(-1.0)
+    } else {
+        None
+    }
+}
+
+fn extract_gps(exif: &exif::Exif) -> Option<[f64; 2]> {
+    let lat_sign = gps_ref_sign(exif, exif::Tag::GPSLatitudeRef, b'N', b'S')?;
+    let lon_sign = gps_ref_sign(exif, exif::Tag::GPSLongitudeRef, b'E', b'W')?;
+    let mut lat = dms_degrees(exif, exif::Tag::GPSLatitude)? * lat_sign;
+    let mut lon = dms_degrees(exif, exif::Tag::GPSLongitude)? * lon_sign;
+    if lat == 0.0 {
+        lat = 0.0;
+    }
+    if lon == 0.0 {
+        lon = 0.0;
+    }
+    ((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)).then_some([lat, lon])
+}
+
 fn render_full_frame(
     img: &mut JxlImage,
     index: usize,
@@ -352,6 +525,14 @@ impl Photo {
                     output_height,
                     FilterType::Triangle,
                 )),
+                DynamicImage::ImageLuma8(luma) => {
+                    DynamicImage::ImageLuma8(image::imageops::resize(
+                        &luma,
+                        output_width,
+                        output_height,
+                        FilterType::Triangle,
+                    ))
+                }
                 other => other.resize_exact(output_width, output_height, FilterType::Triangle),
             };
         }
@@ -375,6 +556,8 @@ impl Photo {
                 } else {
                     Vec::new()
                 },
+                camera_summary: None,
+                gps: None,
             },
         })
     }
@@ -445,6 +628,8 @@ impl Photo {
         } else {
             Vec::new()
         };
+        let mut camera_summary = None;
+        let mut gps = None;
         if include_details
             && let Ok(AuxBoxData::Data(raw)) = image.aux_boxes().first_exif()
             && let Some(tiff) = raw.payload().get(raw.tiff_header_offset() as usize..)
@@ -462,6 +647,8 @@ impl Photo {
                         .collect(),
                 ));
             }
+            camera_summary = build_camera_summary(&exif, width, height);
+            gps = extract_gps(&exif);
         }
         if include_details
             && let AuxBoxData::Data(xml) = image.aux_boxes().first_xml()
@@ -474,7 +661,7 @@ impl Photo {
         let reconstruct = image.jpeg_reconstruction_status() == JpegReconstructionStatus::Available;
         let edge = if display == -2 {
             // Grid tiles are center-cropped. Give the short side enough pixels.
-            ((edge as u64 * width.max(height) as u64).div_ceil(width.min(height) as u64))
+            ((edge as u64 * width.max(height) as u64).div_ceil(width.min(height).max(1) as u64))
                 .min(edge as u64 * 4)
                 .min(8192) as u32
         } else {
@@ -505,13 +692,18 @@ impl Photo {
                 gainmap: None,
                 reconstruct,
                 details,
+                camera_summary,
+                gps,
             },
         })
     }
 
     pub fn export(&self, writer: impl Write) -> Result<()> {
         match &self.source {
-            Source::Jxl(img, _) => img.lock().unwrap().reconstruct_jpeg(writer),
+            Source::Jxl(img, _) => img
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reconstruct_jpeg(writer),
             _ => Err("No JPEG reconstruction data".into()),
         }
     }
@@ -545,7 +737,10 @@ impl Photo {
         let h = self.info.output_height as usize;
         let wide = self.info.half_float;
         let stride = if wide { 8 } else { 4 };
-        if pitch < w * stride || out.len() != pitch * h || index >= self.info.frames {
+        if w.checked_mul(stride).is_none_or(|min_pitch| pitch < min_pitch)
+            || pitch.checked_mul(h).is_none_or(|len| out.len() != len)
+            || index >= self.info.frames
+        {
             return Err("Frame buffer size or index is invalid".into());
         }
         let (img, preview) = match &self.source {
@@ -583,7 +778,7 @@ impl Photo {
             }
             Source::Jxl(img, preview) => (img, preview),
         };
-        let mut img = img.lock().unwrap();
+        let mut img = img.lock().unwrap_or_else(|e| e.into_inner());
         let sw = img.width() as usize;
         let sh = img.height() as usize;
         let meta = &img.image_header().metadata;
@@ -713,7 +908,9 @@ impl Photo {
             return Err("Extra channel view exceeds the memory budget".into());
         }
         let planes = render.image_planar();
-        let plane = &planes[render.color_channels().len() + index];
+        let plane = planes
+            .get(render.color_channels().len() + index)
+            .ok_or("Extra channel plane unavailable")?;
         let pw = plane.width();
         let ph = plane.height();
         let buf = plane.buf();
@@ -835,7 +1032,8 @@ impl Photo {
         let Source::Jxl(img, _) = &self.source else {
             return Err("Region decode requires JPEG XL".into());
         };
-        let mut img = img.lock().unwrap();
+        let mut img = img.lock().unwrap_or_else(|e| e.into_inner());
+        let stride = if self.info.half_float { 8 } else { 4 };
         if output.contains(&0)
             || crop.width == 0
             || crop.height == 0
@@ -849,8 +1047,12 @@ impl Photo {
                 .is_none_or(|y| y > img.height())
             || output[0] > crop.width as usize
             || output[1] > crop.height as usize
-            || pitch < output[0] * if self.info.half_float { 8 } else { 4 }
-            || out.len() != pitch * output[1]
+            || output[0]
+                .checked_mul(stride)
+                .is_none_or(|min_pitch| pitch < min_pitch)
+            || pitch
+                .checked_mul(output[1])
+                .is_none_or(|len| out.len() != len)
         {
             return Err("Invalid detail region".into());
         }
@@ -1485,8 +1687,14 @@ mod tests {
     fn thumbnail_and_gainmap_skip_details_metadata() {
         let tile = open("metadata.jxl", 128, -2);
         assert!(tile.info.details.is_empty());
+        assert!(tile.info.camera_summary.is_none());
+        assert!(tile.info.gps.is_none());
+        let tile_json = serde_json::to_string(&tile.info).unwrap();
+        assert!(!tile_json.contains("camera_summary") && !tile_json.contains("gps"));
         let p = open("gainmap.jxl", 32, 2);
         assert!(p.gainmap.as_ref().unwrap().info.details.is_empty());
+        assert!(p.gainmap.as_ref().unwrap().info.camera_summary.is_none());
+        assert!(p.gainmap.as_ref().unwrap().info.gps.is_none());
         assert!(!p.info.details.is_empty());
     }
 
@@ -1578,6 +1786,8 @@ mod tests {
                 channels: Vec::new(),
                 gainmap: None,
                 details: Vec::new(),
+                camera_summary: None,
+                gps: None,
             },
         };
         let p_opaque = make_photo(img_opaque, true);
@@ -1636,5 +1846,342 @@ mod tests {
         }
         assert!(count > 0);
         eprintln!("Rendered {count} inputs");
+    }
+
+    fn build_exif(fields: &[exif::Field]) -> exif::Exif {
+        let raw = build_exif_raw(fields);
+        exif::Reader::new().read_raw(raw).unwrap()
+    }
+
+    fn build_exif_raw(fields: &[exif::Field]) -> Vec<u8> {
+        let mut writer = exif::experimental::Writer::new();
+        for f in fields {
+            writer.push_field(f);
+        }
+        let mut buf = Cursor::new(Vec::new());
+        writer.write(&mut buf, false).unwrap();
+        buf.into_inner()
+    }
+
+    fn ascii_field(tag: exif::Tag, value: &[u8]) -> exif::Field {
+        exif::Field {
+            tag,
+            ifd_num: exif::In::PRIMARY,
+            value: exif::Value::Ascii(vec![value.to_vec()]),
+        }
+    }
+
+    fn rational_field(tag: exif::Tag, values: &[(u32, u32)]) -> exif::Field {
+        exif::Field {
+            tag,
+            ifd_num: exif::In::PRIMARY,
+            value: exif::Value::Rational(
+                values
+                    .iter()
+                    .map(|&(num, denom)| exif::Rational { num, denom })
+                    .collect(),
+            ),
+        }
+    }
+
+    fn short_field(tag: exif::Tag, values: &[u16]) -> exif::Field {
+        exif::Field {
+            tag,
+            ifd_num: exif::In::PRIMARY,
+            value: exif::Value::Short(values.to_vec()),
+        }
+    }
+
+    struct TempTestFile {
+        path: std::path::PathBuf,
+    }
+
+    impl TempTestFile {
+        fn new(ext: &str, bytes: &[u8]) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("rosper_decoder_{}_{id}.{ext}", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            Self { path }
+        }
+
+        fn open_file(&self) -> File {
+            File::open(&self.path).unwrap()
+        }
+    }
+
+    impl Drop for TempTestFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    fn wrap_jxl_with_exif(codestream: &[u8], exif_tiff: &[u8]) -> Vec<u8> {
+        let push_box = |out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]| {
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+        };
+        let mut out = Vec::new();
+        push_box(&mut out, b"JXL ", b"\r\n\x87\n");
+        push_box(&mut out, b"ftyp", b"jxl \0\0\0\0jxl ");
+        push_box(&mut out, b"jxlc", codestream);
+        let mut exif_payload = Vec::with_capacity(4 + exif_tiff.len());
+        exif_payload.extend_from_slice(&0u32.to_be_bytes());
+        exif_payload.extend_from_slice(exif_tiff);
+        push_box(&mut out, b"Exif", &exif_payload);
+        out
+    }
+
+    #[test]
+    fn gps_dms_parsing_validates_refs_denominators_and_bounds() {
+        let sf = build_exif(&[
+            ascii_field(exif::Tag::GPSLatitudeRef, b"N"),
+            rational_field(exif::Tag::GPSLatitude, &[(37, 1), (46, 1), (2964, 100)]),
+            ascii_field(exif::Tag::GPSLongitudeRef, b"W"),
+            rational_field(exif::Tag::GPSLongitude, &[(122, 1), (25, 1), (984, 100)]),
+        ]);
+        let [lat, lon] = extract_gps(&sf).unwrap();
+        assert!((lat - 37.7749).abs() < 1e-6);
+        assert!((lon - (-122.4194)).abs() < 1e-6);
+
+        let sydney = build_exif(&[
+            ascii_field(exif::Tag::GPSLatitudeRef, b"s "),
+            rational_field(exif::Tag::GPSLatitude, &[(33, 1), (52, 1), (8, 1)]),
+            ascii_field(exif::Tag::GPSLongitudeRef, b"e"),
+            rational_field(exif::Tag::GPSLongitude, &[(151, 1), (12, 1), (36, 1)]),
+        ]);
+        let [lat, lon] = extract_gps(&sydney).unwrap();
+        assert!((lat - (-33.8688889)).abs() < 1e-6);
+        assert!((lon - 151.21).abs() < 1e-6);
+
+        // Zero latitude with 'S' normalizes -0.0 to 0.0.
+        let zero_s = build_exif(&[
+            ascii_field(exif::Tag::GPSLatitudeRef, b"S"),
+            rational_field(exif::Tag::GPSLatitude, &[(0, 1), (0, 1), (0, 1)]),
+            ascii_field(exif::Tag::GPSLongitudeRef, b"W"),
+            rational_field(exif::Tag::GPSLongitude, &[(0, 1), (0, 1), (0, 1)]),
+        ]);
+        let zero_coords = extract_gps(&zero_s).unwrap();
+        assert!(zero_coords[0].to_bits() == 0.0f64.to_bits());
+        assert!(zero_coords[1].to_bits() == 0.0f64.to_bits());
+
+        // Zero denominator in DMS.
+        let bad_denom = build_exif(&[
+            ascii_field(exif::Tag::GPSLatitudeRef, b"N"),
+            rational_field(exif::Tag::GPSLatitude, &[(37, 1), (46, 0), (0, 1)]),
+            ascii_field(exif::Tag::GPSLongitudeRef, b"E"),
+            rational_field(exif::Tag::GPSLongitude, &[(10, 1), (0, 1), (0, 1)]),
+        ]);
+        assert!(extract_gps(&bad_denom).is_none());
+
+        // Out-of-bounds latitude (> 90) and longitude (> 180).
+        let bad_lat = build_exif(&[
+            ascii_field(exif::Tag::GPSLatitudeRef, b"N"),
+            rational_field(exif::Tag::GPSLatitude, &[(90, 1), (0, 1), (1, 1)]),
+            ascii_field(exif::Tag::GPSLongitudeRef, b"E"),
+            rational_field(exif::Tag::GPSLongitude, &[(10, 1), (0, 1), (0, 1)]),
+        ]);
+        assert!(extract_gps(&bad_lat).is_none());
+
+        let bad_lon = build_exif(&[
+            ascii_field(exif::Tag::GPSLatitudeRef, b"N"),
+            rational_field(exif::Tag::GPSLatitude, &[(10, 1), (0, 1), (0, 1)]),
+            ascii_field(exif::Tag::GPSLongitudeRef, b"W"),
+            rational_field(exif::Tag::GPSLongitude, &[(180, 1), (1, 1), (0, 1)]),
+        ]);
+        assert!(extract_gps(&bad_lon).is_none());
+
+        // Wrong rational count or invalid ref.
+        let short_dms = build_exif(&[
+            ascii_field(exif::Tag::GPSLatitudeRef, b"N"),
+            rational_field(exif::Tag::GPSLatitude, &[(10, 1), (20, 1)]),
+            ascii_field(exif::Tag::GPSLongitudeRef, b"E"),
+            rational_field(exif::Tag::GPSLongitude, &[(10, 1), (20, 1), (0, 1)]),
+        ]);
+        assert!(extract_gps(&short_dms).is_none());
+
+        let wrong_ref = build_exif(&[
+            ascii_field(exif::Tag::GPSLatitudeRef, b"E"),
+            rational_field(exif::Tag::GPSLatitude, &[(10, 1), (0, 1), (0, 1)]),
+            ascii_field(exif::Tag::GPSLongitudeRef, b"E"),
+            rational_field(exif::Tag::GPSLongitude, &[(10, 1), (0, 1), (0, 1)]),
+        ]);
+        assert!(extract_gps(&wrong_ref).is_none());
+
+        // End-to-end JXL container with EXIF GPS and detail mode vs thumbnail mode.
+        let exif_raw = build_exif_raw(&[
+            ascii_field(exif::Tag::Make, b"Rosper"),
+            ascii_field(exif::Tag::GPSLatitudeRef, b"S"),
+            rational_field(exif::Tag::GPSLatitude, &[(12, 1), (30, 1), (0, 1)]),
+            ascii_field(exif::Tag::GPSLongitudeRef, b"W"),
+            rational_field(exif::Tag::GPSLongitude, &[(45, 1), (15, 1), (0, 1)]),
+        ]);
+        let jxl_bytes = wrap_jxl_with_exif(include_bytes!("../tests/fixtures/alpha.jxl"), &exif_raw);
+        let jxl_file = TempTestFile::new("jxl", &jxl_bytes);
+        let full = Photo::open(jxl_file.open_file(), "gps.jxl", 64, 0).unwrap();
+        let gps = full.info.gps.unwrap();
+        assert!((gps[0] - (-12.5)).abs() < 1e-6);
+        assert!((gps[1] - (-45.25)).abs() < 1e-6);
+        assert_eq!(full.info.camera_summary.as_deref(), Some("Rosper · 0.00 MP"));
+        let full_json = serde_json::to_string(&full.info).unwrap();
+        assert!(full_json.contains(r#""camera_summary":"Rosper · 0.00 MP""#));
+        assert!(full_json.contains(r#""gps":[-12.5,-45.25]"#));
+
+        let thumb = Photo::open(jxl_file.open_file(), "gps.jxl", 64, -2).unwrap();
+        assert!(thumb.info.gps.is_none());
+        assert!(thumb.info.camera_summary.is_none());
+    }
+
+    #[test]
+    fn camera_summary_formats_and_deduplicates_exif() {
+        let dedup = build_exif(&[
+            ascii_field(exif::Tag::Make, b"Canon"),
+            ascii_field(exif::Tag::Model, b"Canon EOS R5"),
+            rational_field(exif::Tag::FocalLength, &[(50, 1)]),
+            rational_field(exif::Tag::FNumber, &[(18, 10)]),
+            rational_field(exif::Tag::ExposureTime, &[(1, 250)]),
+            short_field(exif::Tag::PhotographicSensitivity, &[400]),
+        ]);
+        assert_eq!(
+            build_camera_summary(&dedup, 8192, 5464).as_deref(),
+            Some("Canon EOS R5 · 50 mm · f/1.8 · 1/250 s · ISO 400 · 44.8 MP")
+        );
+
+        let combined = build_exif(&[
+            ascii_field(exif::Tag::Make, b"  Google "),
+            ascii_field(exif::Tag::Model, b"Pixel 8 Pro "),
+            rational_field(exif::Tag::FocalLength, &[(69, 10)]),
+            rational_field(exif::Tag::FNumber, &[(20, 10)]),
+            rational_field(exif::Tag::ExposureTime, &[(2, 1)]),
+            short_field(exif::Tag::ISOSpeed, &[100]),
+        ]);
+        assert_eq!(
+            build_camera_summary(&combined, 640, 480).as_deref(),
+            Some("Google Pixel 8 Pro · 6.9 mm · f/2 · 2 s · ISO 100 · 0.31 MP")
+        );
+
+        let long_shutter = build_exif(&[
+            ascii_field(exif::Tag::Model, b"X100V"),
+            rational_field(exif::Tag::ExposureTime, &[(15, 10)]),
+        ]);
+        assert_eq!(
+            build_camera_summary(&long_shutter, 4000, 3000).as_deref(),
+            Some("X100V · 1.5 s · 12.0 MP")
+        );
+
+        let no_camera_tags = build_exif(&[short_field(exif::Tag::Orientation, &[1])]);
+        assert!(build_camera_summary(&no_camera_tags, 4000, 3000).is_none());
+
+        let meta = open("metadata.jxl", 128, 0);
+        assert!(
+            meta.info
+                .camera_summary
+                .as_deref()
+                .is_some_and(|s| s.starts_with("Rosper test camera · "))
+        );
+    }
+
+    #[test]
+    fn render_region_rejects_invalid_bounds_and_buffers() {
+        let jxl = open("alpha.jxl", 200, 0); // 10 x 6
+        let valid_crop = jxl_oxide::CropInfo {
+            left: 0,
+            top: 0,
+            width: 4,
+            height: 4,
+        };
+        let mut buf = vec![0u8; 4 * 4 * 4];
+        jxl.render_region(valid_crop, [4, 4], &mut buf, 16).unwrap();
+
+        // Zero output dimensions.
+        assert!(jxl.render_region(valid_crop, [0, 4], &mut [], 16).is_err());
+        assert!(jxl.render_region(valid_crop, [4, 0], &mut [], 16).is_err());
+
+        // Zero crop dimensions.
+        let zero_crop = jxl_oxide::CropInfo {
+            left: 0,
+            top: 0,
+            width: 0,
+            height: 4,
+        };
+        assert!(jxl.render_region(zero_crop, [1, 4], &mut buf, 16).is_err());
+
+        // Out-of-bounds and overflowing crop coordinates.
+        let oob_crop = jxl_oxide::CropInfo {
+            left: 8,
+            top: 0,
+            width: 4,
+            height: 4,
+        };
+        assert!(jxl.render_region(oob_crop, [4, 4], &mut buf, 16).is_err());
+        let overflow_crop = jxl_oxide::CropInfo {
+            left: u32::MAX,
+            top: 0,
+            width: 1,
+            height: 1,
+        };
+        assert!(jxl.render_region(overflow_crop, [1, 1], &mut buf[..4], 4).is_err());
+
+        // Output larger than crop.
+        let small_crop = jxl_oxide::CropInfo {
+            left: 0,
+            top: 0,
+            width: 2,
+            height: 2,
+        };
+        assert!(jxl.render_region(small_crop, [3, 2], &mut buf[..24], 12).is_err());
+
+        // Pitch too small or buffer size mismatch / pitch * height overflow.
+        assert!(jxl.render_region(valid_crop, [4, 4], &mut buf, 12).is_err());
+        assert!(jxl.render_region(valid_crop, [4, 4], &mut buf[..60], 16).is_err());
+        assert!(
+            jxl.render_region(valid_crop, [4, 4], &mut buf, usize::MAX)
+                .is_err()
+        );
+
+        // Non-JXL photo rejects render_region.
+        let jp2 = open("lossless.jp2", 100, 0);
+        let mut jp2_buf = [0u8; 16];
+        assert!(
+            jp2.render_region(
+                jxl_oxide::CropInfo {
+                    left: 0,
+                    top: 0,
+                    width: 2,
+                    height: 2,
+                },
+                [2, 2],
+                &mut jp2_buf,
+                8,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn luma8_fallback_decodes_and_resizes_grayscale_png() {
+        let gray = image::GrayImage::from_fn(12, 8, |x, _| {
+            if x < 6 {
+                image::Luma([40])
+            } else {
+                image::Luma([200])
+            }
+        });
+        let mut png_bytes = Cursor::new(Vec::new());
+        DynamicImage::ImageLuma8(gray)
+            .write_to(&mut png_bytes, ImageFormat::Png)
+            .unwrap();
+        let file = TempTestFile::new("png", &png_bytes.into_inner());
+        let photo = Photo::open(file.open_file(), "gray.png", 6, 0).unwrap();
+        assert_eq!((photo.info.width, photo.info.height), (12, 8));
+        assert_eq!((photo.info.output_width, photo.info.output_height), (6, 4));
+        assert_eq!(photo.info.space, "SRGB");
+
+        let mut out = vec![0u8; 6 * 4 * 4];
+        photo.render(0, -1, &mut out, 6 * 4).unwrap();
+        assert_eq!(&out[0..4], &[40, 40, 40, 255]);
+        assert_eq!(&out[5 * 4..6 * 4], &[200, 200, 200, 255]);
     }
 }
