@@ -98,5 +98,27 @@ Tracks every engineering, UX, and architectural cycle—including what changed, 
 ### Verification
 - `./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest`: BUILD SUCCESSFUL (43 JVM unit tests pass, 0 code/manifest/resource lint warnings).
 
+---
+
+## Cycle 5 — Media Info Sheet & RGB Histogram, Smart Search, Album Disambiguation & M3 Palette Polish
+
+### What changed & why
+1. **Extracted & upgraded `MediaInfoSheet` with RGB/Luminance histogram and rich metadata** ([MediaInfoSheet.java](app/src/main/java/dev/rosper/gallery/MediaInfoSheet.java), [ExifFormat.java](app/src/main/java/dev/rosper/gallery/ExifFormat.java), [Viewer.java](app/src/main/java/dev/rosper/gallery/Viewer.java)):
+   - Extracted file details sheet out of `Viewer.java` (removing ~180 lines of UI/metadata code from `Viewer.java`).
+   - Added a lightweight, background-computed **RGB + Luminance histogram** (`HistogramView`) for photos, sampled directly from the decoded software bitmap.
+   - Fixed missing photo dimensions by falling back to `TAG_PIXEL_X_DIMENSION` / `TAG_PIXEL_Y_DIMENSION` and `sourceWidth` / `sourceHeight` in `ExifFormat.read()`.
+   - Fixed video metadata: applied `METADATA_KEY_VIDEO_ROTATION` so portrait videos show true `1080 × 1920` dimensions, added ISO-6709 GPS parsing (`ExifFormat.parseIso6709`) with an **"Open in Maps"** button for videos, and surfaced active `ExoPlayer` video/audio stream metadata (codec name, HDR transfer PQ/HLG, FPS, bitrate, audio channels/sample rate).
+   - Replaced raw 16 KB XMP XML dumps in JXL details with a clean byte-size summary and added a single-choice checkmark showing the active channel in `"View channels"`.
+2. **Smart multi-token & date search** ([Library.java](app/src/main/java/dev/rosper/gallery/Library.java)):
+   - Upgraded `Library.matches()` to support multi-token AND queries (`"vacation 2024"`, `"july sunset"`), date/year/month matching (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`, month names), and stripped internal `"external_primary/"` prefixes so searching `"primary"` doesn't falsely match every photo.
+3. **Album disambiguation, helpful empty-state CTAs & warm Material 3 palette** ([Timeline.java](app/src/main/java/dev/rosper/gallery/Timeline.java), [LibrarySearch.java](app/src/main/java/dev/rosper/gallery/LibrarySearch.java), [MainActivity.java](app/src/main/java/dev/rosper/gallery/MainActivity.java), [theme.xml](app/src/main/res/values/theme.xml), [colors.xml](app/src/main/res/values/colors.xml), [values-night/colors.xml](app/src/main/res/values-night/colors.xml)):
+   - Disambiguated colliding album leaf names (e.g., `"Camera (DCIM)"` vs `"Camera (Pictures)"`) via `Library.parentFolderName()`, while keeping unique album names clean.
+   - Added a **"Clear filters"** button to the empty search state and a dedicated **"All albums are hidden"** + **"Manage hidden albums"** state when hidden albums obscure the library.
+   - Defined Material 3 `colorSurfaceContainer*`, `colorOnSurfaceVariant`, and `colorOutline*` tokens in warm beige (light) and warm espresso (dark) so bottom navigation, menus, dialogs, bottom sheets, and search buttons harmonize with Rosper's palette instead of defaulting to cool lavender.
+
+### Verification
+- `./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest`: BUILD SUCCESSFUL (46 JVM unit tests pass, including new `ExifFormatTest.parseIso6709*` and `LibraryTest.matchesSupportsMultiToken*`/`parentFolderName*`; 0 code/manifest/resource lint warnings).
+
+
 
 

@@ -1,5 +1,11 @@
 <resources>
     <color name="surface">#191613</color>
+    <color name="surface_container_low">#201C18</color>
+    <color name="surface_container">#26211D</color>
+    <color name="surface_container_high">#2F2924</color>
+    <color name="surface_container_highest">#39322C</color>
+    <color name="outline">#9A8D84</color>
+    <color name="outline_variant">#4E443D</color>
     <color name="ink">#F2E8E0</color>
     <color name="primary">#FFB584</color>
     <color name="on_primary">#4F2810</color>

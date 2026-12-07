@@ -9,11 +9,9 @@ import android.content.res.ColorStateList;
 import android.graphics.*;
 import android.graphics.drawable.*;
 import android.media.MediaFormat;
-import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.*;
 import android.text.TextUtils;
-import android.text.format.Formatter;
 import android.view.*;
 import android.widget.*;
 import androidx.exifinterface.media.ExifInterface;
@@ -35,7 +33,6 @@ import com.google.android.material.color.MaterialColors;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
-import java.text.DateFormat;
 import java.util.*;
 import java.util.concurrent.*;
 import org.json.*;
@@ -2432,196 +2429,26 @@ final class Viewer {
   }
 
   private void details() {
-    Library.Item selected = item();
-    JSONObject nativeInfo = info;
-    BottomSheetDialog dialog = new BottomSheetDialog(a);
-    ScrollView scroll = new ScrollView(a);
-    LinearLayout list = Ui.column(a);
-    Ui.pad(list, 24, 20, 24, 28);
-    scroll.addView(list);
-    dialog.setContentView(scroll);
-    var headerRow = Ui.row(a);
-    TextView title = Ui.label(a, "File details", 26, a.color(R.color.ink));
-    headerRow.addView(title, Ui.weight());
-    var copyButton =
-        Ui.button(
+    Bitmap previewBitmap =
+        drawable instanceof BitmapDrawable bd
+            ? bd.getBitmap()
+            : image.getDrawable() instanceof BitmapDrawable ibd ? ibd.getBitmap() : null;
+    int activeChannel = session != null ? session.channel : -1;
+    BottomSheetDialog dialog =
+        MediaInfoSheet.create(
             a,
-            "Copy name",
-            () -> {
-              var clipboard =
-                  (android.content.ClipboardManager)
-                      a.getSystemService(android.content.Context.CLIPBOARD_SERVICE);
-              if (clipboard != null) {
-                clipboard.setPrimaryClip(
-                    android.content.ClipData.newPlainText("File name", selected.name()));
-                a.toast("File name copied");
-              }
-            });
-    headerRow.addView(copyButton);
-    list.addView(headerRow, -1, -2);
-    TextView cameraCard = Ui.label(a, "", 13, a.color(R.color.ink));
-    cameraCard.setBackground(Ui.shape(a.color(R.color.tile), a.dp(12)));
-    Ui.pad(cameraCard, 14, 10, 14, 10);
-    cameraCard.setVisibility(View.GONE);
-    var cardParams = new LinearLayout.LayoutParams(-1, -2);
-    cardParams.topMargin = a.dp(12);
-    list.addView(cameraCard, cardParams);
-    boolean inTrash = a.inTrash();
-    field(list, "Name", selected.name());
-    if (inTrash) {
-      field(list, "Status", "In Trash");
-      String album = Library.album(selected);
-      if (!album.isEmpty()) field(list, "Original album", album);
-      long trashedAt = a.trashSeenAt(selected);
-      if (trashedAt > 0)
-        field(list, "Trashed", DateFormat.getDateTimeInstance().format(new Date(trashedAt)));
-      long expiresAt = a.trashExpiresAt(selected);
-      String expiryLabel = a.trashExpiryLabel(selected);
-      if (expiresAt > 0) {
-        String dateText = DateFormat.getDateTimeInstance().format(new Date(expiresAt));
-        field(
-            list,
-            "Expires",
-            expiryLabel != null && !expiryLabel.isEmpty()
-                ? expiryLabel + " (" + dateText + ")"
-                : dateText);
-      } else if (expiryLabel != null && !expiryLabel.isEmpty()) {
-        field(list, "Expires", expiryLabel);
-      }
-    } else {
-      field(list, "Album", Library.album(selected));
-    }
-    if (selected.size() > 0) field(list, "File size", Formatter.formatFileSize(a, selected.size()));
-    if (selected.time() > 0)
-      field(list, "Date", DateFormat.getDateTimeInstance().format(new Date(selected.time())));
-    if (!selected.mime().isEmpty()) field(list, "Media type", selected.mime());
-    if (nativeInfo != null) {
-      int nw = nativeInfo.optInt("width"), nh = nativeInfo.optInt("height");
-      double mp = (nw * (double) nh) / 1_000_000.0;
-      String dimText =
-          nw > 0 && nh > 0
-              ? String.format(Locale.US, "%d × %d (%.1f MP)", nw, nh, mp)
-              : nw + " × " + nh;
-      field(list, "Dimensions", dimText);
-      JSONArray rows = nativeInfo.optJSONArray("details");
-      if (rows != null)
-        for (int i = 0; i < rows.length(); i++) {
-          JSONArray row = rows.optJSONArray(i);
-          if (row != null) field(list, row.optString(0), row.optString(1));
-        }
-      JSONArray channels = nativeInfo.optJSONArray("channels");
-      if (channels != null && channels.length() > 0)
-        list.addView(
-            Ui.button(
-                a,
-                "View channels",
-                () -> {
-                  String[] names = new String[channels.length() + 1];
-                  names[0] = "Composite";
-                  for (int i = 1; i < names.length; i++) names[i] = channels.optString(i - 1);
-                  dialog.dismiss();
-                  new com.google.android.material.dialog.MaterialAlertDialogBuilder(a)
-                      .setTitle("Image channels")
-                      .setItems(names, (d, which) -> selectChannel(which - 1))
-                      .show();
-                }));
-      if (nativeInfo.optBoolean("reconstruct"))
-        list.addView(
-            Ui.button(
-                a,
-                "Save original JPEG",
-                () -> {
-                  dialog.dismiss();
-                  a.exportJpeg(selected);
-                }));
-      String nativeSummary = nativeInfo.optString("camera_summary", "");
-      if (!nativeSummary.isEmpty()) {
-        cameraCard.setText(nativeSummary);
-        cameraCard.setVisibility(View.VISIBLE);
-      }
-      JSONArray gps = nativeInfo.optJSONArray("gps");
-      if (gps != null && gps.length() >= 2) {
-        double lat = gps.optDouble(0, Double.NaN), lon = gps.optDouble(1, Double.NaN);
-        if (Double.isFinite(lat) && Double.isFinite(lon)) {
-          addMapsButton(list, new double[] {lat, lon});
-        }
-      }
-    } else if (!closed && !metadata.isShutdown()) {
-      metadata.execute(
-          () -> {
-            Map<String, String> fields = new LinkedHashMap<>();
-            String[] summaryHolder = {""};
-            double[][] gpsHolder = {null};
-            try {
-              if (selected.video()) {
-                try (MediaMetadataRetriever r = new MediaMetadataRetriever()) {
-                  r.setDataSource(a, selected.uri());
-                  String vw = r.extractMetadata(18), vh = r.extractMetadata(19);
-                  if (vw != null && vh != null) fields.put("Dimensions", vw + " × " + vh);
-                  String ms = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
-                  if (ms != null)
-                    fields.put(
-                        "Duration",
-                        android.text.format.DateUtils.formatElapsedTime(Long.parseLong(ms) / 1000));
-                  String fps =
-                      r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE);
-                  if (fps != null && !fps.isEmpty()) fields.put("Frame rate", fps + " fps");
-                }
-              } else {
-                try (InputStream in = a.getContentResolver().openInputStream(selected.uri())) {
-                  ExifInterface ex = new ExifInterface(Objects.requireNonNull(in));
-                  ExifFormat.Details details = ExifFormat.read(ex);
-                  summaryHolder[0] = details.cameraSummary();
-                  fields.putAll(details.fields());
-                  gpsHolder[0] = details.latLong();
-                }
-              }
-            } catch (Exception ignored) {
-            }
-            main.post(
-                () -> {
-                  if (!dialog.isShowing()) return;
-                  if (!summaryHolder[0].isEmpty()) {
-                    cameraCard.setText(summaryHolder[0]);
-                    cameraCard.setVisibility(View.VISIBLE);
-                  }
-                  fields.forEach(
-                      (k, v) -> {
-                        if (v != null && !v.isEmpty()) field(list, k, v);
-                      });
-                  double[] latLong = gpsHolder[0];
-                  if (latLong != null) addMapsButton(list, latLong);
-                });
-          });
-    }
+            item(),
+            info,
+            activeChannel,
+            sourceWidth,
+            sourceHeight,
+            previewBitmap,
+            player,
+            metadata,
+            main,
+            this::selectChannel);
     trackDialog(dialog);
     dialog.show();
-  }
-
-  private void addMapsButton(LinearLayout list, double[] latLong) {
-    var mapBtn =
-        Ui.button(
-            a,
-            "Open in Maps",
-            () -> {
-              try {
-                String uri =
-                    String.format(
-                        Locale.US,
-                        "geo:%.6f,%.6f?q=%.6f,%.6f",
-                        latLong[0],
-                        latLong[1],
-                        latLong[0],
-                        latLong[1]);
-                a.startActivity(
-                    new android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(uri)));
-              } catch (android.content.ActivityNotFoundException e) {
-                a.toast("No maps app installed.");
-              }
-            });
-    var btnParams = new LinearLayout.LayoutParams(-2, -2);
-    btnParams.topMargin = a.dp(12);
-    list.addView(mapBtn, btnParams);
   }
 
   private void selectChannel(int channel) {
@@ -2655,14 +2482,5 @@ final class Viewer {
                 });
           }
         });
-  }
-
-  private void field(LinearLayout list, String key, String value) {
-    TextView k = Ui.label(a, key, 12, a.color(R.color.muted));
-    Ui.pad(k, 0, 14, 0, 3);
-    list.addView(k);
-    TextView v = Ui.label(a, value, 16, a.color(R.color.ink));
-    v.setTextIsSelectable(true);
-    list.addView(v);
   }
 }

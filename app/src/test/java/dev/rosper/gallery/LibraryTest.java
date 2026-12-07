@@ -363,4 +363,44 @@ public class LibraryTest {
     assertFalse(Library.shouldSkipTreeDir(""));
     assertFalse(Library.shouldSkipTreeDir(null));
   }
+
+  @Test
+  public void matchesSupportsMultiTokenAndDateQueriesAndIgnoresInternalVolumePrefix() {
+    long july2024 =
+        java.time.LocalDate.of(2024, 7, 15)
+            .atStartOfDay(java.time.ZoneId.systemDefault())
+            .toInstant()
+            .toEpochMilli();
+    Library.Item photo =
+        item(
+            "Sunset_Beach.jxl",
+            "image/jxl",
+            "external_primary/DCIM/Vacation/",
+            july2024,
+            4096L,
+            july2024 / 1000L,
+            false,
+            0L);
+    Library.Stack stack = new Library.Stack(List.of(photo), null);
+
+    assertTrue(Library.matches(stack, 0, "vacation beach"));
+    assertTrue(Library.matches(stack, 0, "2024 vacation"));
+    assertTrue(Library.matches(stack, 0, "july 2024"));
+    assertTrue(Library.matches(stack, 0, "jul sunset"));
+    assertTrue(Library.matches(stack, 0, "2024-07"));
+    assertTrue(Library.matches(stack, 0, "2024-07-15"));
+    assertFalse(Library.matches(stack, 0, "2023 vacation"));
+    assertFalse(Library.matches(stack, 0, "august"));
+    assertFalse(Library.matches(stack, 0, "external_primary"));
+  }
+
+  @Test
+  public void parentFolderNameExtractsDisambiguatingParent() {
+    assertEquals("DCIM", Library.parentFolderName("external_primary/DCIM/Camera/"));
+    assertEquals("Pictures", Library.parentFolderName("external_primary/Pictures/Camera/"));
+    assertEquals("", Library.parentFolderName("external_primary/Camera/"));
+    assertEquals("Photos", Library.parentFolderName("sd01/Photos/Camera/"));
+    assertEquals("", Library.parentFolderName("Downloads"));
+    assertEquals("", Library.parentFolderName(""));
+  }
 }

@@ -137,6 +137,13 @@ final class LibrarySearch {
     if (field.length() > 0) field.setText("");
   }
 
+  void resetFilter() {
+    if (filter != 0) {
+      filter = 0;
+      updateLabel();
+    }
+  }
+
   private void setClearVisible(boolean visible) {
     boolean currentlyVisible = clear.getVisibility() == View.VISIBLE && clear.isClickable();
     if (visible == currentlyVisible) return;

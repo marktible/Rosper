@@ -100,4 +100,24 @@ public class ExifFormatTest {
     assertEquals("", ExifFormat.formatWhiteBalance(-1));
     assertEquals("", ExifFormat.formatWhiteBalance(2));
   }
+
+  @Test
+  public void parseIso6709ParsesVideoLocationsAndRejectsInvalidValues() {
+    double[] mv = ExifFormat.parseIso6709("+37.4220-122.0841/");
+    assertNotNull(mv);
+    assertEquals(37.4220, mv[0], 1e-4);
+    assertEquals(-122.0841, mv[1], 1e-4);
+
+    double[] withAlt = ExifFormat.parseIso6709("-33.8688+151.2093+042.5/");
+    assertNotNull(withAlt);
+    assertEquals(-33.8688, withAlt[0], 1e-4);
+    assertEquals(151.2093, withAlt[1], 1e-4);
+
+    assertNull(ExifFormat.parseIso6709(null));
+    assertNull(ExifFormat.parseIso6709(""));
+    assertNull(ExifFormat.parseIso6709("+0.0+0.0/"));
+    assertNull(ExifFormat.parseIso6709("+95.0-10.0/"));
+    assertNull(ExifFormat.parseIso6709("+37.0+190.0/"));
+    assertNull(ExifFormat.parseIso6709("invalid"));
+  }
 }

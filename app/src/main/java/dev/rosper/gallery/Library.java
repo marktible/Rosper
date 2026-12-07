@@ -551,6 +551,21 @@ final class Library {
     return false;
   }
 
+  private static final String[] MONTH_NAMES_LOWER = {
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december"
+  };
+
   static boolean matches(Stack stack, int filter, String queryLower) {
     var cover = stack.cover();
     boolean matchesType =
@@ -562,12 +577,58 @@ final class Library {
           default -> true;
         };
     if (!matchesType) return false;
-    if (queryLower.isEmpty() || containsIgnoreCase(cover.folder(), queryLower)) return true;
+    if (queryLower.isEmpty()) return true;
+    int len = queryLower.length();
+    int start = 0;
+    while (start < len) {
+      while (start < len && Character.isWhitespace(queryLower.charAt(start))) start++;
+      if (start >= len) break;
+      int end = start;
+      while (end < len && !Character.isWhitespace(queryLower.charAt(end))) end++;
+      String token = (start == 0 && end == len) ? queryLower : queryLower.substring(start, end);
+      if (!matchesToken(stack, token)) return false;
+      start = end;
+    }
+    return true;
+  }
+
+  private static boolean matchesToken(Stack stack, String token) {
+    Item cover = stack.cover();
+    String folder = searchableFolder(cover.folder());
+    if (containsIgnoreCase(folder, token)) return true;
     List<Item> members = stack.members();
     for (int i = 0; i < members.size(); i++) {
-      if (containsIgnoreCase(members.get(i).name(), queryLower)) return true;
+      if (containsIgnoreCase(members.get(i).name(), token)) return true;
     }
-    return false;
+    return matchesDateToken(cover.time(), token);
+  }
+
+  private static String searchableFolder(String folder) {
+    if (folder == null || folder.isEmpty()) return "";
+    if (folder.startsWith("external_primary/")) return folder.substring("external_primary/".length());
+    return folder;
+  }
+
+  private static boolean matchesDateToken(long timeMs, String token) {
+    if (timeMs <= 0L || token.length() < 3 || token.length() > 10) return false;
+    java.time.LocalDate date =
+        java.time.Instant.ofEpochMilli(timeMs).atZone(java.time.ZoneId.systemDefault()).toLocalDate();
+    char first = token.charAt(0);
+    if (first >= '0' && first <= '9') {
+      String year = Integer.toString(date.getYear());
+      if (token.equals(year)) return true;
+      if (token.length() >= 6 && token.startsWith(year) && token.charAt(4) == '-') {
+        int m = date.getMonthValue();
+        String ym = m < 10 ? year + "-0" + m : year + "-" + m;
+        if (token.equals(ym)) return true;
+        int d = date.getDayOfMonth();
+        String ymd = d < 10 ? ym + "-0" + d : ym + "-" + d;
+        return token.equals(ymd);
+      }
+      return false;
+    }
+    String month = MONTH_NAMES_LOWER[date.getMonthValue() - 1];
+    return month.startsWith(token);
   }
 
   static Item document(Context c, Uri uri) throws IOException {
@@ -763,6 +824,18 @@ final class Library {
     while (end > 0 && folder.charAt(end - 1) == '/') end--;
     int start = folder.lastIndexOf('/', end - 1) + 1;
     return folder.substring(start, end);
+  }
+
+  static String parentFolderName(String folder) {
+    if (folder == null || folder.isEmpty()) return "";
+    int end = folder.length();
+    while (end > 0 && folder.charAt(end - 1) == '/') end--;
+    int slash = folder.lastIndexOf('/', end - 1);
+    if (slash <= 0) return "";
+    while (slash > 0 && folder.charAt(slash - 1) == '/') slash--;
+    int prevSlash = folder.lastIndexOf('/', slash - 1);
+    String parent = folder.substring(prevSlash + 1, slash);
+    return "external_primary".equals(parent) ? "" : parent;
   }
 
   static String or(String s, String fallback) {

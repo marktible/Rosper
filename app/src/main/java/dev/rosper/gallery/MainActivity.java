@@ -1507,6 +1507,13 @@ public final class MainActivity extends AppCompatActivity {
             && folder != null
             && !stacks.isEmpty()
             && !filtered;
+    boolean allHidden =
+        destination.isHome()
+            && !albumContents
+            && !favoritesPage
+            && !filtered
+            && !stacks.isEmpty()
+            && !settings.hiddenAlbums().isEmpty();
     String headingEmpty =
         trash
             ? "Trash is empty"
@@ -1518,7 +1525,9 @@ public final class MainActivity extends AppCompatActivity {
                         ? "No matching items"
                         : albumEmpty
                             ? "Album is empty"
-                            : favoritesPage ? "No favorites yet" : "No photos yet";
+                            : allHidden
+                                ? "All albums are hidden"
+                                : favoritesPage ? "No favorites yet" : "No photos yet";
     TextView headline = Ui.label(this, headingEmpty, 23, color(R.color.ink));
     Ui.pad(headline, 0, 17, 0, 8);
     headline.setGravity(Gravity.CENTER);
@@ -1536,9 +1545,11 @@ public final class MainActivity extends AppCompatActivity {
                         ? "Try a different search or media type."
                         : albumEmpty
                             ? "Items in this album were moved or removed."
-                            : favoritesPage
-                            ? "Tap the heart on a photo to find it here."
-                            : "Open an image or video from your files.";
+                            : allHidden
+                                ? "Unhide albums to see your photos and videos here."
+                                : favoritesPage
+                                    ? "Tap the heart on a photo to find it here."
+                                    : "Open an image or video from your files.";
     TextView message = Ui.label(this, hint, 15, color(R.color.muted));
     message.setGravity(Gravity.CENTER);
     Ui.pad(message, 0, 0, 0, 12);
@@ -1546,6 +1557,20 @@ public final class MainActivity extends AppCompatActivity {
     if (trash) return;
     if (needAccess) empty.addView(Ui.button(this, "Choose photo access", this::permissions));
     else if (loadError != null) empty.addView(Ui.button(this, "Try again", this::reload));
+    else if (filtered)
+      empty.addView(
+          Ui.button(
+              this,
+              "Clear filters",
+              () -> {
+                filter = 0;
+                query = "";
+                search.resetFilter();
+                search.clear();
+                applySearch();
+              }));
+    else if (allHidden)
+      empty.addView(Ui.button(this, "Manage hidden albums", this::manageHiddenAlbums));
     else if (stacks.isEmpty()) empty.addView(Ui.button(this, "Open files", this::pick));
   }
 

@@ -12,14 +12,29 @@ final class ExifFormat {
   private ExifFormat() {}
 
   static Details read(ExifInterface ex) {
+    return read(ex, 0, 0);
+  }
+
+  static Details read(ExifInterface ex, int fallbackWidth, int fallbackHeight) {
     Map<String, String> fields = new LinkedHashMap<>();
     int width = ex.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, 0);
     int height = ex.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, 0);
+    boolean usedFallback = false;
+    if (width <= 0 || height <= 0) {
+      width = ex.getAttributeInt(ExifInterface.TAG_PIXEL_X_DIMENSION, 0);
+      height = ex.getAttributeInt(ExifInterface.TAG_PIXEL_Y_DIMENSION, 0);
+    }
+    if (width <= 0 || height <= 0) {
+      width = fallbackWidth;
+      height = fallbackHeight;
+      usedFallback = true;
+    }
     int orientation = ex.getAttributeInt(ExifInterface.TAG_ORIENTATION, 0);
-    if (orientation == ExifInterface.ORIENTATION_ROTATE_90
-        || orientation == ExifInterface.ORIENTATION_ROTATE_270
-        || orientation == ExifInterface.ORIENTATION_TRANSPOSE
-        || orientation == ExifInterface.ORIENTATION_TRANSVERSE) {
+    if (!usedFallback
+        && (orientation == ExifInterface.ORIENTATION_ROTATE_90
+            || orientation == ExifInterface.ORIENTATION_ROTATE_270
+            || orientation == ExifInterface.ORIENTATION_TRANSPOSE
+            || orientation == ExifInterface.ORIENTATION_TRANSVERSE)) {
       int tmp = width;
       width = height;
       height = tmp;
@@ -171,5 +186,46 @@ final class ExifFormat {
     if (value == ExifInterface.COLOR_SPACE_S_RGB) return "sRGB";
     if (value == ExifInterface.COLOR_SPACE_UNCALIBRATED) return "Uncalibrated / Wide gamut";
     return "";
+  }
+
+  /** Parses ISO-6709 video location strings like "+37.4220-122.0841/" or "+37.42-122.08+15.0/". */
+  static double[] parseIso6709(String raw) {
+    if (raw == null) return null;
+    String s = raw.trim();
+    if (s.endsWith("/")) s = s.substring(0, s.length() - 1);
+    if (s.length() < 4) return null;
+    char first = s.charAt(0);
+    if (first != '+' && first != '-') return null;
+    int split = -1;
+    for (int i = 1; i < s.length(); i++) {
+      char c = s.charAt(i);
+      if (c == '+' || c == '-') {
+        split = i;
+        break;
+      }
+    }
+    if (split <= 1 || split >= s.length() - 1) return null;
+    int altSplit = s.length();
+    for (int i = split + 1; i < s.length(); i++) {
+      char c = s.charAt(i);
+      if (c == '+' || c == '-') {
+        altSplit = i;
+        break;
+      }
+    }
+    try {
+      double lat = Double.parseDouble(s.substring(0, split));
+      double lon = Double.parseDouble(s.substring(split, altSplit));
+      if (!Double.isFinite(lat)
+          || !Double.isFinite(lon)
+          || Math.abs(lat) > 90.0
+          || Math.abs(lon) > 180.0
+          || (lat == 0.0 && lon == 0.0)) {
+        return null;
+      }
+      return new double[] {lat, lon};
+    } catch (NumberFormatException e) {
+      return null;
+    }
   }
 }

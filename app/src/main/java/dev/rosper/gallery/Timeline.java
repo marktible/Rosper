@@ -424,11 +424,22 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
                       .compareToIgnoreCase(Library.album(g2.get(0).cover()));
             });
       }
+      Map<String, Integer> nameCounts = new HashMap<>(groups.size() * 2);
+      for (var group : groups) {
+        String leaf = Library.album(group.get(0).cover());
+        nameCounts.merge(leaf.toLowerCase(Locale.ROOT), 1, Integer::sum);
+      }
       for (var group : groups) {
         Library.Stack first = group.get(0);
+        String leaf = Library.album(first.cover());
+        String displayTitle = leaf;
+        if (nameCounts.getOrDefault(leaf.toLowerCase(Locale.ROOT), 0) > 1) {
+          String parent = Library.parentFolderName(first.cover().folder());
+          if (!parent.isEmpty()) displayTitle = leaf + " (" + parent + ")";
+        }
         next.add(
             new Row(
-                Library.album(first.cover()),
+                displayTitle,
                 group.size() + (group.size() == 1 ? " item" : " items"),
                 first,
                 true));
