@@ -6,7 +6,6 @@ import android.graphics.*;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.view.*;
-import android.view.animation.AnimationUtils;
 
 @SuppressLint("ViewConstructor")
 final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
@@ -31,12 +30,29 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
   private final RectF previewBounds = new RectF();
   private Bitmap fadingPreview;
   private boolean fading;
-  private long fadeStartMs;
+  private long fadeStartNanos;
   private int fadeDurationMs;
-  private final Runnable fadeTick = this::stepFade;
+  private final Choreographer choreographer = Choreographer.getInstance();
+  private final Choreographer.FrameCallback fadeFrame = this::stepFade;
+  private final Choreographer.FrameCallback zoomTransitionFrame = this::stepZoomTransition;
+  private boolean zoomTransitioning;
+  private long zoomTransStartNanos;
+  private int zoomTransDurationMs;
+  private float zoomTransStartZoom,
+      zoomTransTargetZoom,
+      zoomTransCurrentZoom,
+      zoomTransStartCx,
+      zoomTransStartCy,
+      zoomTransEndCx,
+      zoomTransEndCy,
+      zoomTransCurrentCx,
+      zoomTransCurrentCy,
+      zoomTransTapX,
+      zoomTransTapY;
 
   ZoomImage(MainActivity c) {
     super(c);
+    DisplayRefresh.requestHighFrameRate(this);
     settings = c.settings;
     setScaleType(ScaleType.MATRIX);
     setContentDescription("Photo");
@@ -46,7 +62,10 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
   @SuppressLint("ClickableViewAccessibility")
   @Override
   public boolean onTouchEvent(MotionEvent e) {
-    if (e.getActionMasked() == MotionEvent.ACTION_DOWN) endPreviewFade();
+    if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+      endPreviewFade();
+      cancelZoomTransition(true);
+    }
     return gestures.touch(e);
   }
 
@@ -56,11 +75,33 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
   }
 
   boolean isZoomed() {
-    return gestures.isZoomed();
+    return gestures.isZoomed() || zoomTransitioning;
+  }
+
+  boolean hasDetail() {
+    return detail != null;
+  }
+
+  int viewRotation() {
+    return viewRotation;
+  }
+
+  boolean hasFadingPreview() {
+    return fadingPreview != null;
+  }
+
+  void seedFirstTap(long upTimeMs, float x, float y) {
+    gestures.seedFirstTap(upTimeMs, x, y);
+  }
+
+  void triggerDoubleTap(float x, float y) {
+    cancelZoomTransition(true);
+    gestures.triggerDoubleTap(x, y);
   }
 
   void stopMotion() {
     gestures.cancel();
+    cancelZoomTransition(true);
     stopRotation(true);
     endPreviewFade();
   }
@@ -142,12 +183,14 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
   }
 
   void resetRotation() {
+    cancelZoomTransition(false);
     stopRotation(false);
     viewRotation = 0;
     fit();
   }
 
   void display(Drawable d, boolean reset) {
+    if (reset) cancelZoomTransition(false);
     setImageDrawable(d);
     if (reset) {
       resetRotation();
@@ -168,9 +211,28 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
       display(d, true);
       return;
     }
+    if (zoomTransitioning) {
+      setImageDrawable(d);
+      endPreviewFade();
+      clearDetail();
+      int dw = d.getIntrinsicWidth(), dh = d.getIntrinsicHeight();
+      float fit = fitScale(dw, dh);
+      if (fit > 0f && getWidth() > 0 && getHeight() > 0) {
+        zoomTransTargetZoom =
+            Math.min(maxZoom(), Math.max(1f, Math.max(settings.zoom(), coverZoom())));
+        float[] targetCenter = new float[2];
+        computeTargetCenter(
+            zoomTransTargetZoom, dw, dh, fit, zoomTransTapX, zoomTransTapY, targetCenter);
+        zoomTransEndCx = targetCenter[0];
+        zoomTransEndCy = targetCenter[1];
+        applyZoomTransitionTransform(
+            dw, dh, fit, zoomTransCurrentZoom, zoomTransCurrentCx, zoomTransCurrentCy);
+      }
+      return;
+    }
     float x = (float) old.getIntrinsicWidth() / d.getIntrinsicWidth();
     float y = (float) old.getIntrinsicHeight() / d.getIntrinsicHeight();
-    if (!isZoomed()) {
+    if (!isZoomed() && !gestures.isZooming()) {
       if (viewRotation == 0
           && Math.abs(x - y) > Math.max(x, y) * .03f
           && old instanceof BitmapDrawable preview) fadePreview(preview, d);
@@ -178,7 +240,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
       return;
     }
     stopRotation(true);
-    gestures.cancel();
+    if (!gestures.isZooming()) gestures.cancel();
     if (!transform.invert(inverseTransform)) {
       display(d, true);
       return;
@@ -218,20 +280,20 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     previewBounds.set(srcBounds);
     previewPaint.setAlpha(255);
     fadeDurationMs = duration;
-    fadeStartMs = AnimationUtils.currentAnimationTimeMillis();
+    fadeStartNanos = System.nanoTime();
     fading = true;
     invalidate();
-    postOnAnimation(fadeTick);
+    choreographer.postFrameCallback(fadeFrame);
   }
 
-  private void stepFade() {
+  private void stepFade(long frameTimeNanos) {
     if (!fading) return;
-    long elapsed = AnimationUtils.currentAnimationTimeMillis() - fadeStartMs;
-    if (elapsed >= fadeDurationMs) {
+    float elapsedMs = Math.max(0f, (frameTimeNanos - fadeStartNanos) * 1e-6f);
+    if (elapsedMs >= fadeDurationMs) {
       endPreviewFade();
       return;
     }
-    float fraction = Math.max(0f, (float) elapsed / fadeDurationMs);
+    float fraction = Math.max(0f, elapsedMs / fadeDurationMs);
     int alpha = Math.round(255f * (1f - Motion.DECELERATE.getInterpolation(fraction)));
     if (alpha <= 0) {
       endPreviewFade();
@@ -239,15 +301,132 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     }
     previewPaint.setAlpha(alpha);
     invalidate();
-    postOnAnimation(fadeTick);
+    choreographer.postFrameCallback(fadeFrame);
   }
 
   private void endPreviewFade() {
     if (!fading && fadingPreview == null) return;
     fading = false;
-    removeCallbacks(fadeTick);
+    choreographer.removeFrameCallback(fadeFrame);
     fadingPreview = null;
     invalidate();
+  }
+
+  void zoomFromVisualBounds(RectF startBounds, float tapX, float tapY) {
+    cancelZoomTransition(false);
+    gestures.cancel();
+    stopRotation(false);
+    Drawable d = getDrawable();
+    if (d == null
+        || d.getIntrinsicWidth() <= 0
+        || d.getIntrinsicHeight() <= 0
+        || getWidth() <= 0
+        || getHeight() <= 0
+        || startBounds == null
+        || startBounds.isEmpty()) {
+      triggerDoubleTap(tapX, tapY);
+      return;
+    }
+    int dw = d.getIntrinsicWidth(), dh = d.getIntrinsicHeight();
+    float fit = fitScale(dw, dh);
+    if (fit <= 0f) {
+      triggerDoubleTap(tapX, tapY);
+      return;
+    }
+    float targetZoom = Math.min(maxZoom(), Math.max(1f, Math.max(settings.zoom(), coverZoom())));
+    int dur = settings.duration(300);
+    if (dur == 0) {
+      fit();
+      scale(targetZoom, tapX, tapY, 0f, 0f);
+      return;
+    }
+    float startScale = Math.max(startBounds.width() / dw, startBounds.height() / dh);
+    float startZoom = Math.max(0.05f, startScale / fit);
+    float[] targetCenter = new float[2];
+    computeTargetCenter(targetZoom, dw, dh, fit, tapX, tapY, targetCenter);
+    zoomTransStartZoom = startZoom;
+    zoomTransTargetZoom = targetZoom;
+    zoomTransCurrentZoom = startZoom;
+    zoomTransStartCx = startBounds.centerX();
+    zoomTransStartCy = startBounds.centerY();
+    zoomTransCurrentCx = zoomTransStartCx;
+    zoomTransCurrentCy = zoomTransStartCy;
+    zoomTransEndCx = targetCenter[0];
+    zoomTransEndCy = targetCenter[1];
+    zoomTransTapX = tapX;
+    zoomTransTapY = tapY;
+    zoomTransDurationMs = dur;
+    zoomTransStartNanos = System.nanoTime();
+    zoomTransitioning = true;
+    applyZoomTransitionTransform(dw, dh, fit, startZoom, zoomTransStartCx, zoomTransStartCy);
+    choreographer.postFrameCallback(zoomTransitionFrame);
+  }
+
+  private void computeTargetCenter(
+      float targetZoom, int dw, int dh, float fit, float tapX, float tapY, float[] outCxCy) {
+    float vw = getWidth(), vh = getHeight();
+    float rw = dw * fit * targetZoom;
+    float rh = dh * fit * targetZoom;
+    float cx = tapX + (vw / 2f - tapX) * targetZoom;
+    float cy = tapY + (vh / 2f - tapY) * targetZoom;
+    outCxCy[0] = rw <= vw ? vw / 2f : Math.max(vw - rw / 2f, Math.min(rw / 2f, cx));
+    outCxCy[1] = rh <= vh ? vh / 2f : Math.max(vh - rh / 2f, Math.min(rh / 2f, cy));
+  }
+
+  private void applyZoomTransitionTransform(
+      int dw, int dh, float fit, float z, float cx, float cy) {
+    float s = z * fit;
+    transform.setScale(s, s);
+    transform.postTranslate(cx - dw * s / 2f, cy - dh * s / 2f);
+    zoom = Math.max(1f, z);
+    setImageMatrix(transform);
+  }
+
+  private void stepZoomTransition(long frameTimeNanos) {
+    if (!zoomTransitioning) return;
+    Drawable d = getDrawable();
+    if (d == null
+        || d.getIntrinsicWidth() <= 0
+        || d.getIntrinsicHeight() <= 0
+        || getWidth() <= 0
+        || getHeight() <= 0) {
+      zoomTransitioning = false;
+      return;
+    }
+    int dw = d.getIntrinsicWidth(), dh = d.getIntrinsicHeight();
+    float fit = fitScale(dw, dh);
+    float elapsedMs = Math.max(0f, (frameTimeNanos - zoomTransStartNanos) * 1e-6f);
+    if (elapsedMs >= zoomTransDurationMs) {
+      zoomTransitioning = false;
+      zoomTransCurrentZoom = zoomTransTargetZoom;
+      zoomTransCurrentCx = zoomTransEndCx;
+      zoomTransCurrentCy = zoomTransEndCy;
+      applyZoomTransitionTransform(
+          dw, dh, fit, zoomTransTargetZoom, zoomTransEndCx, zoomTransEndCy);
+      constrain();
+      return;
+    }
+    float fraction = Math.max(0f, elapsedMs / zoomTransDurationMs);
+    float eased = Motion.EMPHASIZED.getInterpolation(fraction);
+    float z =
+        zoomTransStartZoom * (float) Math.pow(zoomTransTargetZoom / zoomTransStartZoom, eased);
+    float cx = zoomTransStartCx + (zoomTransEndCx - zoomTransStartCx) * eased;
+    float cy = zoomTransStartCy + (zoomTransEndCy - zoomTransStartCy) * eased;
+    zoomTransCurrentZoom = z;
+    zoomTransCurrentCx = cx;
+    zoomTransCurrentCy = cy;
+    applyZoomTransitionTransform(dw, dh, fit, z, cx, cy);
+    choreographer.postFrameCallback(zoomTransitionFrame);
+  }
+
+  private void cancelZoomTransition(boolean settleToValid) {
+    if (!zoomTransitioning) return;
+    zoomTransitioning = false;
+    choreographer.removeFrameCallback(zoomTransitionFrame);
+    if (settleToValid) {
+      if (zoomTransCurrentZoom <= 1.001f) fit();
+      else constrain();
+    }
   }
 
   void clearDetail() {
@@ -353,6 +532,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
   @Override
   protected void onSizeChanged(int w, int h, int oldW, int oldH) {
     super.onSizeChanged(w, h, oldW, oldH);
+    cancelZoomTransition(false);
     stopRotation(false);
     gestures.cancel();
     endPreviewFade();
@@ -378,6 +558,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
 
   @Override
   protected void onDetachedFromWindow() {
+    cancelZoomTransition(false);
     stopRotation(true);
     gestures.cancel();
     endPreviewFade();

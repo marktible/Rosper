@@ -14,6 +14,16 @@ import java.util.function.Consumer;
 /** Draws moving media and its backdrop between a gallery tile and the viewer controls. */
 @SuppressLint("ViewConstructor")
 final class TileTransition extends View {
+  interface DoubleTapZoom {
+    void onDoubleTap(
+        RectF currentBounds,
+        float currentCorner,
+        float currentBackdrop,
+        float currentChrome,
+        float tapX,
+        float tapY);
+  }
+
   private final FrameLayout viewer;
   private final SwipeStage media;
   private final ImageView tile;
@@ -23,6 +33,7 @@ final class TileTransition extends View {
   private final int duration;
   private final Consumer<Float> chrome;
   private final Consumer<Boolean> complete;
+  DoubleTapZoom onDoubleTapZoom;
   private final Bitmap bitmap;
   private final GallerySettings settings;
   private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
@@ -39,6 +50,9 @@ final class TileTransition extends View {
   private final int[] tmpOrigin = new int[2], tmpPoint = new int[2];
   private final Path outline = new Path();
   private View exitMedia;
+  private boolean explicitMediaBounds;
+  private int exitMediaWidth, exitMediaHeight;
+  private int lastBackdropAlpha = -1;
   private float initialBackdrop = 1f, initialChrome = 1f;
   private float releaseVelocityX, releaseVelocityY, driftX, driftY;
   private float lastChrome = -1f;
@@ -52,9 +66,18 @@ final class TileTransition extends View {
   Runnable onStartClosing;
   private ValueAnimator animator;
   private VelocityTracker velocityTracker;
-  private float downX, downY, heldProgress;
-  private boolean tracking, dragging;
-  private final int slop, radius, dismissCornerMax, dragMinTravel, dismissDragThreshold, flingVelocity;
+  private long downTime, lastTapUpTime;
+  private float downX, downY, heldProgress, lastTapX, lastTapY, queuedTapX, queuedTapY;
+  private boolean tracking, dragging, movedPastSlop, queuedDoubleTap;
+  private final int slop,
+      tapTimeout,
+      doubleTapTimeout,
+      doubleTapSlopSq,
+      radius,
+      dismissCornerMax,
+      dragMinTravel,
+      dismissDragThreshold,
+      flingVelocity;
   private final int shadowSpreadOuter, shadowSpreadInner, shadowOffsetOuter, shadowOffsetInner;
   private OneShotPreDrawListener pending;
   private boolean finished;
@@ -71,6 +94,7 @@ final class TileTransition extends View {
       Consumer<Float> chrome,
       Consumer<Boolean> complete) {
     super(viewer.getContext());
+    DisplayRefresh.requestHighFrameRate(this);
     this.viewer = viewer;
     this.media = media;
     this.tile = tile;
@@ -101,7 +125,23 @@ final class TileTransition extends View {
     shadowOffsetInner = Ui.dp(context, 2);
     var config = ViewConfiguration.get(context);
     slop = config.getScaledTouchSlop();
+    tapTimeout = ViewConfiguration.getTapTimeout();
+    doubleTapTimeout = ViewConfiguration.getDoubleTapTimeout();
+    int doubleTapSlop = config.getScaledDoubleTapSlop();
+    doubleTapSlopSq = doubleTapSlop * doubleTapSlop;
     flingVelocity = Math.max(config.getScaledMinimumFlingVelocity(), Ui.dp(context, 420));
+  }
+
+  long lastTapUpTime() {
+    return lastTapUpTime;
+  }
+
+  float lastTapX() {
+    return lastTapX;
+  }
+
+  float lastTapY() {
+    return lastTapY;
   }
 
   ImageView tile() {
@@ -143,6 +183,32 @@ final class TileTransition extends View {
       float velocityX,
       float velocityY) {
     this.exitMedia = exitMedia;
+    this.explicitMediaBounds = true;
+    this.exitMediaWidth = exitMedia.getWidth();
+    this.exitMediaHeight = exitMedia.getHeight();
+    this.mediaBounds.set(mediaBounds);
+    initialBackdrop = background;
+    initialChrome = chromeAlpha;
+    releaseVelocityX = velocityX;
+    releaseVelocityY = velocityY;
+    start();
+  }
+
+  /**
+   * Starts a tile-return transition using the pre-supplied bitmap shader directly instead of drawing
+   * {@code mediaView} through a rounded clip path each frame.
+   */
+  void startFromBitmap(
+      View mediaView,
+      RectF mediaBounds,
+      float background,
+      float chromeAlpha,
+      float velocityX,
+      float velocityY) {
+    this.exitMedia = null;
+    this.explicitMediaBounds = true;
+    this.exitMediaWidth = mediaView.getWidth();
+    this.exitMediaHeight = mediaView.getHeight();
     this.mediaBounds.set(mediaBounds);
     initialBackdrop = background;
     initialChrome = chromeAlpha;
@@ -196,6 +262,16 @@ final class TileTransition extends View {
               }
               media.getLocationInWindow(tmpPoint);
               setMediaBounds(tmpPoint[0] - tmpOrigin[0], tmpPoint[1] - tmpOrigin[1]);
+              if (queuedDoubleTap && onDoubleTapZoom != null) {
+                queuedDoubleTap = false;
+                RectF initial = midFlightStartBounds != null ? midFlightStartBounds : start;
+                lastDrawnBounds.set(initial);
+                lastDrawnClip.set(initial);
+                lastDrawnCorner = midFlightStartBounds != null ? midFlightStartCorner : radius;
+                midFlightStartBounds = null;
+                triggerDoubleTapZoom(queuedTapX, queuedTapY);
+                return;
+              }
               media.setVisibility(INVISIBLE);
               if (midFlightStartBounds != null) {
                 midFlightStartBounds = null;
@@ -225,7 +301,7 @@ final class TileTransition extends View {
   }
 
   private void setMediaBounds(float x, float y) {
-    if (exitMedia == null) {
+    if (exitMedia == null && !explicitMediaBounds) {
       if (bitmap == null || bitmap.getWidth() <= 0 || bitmap.getHeight() <= 0) {
         end.set(x, y, x + media.getWidth(), y + media.getHeight());
         endClip.set(end);
@@ -248,14 +324,20 @@ final class TileTransition extends View {
     end.set(
         x + mediaBounds.left * scale, y + mediaBounds.top * scale,
         x + mediaBounds.right * scale, y + mediaBounds.bottom * scale);
-    endClip.set(x, y, x + exitMedia.getWidth() * scale, y + exitMedia.getHeight() * scale);
+    int mw = exitMedia != null ? exitMedia.getWidth() : exitMediaWidth;
+    int mh = exitMedia != null ? exitMedia.getHeight() : exitMediaHeight;
+    endClip.set(x, y, x + mw * scale, y + mh * scale);
     if (!endClip.intersect(end)) endClip.set(end);
   }
 
   private void applyChromeAndBackdrop(float backdropFactor, float chromeFactor) {
     currentBackdropFactor = Math.max(0f, Math.min(1f, backdropFactor));
     currentChromeFactor = Math.max(0f, Math.min(1f, chromeFactor));
-    backdrop.setAlpha(Math.round(255f * currentBackdropFactor));
+    int nextAlpha = Math.round(255f * currentBackdropFactor);
+    if (nextAlpha != lastBackdropAlpha) {
+      lastBackdropAlpha = nextAlpha;
+      backdrop.setAlpha(nextAlpha);
+    }
     if (currentChromeFactor != lastChrome) {
       lastChrome = currentChromeFactor;
       chrome.accept(currentChromeFactor);
@@ -507,16 +589,50 @@ final class TileTransition extends View {
     }
   }
 
+  private void triggerDoubleTapZoom(float tapX, float tapY) {
+    if (finished || onDoubleTapZoom == null) return;
+    RectF currentBounds = new RectF();
+    captureCurrentFrameInto(currentBounds, new RectF());
+    float corner = lastDrawnCorner;
+    float bg = currentBackdropFactor;
+    float ch = currentChromeFactor;
+    stopAnimator();
+    cleanup(false);
+    onDoubleTapZoom.onDoubleTap(currentBounds, corner, bg, ch, tapX, tapY);
+  }
+
   boolean touch(MotionEvent event) {
     if (!towardViewer || finished) return false;
     switch (event.getActionMasked()) {
       case MotionEvent.ACTION_DOWN:
+        if (onDoubleTapZoom != null && lastTapUpTime > 0L) {
+          long dt = event.getEventTime() - lastTapUpTime;
+          float dxTap = event.getX() - lastTapX;
+          float dyTap = event.getY() - lastTapY;
+          lastTapUpTime = 0L;
+          if (dt >= 0L
+              && dt <= doubleTapTimeout
+              && dxTap * dxTap + dyTap * dyTap <= doubleTapSlopSq) {
+            tracking = false;
+            dragging = false;
+            releaseVelocity();
+            if (pending != null) {
+              queuedDoubleTap = true;
+              queuedTapX = event.getX();
+              queuedTapY = event.getY();
+            } else {
+              triggerDoubleTapZoom(event.getX(), event.getY());
+            }
+            return true;
+          }
+        }
         tracking = true;
         dragging = false;
+        movedPastSlop = false;
         downX = event.getX();
         downY = event.getY();
+        downTime = event.getEventTime();
         heldProgress = progress;
-        stopAnimator();
         releaseVelocity();
         velocityTracker = VelocityTracker.obtain();
         velocityTracker.addMovement(event);
@@ -526,7 +642,10 @@ final class TileTransition extends View {
         if (velocityTracker != null) velocityTracker.addMovement(event);
         float dx = event.getX() - downX;
         float dy = event.getY() - downY;
+        if (dx * dx + dy * dy > (float) slop * slop) movedPastSlop = true;
         if (!dragging && pending == null && dy > slop && dy > Math.abs(dx) * 1.2f) {
+          stopAnimator();
+          heldProgress = progress;
           dragging = true;
           captureCurrentFrameInto(grabBounds, grabClip);
           grabBackdrop = currentBackdropFactor;
@@ -580,6 +699,14 @@ final class TileTransition extends View {
         }
         tracking = false;
         boolean wasDragging = dragging;
+        if (event.getActionMasked() == MotionEvent.ACTION_UP
+            && !wasDragging
+            && !movedPastSlop
+            && event.getEventTime() - downTime <= tapTimeout) {
+          lastTapUpTime = event.getEventTime();
+          lastTapX = event.getX();
+          lastTapY = event.getY();
+        }
         float dragDy = event.getY() - downY;
         boolean dismiss =
             event.getActionMasked() == MotionEvent.ACTION_UP
@@ -592,10 +719,9 @@ final class TileTransition extends View {
           // Pre-draw listener will launch the opening animation as soon as layout is ready.
         } else if (wasDragging) {
           resumeOpenFromCurrentFrame(vx, vy);
-        } else if (customPath) {
-          resumeOpenFromCurrentFrame(0f, 0f);
-        } else {
-          settleStandard(true, scaledRemainingDuration(true), 0f);
+        } else if (animator == null && !finished) {
+          if (customPath) resumeOpenFromCurrentFrame(0f, 0f);
+          else settleStandard(true, scaledRemainingDuration(true), 0f);
         }
         break;
       default:

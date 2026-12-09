@@ -9,7 +9,6 @@ import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.view.*;
-import android.view.animation.AnimationUtils;
 import android.widget.FrameLayout;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -52,7 +51,8 @@ final class SwipeStage extends FrameLayout {
       pageGap,
       dismissCornerMax;
   private final GallerySettings settings;
-  private final Runnable settleTick = this::stepSettle;
+  private final Choreographer choreographer = Choreographer.getInstance();
+  private final Choreographer.FrameCallback settleFrame = this::stepSettle;
   private final RectF dismissOutlineBounds = new RectF();
   private VelocityTracker velocity;
   private Bitmap preview;
@@ -68,7 +68,7 @@ final class SwipeStage extends FrameLayout {
       settling,
       dismissDrag,
       swallowUntilUp;
-  private long settleStartMs;
+  private long settleStartNanos;
   private float settleToX, settleDx0, settleVx0, settleOmegaX;
   private float settleDy0, settleVy0, settleOmegaY;
 
@@ -79,6 +79,7 @@ final class SwipeStage extends FrameLayout {
       IntConsumer page,
       Dismiss dismiss) {
     super(c);
+    DisplayRefresh.requestHighFrameRate(this);
     settings = c.settings;
     this.zoomed = zoomed;
     this.available = available;
@@ -190,7 +191,7 @@ final class SwipeStage extends FrameLayout {
   private void stopSettle() {
     if (settling) {
       settling = false;
-      removeCallbacks(settleTick);
+      choreographer.removeFrameCallback(settleFrame);
     }
     targetPage = 0;
   }
@@ -450,9 +451,9 @@ final class SwipeStage extends FrameLayout {
     float speed = settings.animationSpeed();
     settleOmegaX = springOmega(settleDx0, settleVx0, speed);
     settleOmegaY = springOmega(settleDy0, settleVy0, speed);
-    settleStartMs = AnimationUtils.currentAnimationTimeMillis();
+    settleStartNanos = System.nanoTime();
     settling = true;
-    postOnAnimation(settleTick);
+    choreographer.postFrameCallback(settleFrame);
   }
 
   private static float springOmega(float d0, float v0, float speed) {
@@ -466,9 +467,9 @@ final class SwipeStage extends FrameLayout {
     return base;
   }
 
-  private void stepSettle() {
+  private void stepSettle(long frameTimeNanos) {
     if (!settling) return;
-    float t = Math.max(0f, (AnimationUtils.currentAnimationTimeMillis() - settleStartMs) / 1000f);
+    float t = Math.max(0f, (frameTimeNanos - settleStartNanos) * 1e-9f);
     float dx = 0f, vx = 0f;
     if (settleDx0 != 0f || settleVx0 != 0f) {
       float expX = (float) Math.exp(-settleOmegaX * t);
@@ -502,7 +503,7 @@ final class SwipeStage extends FrameLayout {
     float x = Math.max(-stride, Math.min(stride, settleToX + dx));
     float y = Math.max(-swipeUpPullLimit, Math.min(getHeight(), dy));
     move(x, y);
-    postOnAnimation(settleTick);
+    choreographer.postFrameCallback(settleFrame);
   }
 
   private void finish(int next) {

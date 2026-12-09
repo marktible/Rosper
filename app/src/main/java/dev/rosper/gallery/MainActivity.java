@@ -5,6 +5,7 @@ import android.app.RecoverableSecurityException;
 import android.content.*;
 import android.content.pm.PackageManager;
 import android.database.ContentObserver;
+import android.hardware.display.DisplayManager;
 import android.net.Uri;
 import android.os.*;
 import android.provider.DocumentsContract;
@@ -41,7 +42,25 @@ public final class MainActivity extends AppCompatActivity {
   private final Runnable refresh = this::reload;
   private final Runnable renderInactivePages = this::renderPendingPages;
   private long lastSelfReloadMs;
-  private boolean observerRegistered, lastManageMedia, imeVisible;
+  private boolean observerRegistered, displayListenerRegistered, lastManageMedia, imeVisible;
+  private int appliedColorMode = Integer.MIN_VALUE;
+  private float appliedHdrHeadroom = Float.NaN;
+  private boolean barsInitialized, lastBarsImmersive, lastBarsLight;
+  private final DisplayManager.DisplayListener displayListener =
+      new DisplayManager.DisplayListener() {
+        @Override
+        public void onDisplayAdded(int displayId) {}
+
+        @Override
+        public void onDisplayRemoved(int displayId) {}
+
+        @Override
+        public void onDisplayChanged(int displayId) {
+          if (!isDestroyed() && !isFinishing() && displayId == DisplayRefresh.displayId(MainActivity.this)) {
+            DisplayRefresh.applyWindow(MainActivity.this);
+          }
+        }
+      };
   private final ContentObserver observer =
       new ContentObserver(main) {
         @Override
@@ -237,12 +256,19 @@ public final class MainActivity extends AppCompatActivity {
             });
     buildLibrary();
     setContentView(root);
+    DisplayRefresh.applyWindow(this);
     getWindow().setBackgroundDrawable(null);
     bars(false);
     lastManageMedia = canManageMediaSilently();
     if (state == null
         && Intent.ACTION_VIEW.equals(getIntent().getAction())
         && getIntent().getData() != null) openExternal(getIntent().getData());
+  }
+
+  @Override
+  public void onAttachedToWindow() {
+    super.onAttachedToWindow();
+    DisplayRefresh.applyWindow(this);
   }
 
   int safeAreaWidth() {
@@ -327,12 +353,21 @@ public final class MainActivity extends AppCompatActivity {
                     & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
                 != android.content.res.Configuration.UI_MODE_NIGHT_YES;
     WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(getWindow(), root);
-    controller.setAppearanceLightStatusBars(light);
-    controller.setAppearanceLightNavigationBars(light);
-    controller.setSystemBarsBehavior(
-        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
-    if (immersive) controller.hide(WindowInsetsCompat.Type.systemBars());
-    else controller.show(WindowInsetsCompat.Type.systemBars());
+    if (!barsInitialized) {
+      controller.setSystemBarsBehavior(
+          WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+    }
+    if (!barsInitialized || light != lastBarsLight) {
+      controller.setAppearanceLightStatusBars(light);
+      controller.setAppearanceLightNavigationBars(light);
+      lastBarsLight = light;
+    }
+    if (!barsInitialized || immersive != lastBarsImmersive) {
+      if (immersive) controller.hide(WindowInsetsCompat.Type.systemBars());
+      else controller.show(WindowInsetsCompat.Type.systemBars());
+      lastBarsImmersive = immersive;
+    }
+    barsInitialized = true;
   }
 
   void viewerChrome(boolean shown) {
@@ -346,7 +381,7 @@ public final class MainActivity extends AppCompatActivity {
   private void buildLibrary() {
     tilePool = new RecyclerView.RecycledViewPool();
     tilePool.setMaxRecycledViews(0, 12);
-    tilePool.setMaxRecycledViews(1, 40);
+    tilePool.setMaxRecycledViews(1, 64);
     albumIndexShift = dp(22);
     albumFolderShift = dp(32);
     standalonePagerShift = dp(24);
@@ -488,6 +523,7 @@ public final class MainActivity extends AppCompatActivity {
     for (Destination destination : Destination.values())
       pages.put(destination, new LibraryPage(destination));
     albumFolder = new LibraryPage(Destination.ALBUMS, true);
+    DisplayRefresh.requestHighFrameRate(albumFolder.view);
     var albums = pages.get(Destination.ALBUMS);
     albumFolder.view.setBackgroundColor(color(R.color.surface));
     albums.view.addView(albumFolder.view, -1, -1);
@@ -539,6 +575,7 @@ public final class MainActivity extends AppCompatActivity {
     library.addView(standaloneScrim, -1, -1);
 
     standaloneHost = new FrameLayout(this);
+    DisplayRefresh.requestHighFrameRate(standaloneHost);
     standaloneHost.setBackgroundColor(color(R.color.surface));
     standaloneHost.setClickable(true);
     standaloneHost.setVisibility(View.GONE);
@@ -1099,11 +1136,21 @@ public final class MainActivity extends AppCompatActivity {
     }
   }
 
-  void applyLibraryWindowHdr() {
-    getWindow().setColorMode(android.content.pm.ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT);
-    if (Build.VERSION.SDK_INT >= 35) {
-      getWindow().setDesiredHdrHeadroom(settings.hdrDisabled() ? 1.0f : 0f);
+  void applyWindowColorMode(int mode, float headroom) {
+    if (mode != appliedColorMode) {
+      appliedColorMode = mode;
+      getWindow().setColorMode(mode);
     }
+    if (Build.VERSION.SDK_INT >= 35 && Float.compare(headroom, appliedHdrHeadroom) != 0) {
+      appliedHdrHeadroom = headroom;
+      getWindow().setDesiredHdrHeadroom(headroom);
+    }
+  }
+
+  void applyLibraryWindowHdr() {
+    applyWindowColorMode(
+        android.content.pm.ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT,
+        settings.hdrDisabled() ? 1.0f : 0f);
   }
 
   void onHdrSettingsChanged() {
@@ -3249,6 +3296,13 @@ public final class MainActivity extends AppCompatActivity {
   @Override
   protected void onStart() {
     super.onStart();
+    if (!displayListenerRegistered) {
+      DisplayManager dm = getSystemService(DisplayManager.class);
+      if (dm != null) {
+        dm.registerDisplayListener(displayListener, main);
+        displayListenerRegistered = true;
+      }
+    }
     if (!observerRegistered) {
       getContentResolver()
           .registerContentObserver(MediaStore.Files.getContentUri("external"), true, observer);
@@ -3258,6 +3312,11 @@ public final class MainActivity extends AppCompatActivity {
 
   @Override
   protected void onStop() {
+    if (displayListenerRegistered) {
+      DisplayManager dm = getSystemService(DisplayManager.class);
+      if (dm != null) dm.unregisterDisplayListener(displayListener);
+      displayListenerRegistered = false;
+    }
     if (observerRegistered) {
       getContentResolver().unregisterContentObserver(observer);
       observerRegistered = false;
@@ -3269,6 +3328,7 @@ public final class MainActivity extends AppCompatActivity {
   @Override
   protected void onResume() {
     super.onResume();
+    DisplayRefresh.applyWindow(this);
     boolean nowManage = canManageMediaSilently();
     if (nowManage != lastManageMedia) {
       lastManageMedia = nowManage;
@@ -3331,6 +3391,11 @@ public final class MainActivity extends AppCompatActivity {
 
   @Override
   protected void onDestroy() {
+    if (displayListenerRegistered) {
+      DisplayManager dm = getSystemService(DisplayManager.class);
+      if (dm != null) dm.unregisterDisplayListener(displayListener);
+      displayListenerRegistered = false;
+    }
     if (observerRegistered) {
       getContentResolver().unregisterContentObserver(observer);
       observerRegistered = false;

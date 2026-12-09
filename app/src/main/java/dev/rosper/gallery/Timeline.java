@@ -117,6 +117,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
           }
         };
     view = new RecyclerView(a);
+    DisplayRefresh.requestHighFrameRate(view);
     gridPinch =
         new ScaleGestureDetector(
             a,
@@ -167,7 +168,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     view.setLayoutManager(layout);
     view.setAdapter(this);
     if (sharedPool != null) view.setRecycledViewPool(sharedPool);
-    view.setItemViewCacheSize(Math.max(12, columns * 3));
+    view.setItemViewCacheSize(Math.max(16, columns * 4));
     view.setHasFixedSize(true);
     view.setItemAnimator(null);
     view.addOnLayoutChangeListener(
@@ -540,7 +541,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
       columns = nextColumns;
       layout.setSpanCount(columns);
       layout.setInitialPrefetchItemCount(columns * 2);
-      view.setItemViewCacheSize(Math.max(12, columns * 3));
+      view.setItemViewCacheSize(Math.max(16, columns * 4));
     }
     if (canDiff) {
       List<Row> oldRows = new ArrayList<>(rows);

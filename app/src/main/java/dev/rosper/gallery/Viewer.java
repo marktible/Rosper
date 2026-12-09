@@ -152,9 +152,10 @@ final class Viewer {
   private int colorMode = ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT;
   private final TextView name, caption;
   private final ZoomImage image;
-  private ImageView transitionTile;
+  private ImageView transitionTile, pendingRestoreTile;
+  private Drawable pendingRestoreDrawable;
   private TileTransition transition;
-  private ValueAnimator exit;
+  private ValueAnimator exit, openFinishAnim;
   private Runnable interruptedClose;
   private volatile boolean closing;
   private final Handler main = new Handler(Looper.getMainLooper());
@@ -551,6 +552,7 @@ final class Viewer {
   }
 
   void finishOpening() {
+    if (!opening) return;
     opening = false;
     applyWindowHdr();
     if (firstVideoFrame) revealVideoFrame();
@@ -563,6 +565,7 @@ final class Viewer {
 
   void previewBack(float progress) {
     if (opening || closing || closed || transition != null || swipe.moving()) return;
+    cancelOpenFinishAnim(true);
     boolean zoomed = videoZoom != null ? videoZoom.isZoomed() : image.isZoomed();
     if (zoomed) return;
     cancelBackRestoreAnim();
@@ -684,10 +687,7 @@ final class Viewer {
 
   private void applyWindowHdr() {
     int effective = a.settings.hdrDisabled() ? ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT : colorMode;
-    a.getWindow().setColorMode(effective);
-    if (Build.VERSION.SDK_INT >= 35) {
-      a.getWindow().setDesiredHdrHeadroom(a.settings.hdrHeadroomCap());
-    }
+    a.applyWindowColorMode(effective, a.settings.hdrHeadroomCap());
   }
 
   private void applyVideoSurfaceHdr() {
@@ -950,6 +950,7 @@ final class Viewer {
       transition = null;
       setChromeHardwareLayer(false);
     }
+    cancelOpenFinishAnim(true);
     if (exit != null) {
       exit.removeAllListeners();
       exit.cancel();
@@ -1199,7 +1200,7 @@ final class Viewer {
     if (!item().video()) image.display(new BitmapDrawable(a.getResources(), bitmap), true);
     else if (video != null) showVideoPoster(bitmap);
     if (showChrome) setChromeHardwareLayer(true);
-    transition =
+    TileTransition active =
         new TileTransition(
             view,
             swipe,
@@ -1210,21 +1211,119 @@ final class Viewer {
             backdrop,
             this::transitionChrome,
             arrived -> {
+              long tapTime = transition != null ? transition.lastTapUpTime() : 0L;
+              float tapX = transition != null ? transition.lastTapX() : 0f;
+              float tapY = transition != null ? transition.lastTapY() : 0f;
               transition = null;
               setChromeHardwareLayer(false);
-              if (arrived) finished.run();
-              else if (interruptedClose != null) interruptedClose.run();
-              else canceled.run();
+              if (arrived) {
+                finished.run();
+                if (tapTime > 0L) {
+                  if (!item().video() && image.getParent() == stage) {
+                    image.seedFirstTap(tapTime, tapX, tapY);
+                  } else if (videoZoom != null) {
+                    videoZoom.seedFirstTap(tapTime, tapX, tapY);
+                  }
+                }
+              } else if (interruptedClose != null) {
+                interruptedClose.run();
+              } else {
+                canceled.run();
+              }
             });
-    transition.onStartClosing =
+    transition = active;
+    active.onStartClosing =
         () -> {
           beginPassThrough();
           if (onStartClosing != null) onStartClosing.run();
         };
+    active.onDoubleTapZoom =
+        (currentBounds, currentCorner, currentBg, currentChrome, tapX, tapY) -> {
+          if (transition != active || closed || closing) return;
+          transition = null;
+          pendingRestoreTile = tile;
+          pendingRestoreDrawable = source;
+          finishOpening();
+          if (!item().video() && image.getParent() == stage && image.getDrawable() != null) {
+            image.zoomFromVisualBounds(currentBounds, tapX, tapY);
+          } else if (videoZoom != null) {
+            videoZoom.triggerDoubleTap(tapX, tapY);
+          }
+          finishOpenAfterDoubleTap(currentBg, currentChrome, finished);
+        };
     if (catchBounds != null && !catchBounds.isEmpty()) {
-      transition.startFromMidFlight(catchBounds, catchCorner, catchBackdrop);
+      active.startFromMidFlight(catchBounds, catchCorner, catchBackdrop);
     } else {
-      transition.start();
+      active.start();
+    }
+  }
+
+  private void finishOpenAfterDoubleTap(float fromBg, float fromChrome, Runnable finished) {
+    cancelOpenFinishAnim(false);
+    float targetChrome = showChrome ? 1f : 0f;
+    int dur = a.settings.duration(160);
+    if (dur == 0) {
+      backdrop.setAlpha(255);
+      transitionChrome(targetChrome);
+      setChromeHardwareLayer(false);
+      restorePendingTile();
+      finished.run();
+      return;
+    }
+    if (showChrome) setChromeHardwareLayer(true);
+    ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
+    anim.setDuration(dur);
+    anim.setInterpolator(Motion.EMPHASIZED_DECELERATE);
+    anim.addUpdateListener(
+        v -> {
+          float f = (float) v.getAnimatedValue();
+          backdrop.setAlpha(Math.round(255f * (fromBg + (1f - fromBg) * f)));
+          transitionChrome(fromChrome + (targetChrome - fromChrome) * f);
+        });
+    anim.addListener(
+        new AnimatorListenerAdapter() {
+          private boolean canceled;
+
+          @Override
+          public void onAnimationCancel(Animator animation) {
+            canceled = true;
+          }
+
+          @Override
+          public void onAnimationEnd(Animator animation) {
+            if (openFinishAnim != anim) return;
+            openFinishAnim = null;
+            setChromeHardwareLayer(false);
+            restorePendingTile();
+            if (!canceled && !closed && !closing) finished.run();
+          }
+        });
+    openFinishAnim = anim;
+    anim.start();
+  }
+
+  private void restorePendingTile() {
+    if (pendingRestoreTile != null) {
+      if (pendingRestoreTile.getDrawable() == pendingRestoreDrawable) {
+        pendingRestoreTile.setVisibility(View.VISIBLE);
+      }
+      pendingRestoreTile = null;
+      pendingRestoreDrawable = null;
+    }
+  }
+
+  private void cancelOpenFinishAnim(boolean restoreTile) {
+    if (openFinishAnim != null) {
+      ValueAnimator anim = openFinishAnim;
+      openFinishAnim = null;
+      anim.removeAllListeners();
+      anim.cancel();
+      setChromeHardwareLayer(false);
+    }
+    if (restoreTile) restorePendingTile();
+    else {
+      pendingRestoreTile = null;
+      pendingRestoreDrawable = null;
     }
   }
 
@@ -1239,6 +1338,7 @@ final class Viewer {
       transition.returnToTile();
       return;
     }
+    cancelOpenFinishAnim(true);
     boolean zoomed = videoZoom != null ? videoZoom.isZoomed() : image.isZoomed();
     int duration = a.settings.duration(zoomed ? 330 : 285);
     if (duration == 0) {
@@ -1270,8 +1370,28 @@ final class Viewer {
     } else if (image.getParent() == stage && image.getDrawable() != null) {
       RectF bounds = new RectF();
       image.imageBounds(bounds);
+      Bitmap fastBitmap =
+          !image.isZoomed()
+                  && !image.hasDetail()
+                  && !image.hasFadingPreview()
+                  && image.viewRotation() == 0
+                  && image.getDrawable() instanceof BitmapDrawable bd
+                  && bd.getBitmap() != null
+                  && !bd.getBitmap().isRecycled()
+              ? bd.getBitmap()
+              : null;
       closeMedia(
-          tile, image, bounds, null, duration, background, chrome, velocityX, velocityY, finished);
+          tile,
+          image,
+          bounds,
+          fastBitmap,
+          fastBitmap != null,
+          duration,
+          background,
+          chrome,
+          velocityX,
+          velocityY,
+          finished);
     } else {
       fadeOut(background, chrome, velocityX, velocityY, finished);
     }
@@ -1387,6 +1507,7 @@ final class Viewer {
         still,
         bounds,
         thumbnail,
+        false,
         duration,
         background,
         chrome,
@@ -1400,6 +1521,7 @@ final class Viewer {
       View media,
       RectF bounds,
       Bitmap thumbnail,
+      boolean bitmapOnly,
       int duration,
       float background,
       float chrome,
@@ -1427,7 +1549,11 @@ final class Viewer {
                 setChromeHardwareLayer(false);
                 finished.run();
               });
-      transition.startFrom(media, bounds, background, chrome, velocityX, velocityY);
+      if (bitmapOnly) {
+        transition.startFromBitmap(media, bounds, background, chrome, velocityX, velocityY);
+      } else {
+        transition.startFrom(media, bounds, background, chrome, velocityX, velocityY);
+      }
     } else {
       fadeOut(background, chrome, velocityX, velocityY, finished);
     }
@@ -2457,6 +2583,7 @@ final class Viewer {
     pendingPlaybackSpeed = 1f;
     dismissActiveDialog();
     cancelBackRestoreAnim();
+    cancelOpenFinishAnim(restoreTile);
     burst.cancelPending();
     main.removeCallbacksAndMessages(null);
     if (restoreBrightness) applyViewerBrightness(false);

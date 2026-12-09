@@ -161,6 +161,28 @@ Audited all 6 prior commits (`50e45d7..HEAD`) line-by-line for concurrency hazar
 - `cargo test --locked`: 29 passed, 0 failed; `cargo clippy --all-targets -- -D warnings`: 0 warnings.
 - `./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest`: BUILD SUCCESSFUL (46 JVM unit tests pass, 0 code/manifest/resource lint warnings).
 
+---
+
+## Cycle 8 — High-Refresh-Rate (144 Hz LTPO / OriginOS) Smoothness & Instant Double-Tap Zoom
+
+### What changed & why
+1. **High refresh rate voting & Android 15 ARR frame-rate hints** ([DisplayRefresh.java](app/src/main/java/dev/rosper/gallery/DisplayRefresh.java), [MainActivity.java](app/src/main/java/dev/rosper/gallery/MainActivity.java), [Timeline.java](app/src/main/java/dev/rosper/gallery/Timeline.java), [SwipeStage.java](app/src/main/java/dev/rosper/gallery/SwipeStage.java), [ZoomImage.java](app/src/main/java/dev/rosper/gallery/ZoomImage.java), [TileTransition.java](app/src/main/java/dev/rosper/gallery/TileTransition.java)):
+   - Added `DisplayRefresh.applyWindow()` to select the highest matching-resolution `preferredDisplayModeId` and `preferredRefreshRate` (lifting OriginOS CN's 60 Hz cap on non-whitelisted packages without ever changing resolution) and set `setFrameRateBoostOnTouchEnabled(true)` / `setFrameRatePowerSavingsBalanced(false)` on API 35+, with a scoped `DisplayManager.DisplayListener` in `onStart()`/`onStop()` guarded against redundant `setAttributes()` loops.
+   - Marked animated/custom-drawn views (`Timeline`, `SwipeStage`, `ZoomImage`, `TileTransition`, `standaloneHost`, `albumFolder.view`) with `REQUESTED_FRAME_RATE_CATEGORY_HIGH` on API 35+.
+2. **Eliminated redundant Window IPCs & expanded tile recycling** ([MainActivity.java](app/src/main/java/dev/rosper/gallery/MainActivity.java), [Viewer.java](app/src/main/java/dev/rosper/gallery/Viewer.java), [Timeline.java](app/src/main/java/dev/rosper/gallery/Timeline.java)):
+   - Deduplicated `Window.setColorMode()`, `Window.setDesiredHdrHeadroom()`, and `WindowInsetsControllerCompat` bar visibility/appearance IPC calls across viewer opens, closes, and Chrome toggles.
+   - Raised `tilePool` recycled tile capacity from 40 to 64 and `RecyclerView.setItemViewCacheSize()` to `max(16, columns * 4)` to reduce ViewHolder churn on tall high-refresh screens.
+3. **Sub-millisecond `Choreographer` vsync loops & optimized exit transition rendering** ([SwipeStage.java](app/src/main/java/dev/rosper/gallery/SwipeStage.java), [MediaGestures.java](app/src/main/java/dev/rosper/gallery/MediaGestures.java), [ZoomImage.java](app/src/main/java/dev/rosper/gallery/ZoomImage.java), [TileTransition.java](app/src/main/java/dev/rosper/gallery/TileTransition.java), [Viewer.java](app/src/main/java/dev/rosper/gallery/Viewer.java)):
+   - Upgraded `SwipeStage` settle springs, `MediaGestures` zoom/bounce/fling loops, and `ZoomImage` preview crossfade to `Choreographer.FrameCallback` nanosecond timestamps (eliminating 1 ms `currentAnimationTimeMillis()` quantization jitter at 120/144 Hz) and replaced integer `OverScroller` fling deltas with continuous float exponential decay.
+   - Added `TileTransition.startFromBitmap()` for upright unzoomed photos (drawing once via `BitmapShader` + `drawRoundRect` instead of `clipPath` + `exitMedia.draw()` every frame) and deduplicated redundant `backdrop.setAlpha()` calls.
+4. **Instant double-tap zoom while opening** ([TileTransition.java](app/src/main/java/dev/rosper/gallery/TileTransition.java), [ZoomImage.java](app/src/main/java/dev/rosper/gallery/ZoomImage.java), [ZoomVideo.java](app/src/main/java/dev/rosper/gallery/ZoomVideo.java), [MediaGestures.java](app/src/main/java/dev/rosper/gallery/MediaGestures.java), [Viewer.java](app/src/main/java/dev/rosper/gallery/Viewer.java)):
+   - Stopped freezing `TileTransition` on `ACTION_DOWN` and tracked tap timing inside `TileTransition`: if the second tap lands mid-opening, `ZoomImage.zoomFromVisualBounds()` smoothly animates directly from the in-flight bounds to the tapped zoom target while the backdrop/chrome settle; if the transition finishes between taps, `MediaGestures.seedFirstTap()` immediately triggers zoom on the second press without firing `onSingleTapConfirmed`.
+   - Made `ZoomImage.upgrade()` preserve active double-tap / transition zoom animations instead of cancelling them when full-res decode finishes.
+
+### Verification
+- `cargo test --locked`: 29 passed, 0 failed; `cargo clippy --all-targets -- -D warnings`: 0 warnings.
+- `./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest`: BUILD SUCCESSFUL (51 JVM unit tests pass, including new `DisplayRefreshTest`; 0 code/manifest/resource lint warnings).
+
 
 
 

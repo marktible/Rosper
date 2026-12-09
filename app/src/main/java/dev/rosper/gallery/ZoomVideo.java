@@ -40,6 +40,14 @@ final class ZoomVideo extends View implements MediaGestures.Viewport {
     gestures.cancel();
   }
 
+  void seedFirstTap(long upTimeMs, float x, float y) {
+    gestures.seedFirstTap(upTimeMs, x, y);
+  }
+
+  void triggerDoubleTap(float x, float y) {
+    gestures.triggerDoubleTap(x, y);
+  }
+
   @Override
   public float zoom() {
     return zoom;
