@@ -118,6 +118,7 @@ public final class MainActivity extends AppCompatActivity {
   private TextView scrollBubble, trashScrollBubble;
   Images images;
   GallerySettings settings;
+  final DisplayRefresh.MotionLock motionRefreshLock = new DisplayRefresh.MotionLock();
   private ScrollHandle scrollHandle, trashScrollHandle;
   private View openButton, optionsButton, standaloneScrim;
   private final LinkedHashMap<Uri, Library.Item> selection = new LinkedHashMap<>();
@@ -412,6 +413,8 @@ public final class MainActivity extends AppCompatActivity {
     standalonePagerShift = dp(24);
     standalonePageShift = dp(48);
     library = new FrameLayout(this);
+    DisplayRefresh.requestHighFrameRate(library);
+    DisplayRefresh.requestHighFrameRate(root);
     library.setFocusableInTouchMode(true);
     root.addView(library, -1, -1);
     homeContainer = Ui.column(this);
@@ -3413,6 +3416,7 @@ public final class MainActivity extends AppCompatActivity {
 
   @Override
   protected void onPause() {
+    motionRefreshLock.clearImmediately();
     if (viewer != null) viewer.pause();
     super.onPause();
   }
@@ -3527,6 +3531,7 @@ public final class MainActivity extends AppCompatActivity {
     viewerDetail.shutdownNow();
     viewerMeta.shutdownNow();
     images.close();
+    motionRefreshLock.destroy();
     super.onDestroy();
   }
 }

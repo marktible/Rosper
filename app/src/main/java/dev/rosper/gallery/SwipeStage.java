@@ -55,6 +55,8 @@ final class SwipeStage extends FrameLayout {
       pageGap,
       dismissCornerMax;
   private final GallerySettings settings;
+  private final DisplayRefresh.MotionLock refreshLock;
+  private boolean refreshLockHeld;
   private ValueAnimator settleAnim;
   private final RectF dismissOutlineBounds = new RectF();
   private final Rect cachedDismissOutline = new Rect();
@@ -87,6 +89,7 @@ final class SwipeStage extends FrameLayout {
     super(c);
     DisplayRefresh.requestHighFrameRate(this);
     settings = c.settings;
+    refreshLock = c.motionRefreshLock;
     this.zoomed = zoomed;
     this.available = available;
     this.page = page;
@@ -105,6 +108,7 @@ final class SwipeStage extends FrameLayout {
     behind.setVisibility(INVISIBLE);
     addView(behind, -1, -1);
     content = new FrameLayout(c);
+    DisplayRefresh.requestHighFrameRate(content);
     content.setOutlineProvider(
         new ViewOutlineProvider() {
           @Override
@@ -149,12 +153,25 @@ final class SwipeStage extends FrameLayout {
     return axis != 0 || settling;
   }
 
+  private void updateRefreshLock() {
+    if (refreshLock == null) return;
+    boolean active = axis != 0 || settling;
+    if (active && !refreshLockHeld) {
+      refreshLockHeld = true;
+      refreshLock.acquire(this);
+    } else if (!active && refreshLockHeld) {
+      refreshLockHeld = false;
+      refreshLock.release();
+    }
+  }
+
   void stopMotion() {
     stopSettle();
     releaseVelocity();
     axis = 0;
     caughtSettle = false;
     activePointerId = MotionEvent.INVALID_POINTER_ID;
+    updateRefreshLock();
   }
 
   void reset() {
@@ -191,6 +208,7 @@ final class SwipeStage extends FrameLayout {
       a.cancel();
     }
     targetPage = 0;
+    updateRefreshLock();
   }
 
   private void releaseVelocity() {
@@ -246,15 +264,23 @@ final class SwipeStage extends FrameLayout {
   }
 
   private void move(float x, float y) {
-    if (content.getTranslationX() != x) content.setTranslationX(x);
+    boolean moved = false;
+    if (content.getTranslationX() != x) {
+      content.setTranslationX(x);
+      moved = true;
+    }
     if (content.getTranslationY() != y) {
       content.setTranslationY(y);
+      moved = true;
       float progress = dismissFraction();
       float scale = 1f - .24f * progress;
       content.setScaleX(scale);
       content.setScaleY(scale);
       updateDismissOutline(progress);
       if (dismissProgress != null) dismissProgress.accept(progress);
+    }
+    if (moved && refreshLockHeld && refreshLock != null) {
+      refreshLock.pulse(this);
     } else if (y == 0f) {
       if (content.getScaleX() != 1f || content.getScaleY() != 1f) {
         content.setScaleX(1f);
@@ -375,6 +401,7 @@ final class SwipeStage extends FrameLayout {
         super.dispatchTouchEvent(cancel);
         cancel.recycle();
       }
+      if (axis != 0) updateRefreshLock();
     }
     if (axis == 0) {
       if (!caughtSettle) super.dispatchTouchEvent(e);
@@ -461,6 +488,7 @@ final class SwipeStage extends FrameLayout {
     float fromX = content.getTranslationX(), fromY = content.getTranslationY();
     float toX = -next * pageStride();
     if (settings.duration(1) == 0 || (fromX == toX && fromY == 0f)) {
+      updateRefreshLock();
       finish(next);
       return;
     }
@@ -475,6 +503,8 @@ final class SwipeStage extends FrameLayout {
     settleOmegaY = springOmega(settleDy0, settleVy0, speed);
     settleStartNanos = System.nanoTime();
     settling = true;
+    updateRefreshLock();
+    if (refreshLock != null && refreshLockHeld) refreshLock.startFling(this);
     ValueAnimator a = ValueAnimator.ofFloat(0f, 1f);
     a.setDuration(1000L);
     a.setInterpolator(null);
@@ -501,6 +531,7 @@ final class SwipeStage extends FrameLayout {
               int donePage = targetPage;
               settling = false;
               targetPage = 0;
+              updateRefreshLock();
               if (donePage == 0) dismissDrag = false;
               move(settleToX, 0f);
               finish(donePage);

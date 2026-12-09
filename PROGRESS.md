@@ -279,6 +279,32 @@ Audited all 6 prior commits (`50e45d7..HEAD`) line-by-line for concurrency hazar
 - `cargo test --locked`: 29 passed, 0 failed; `cargo clippy --all-targets -- -D warnings`: 0 warnings.
 - `./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest`: BUILD SUCCESSFUL (62 JVM unit tests pass; 0 code/manifest/resource lint warnings).
 
+---
+
+## Cycle 14 — OriginOS 7 Post-Swipe 60/72 Hz Fix (`MotionLock` SurfaceFlinger Vote + Post-Touch `OverScroller` Hint)
+
+### What changed & why (from live iQOO Neo 9 CN `framestats` & `dumpsys SurfaceFlinger`)
+1. **Eliminated all 60 Hz (`16.71 ms`) and 72 Hz (`13.93 ms`) drops after swipe-down release** ([DisplayRefresh.java](app/src/main/java/dev/rosper/gallery/DisplayRefresh.java), [MainActivity.java](app/src/main/java/dev/rosper/gallery/MainActivity.java), [TileTransition.java](app/src/main/java/dev/rosper/gallery/TileTransition.java), [SwipeStage.java](app/src/main/java/dev/rosper/gallery/SwipeStage.java), [Viewer.java](app/src/main/java/dev/rosper/gallery/Viewer.java)):
+   - Live `dumpsys SurfaceFlinger` and `FrameInfo` flag traces on `V2338A` (OriginOS 7 / Android 17, `user_refresh_rate=1` Smart Switch mode) revealed two distinct OS mechanisms behind post-swipe drops:
+     1. SurfaceFlinger needed an explicit active `120 Hz` (`FRAME_RATE_COMPATIBILITY_FIXED_SOURCE`, `CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS`) layer vote to prevent `displayManagerPolicy` from dropping out of `120 Hz` after touch boost expired.
+     2. Even while SurfaceFlinger held `activeMode = 120 Hz`, OriginOS 7's `VsyncGroup` decimated Rosper's app VSync to `60/72 Hz` on `ACTION_UP` (`0x30b` post-touch fling state) because OriginOS hooks `android.widget.OverScroller.fling()` to check fling velocity (`persist.sys.fling_curvelocity=7000`), and pure `ValueAnimator` transitions reported zero fling velocity.
+   - Added `DisplayRefresh.MotionLock`, which holds a ref-counted 1×1 transparent `SurfaceControl` (`rosper-motion-hz`) on API 33+ (ping-ponging two 1×1 `HardwareBuffer`s via `AttachedSurfaceControl.applyTransactionOnDraw()` during active frames, clearing cleanly after 180 ms grace so LTPO panels idle normally) and drives a standard `OverScroller.fling()` hint **only** on post-touch drag releases (`SwipeStage.settle()` and `TileTransition` post-drag/swipe closes, never on tap-to-open or Back-close), aborting immediately on animation completion.
+   - Also propagated `DisplayRefresh.requestHighFrameRate(...)` to `decorView`, `root`, `library`, `SwipeStage.content`, and viewer `bar`/`bottom`.
+
+### Rejected / Reverted Experiments
+- **`window.setFrameRatePowerSavingsBalanced(true)`**: Tested on-device and reverted back to `false` — because `V2338A` reports `hasArrSupport=false` and `frameRateCategoryRate={normal=60, high=90}`, enabling it caused `60 Hz (16.71 ms)` regressions during animations.
+- **Triggering `OverScroller.fling()` on tap-to-open / Back-close**: Tested and restricted to post-touch drag releases only — running it on tap-to-open/Back-close pulled already-120 Hz animations into OriginOS's `0x30b` fling governor (`90 Hz`).
+- **`View.setFrameContentVelocity(flingHint.getCurrVelocity())` on API 35+**: Tested on-device across all 9 scenarios and removed — produced zero measurable frame-interval change over `MotionLock` + `OverScroller` alone.
+
+### Measured On-Device Impact (`V2338A` iQOO Neo 9 CN, Smart Switch `user_refresh_rate=1`)
+- **All Photo Opens (`COLD OPEN`, `OPEN #2`, `OPEN #3`) & `BACK CLOSE`**: **183 / 183 frames locked at 120 Hz (`8.35 ms`), `0` drops**.
+- **Normal Swipe-Down Close (`80 ms`, `160 ms`, `260 ms`)**: **`0` frames at 60 Hz, `0` frames at 72 Hz** (down from `19/19` post-UP frames stuck at 72 Hz before `MotionLock`), with only a brief ~60 ms 90 Hz (`11.14 ms`) OriginOS Smart Switch governor step before snapping to 120 Hz for the rest of the close.
+- **Mid-Open Short Swipe-Down**: **`0` frames at 60 Hz, `0` frames at 72 Hz** (upgraded from `13/13` post-UP frames stuck at 60 Hz).
+
+### Verification
+- `cargo test --locked`: 29 passed, 0 failed; `cargo clippy --all-targets -- -D warnings`: 0 warnings.
+- `./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest`: BUILD SUCCESSFUL (62 JVM unit tests pass; 0 code/manifest/resource lint warnings).
+
 
 
 

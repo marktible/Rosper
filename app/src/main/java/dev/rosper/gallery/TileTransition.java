@@ -38,6 +38,8 @@ final class TileTransition extends View {
   DoubleTapZoom onDoubleTapZoom;
   private final Bitmap bitmap;
   private final GallerySettings settings;
+  private final DisplayRefresh.MotionLock refreshLock;
+  private boolean refreshLockHeld;
   private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
   private final Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
   private final BitmapShader shader;
@@ -67,7 +69,7 @@ final class TileTransition extends View {
   private float midFlightStartCorner, midFlightStartBackdrop;
   Runnable onStartClosing;
   private ValueAnimator anim;
-  private boolean animRunning, animCustom;
+  private boolean animRunning, animCustom, postTouchFling;
   private long animStartNanos;
   private int animDurationMs;
   private float animFrom,
@@ -124,6 +126,7 @@ final class TileTransition extends View {
     paint.setShader(shader);
     var context = getContext();
     settings = context instanceof MainActivity ma ? ma.settings : null;
+    refreshLock = context instanceof MainActivity ma ? ma.motionRefreshLock : null;
     radius =
         context instanceof MainActivity ma
             ? ma.dp(ma.settings.tileCornerRadiusDp())
@@ -202,6 +205,7 @@ final class TileTransition extends View {
     initialChrome = chromeAlpha;
     releaseVelocityX = velocityX;
     releaseVelocityY = velocityY;
+    postTouchFling = background < .999f || velocityX != 0f || velocityY != 0f;
     start();
   }
 
@@ -225,10 +229,15 @@ final class TileTransition extends View {
     initialChrome = chromeAlpha;
     releaseVelocityX = velocityX;
     releaseVelocityY = velocityY;
+    postTouchFling = background < .999f || velocityX != 0f || velocityY != 0f;
     start();
   }
 
   void start() {
+    if (refreshLock != null && !refreshLockHeld) {
+      refreshLockHeld = true;
+      refreshLock.acquire(viewer);
+    }
     boolean tileVisible = tile.getLocalVisibleRect(tileClip);
     viewer.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
     if (towardViewer) media.setVisibility(INVISIBLE);
@@ -411,6 +420,7 @@ final class TileTransition extends View {
     lastDrawnCorner = corner;
     applyChromeAndBackdrop(backdropFactor, chromeFactor);
     syncMotionOffset(progress);
+    if (refreshLock != null && refreshLockHeld) refreshLock.pulse(viewer);
     invalidate();
   }
 
@@ -775,10 +785,12 @@ final class TileTransition extends View {
                 && (dragDy > dismissDragThreshold || (dragDy > slop && vy > flingVelocity));
         dragging = false;
         if (dismiss) {
+          postTouchFling = true;
           dismissFromCurrentFrame(vx, Math.max(0f, vy));
         } else if (pending != null) {
           // Pre-draw listener will launch the opening animation as soon as layout is ready.
         } else if (wasDragging) {
+          postTouchFling = true;
           resumeOpenFromCurrentFrame(vx, vy);
         } else if (!animRunning && !finished) {
           if (customPath) resumeOpenFromCurrentFrame(0f, 0f);
@@ -889,6 +901,7 @@ final class TileTransition extends View {
     animStartNanos = System.nanoTime();
     animRunning = true;
     syncMotionOffset(0f);
+    if (postTouchFling && refreshLock != null && refreshLockHeld) refreshLock.startFling(viewer);
     ValueAnimator a = ValueAnimator.ofFloat(0f, 1f);
     a.setDuration(millis);
     a.setInterpolator(null);
@@ -928,6 +941,7 @@ final class TileTransition extends View {
       return;
     }
     syncMotionOffset(rawFrac);
+    if (refreshLock != null && refreshLockHeld) refreshLock.pulse(viewer);
     float durationSec = animDurationMs / 1000f;
     driftX = Motion.momentumDrift(rawFrac, animVx, durationSec, animMaxDriftX);
     driftY = Motion.momentumDrift(rawFrac, animVy, durationSec, animMaxDriftY);
@@ -1004,6 +1018,10 @@ final class TileTransition extends View {
 
   private void cleanup(boolean restoreTile) {
     stopAnimator();
+    if (refreshLock != null && refreshLockHeld) {
+      refreshLockHeld = false;
+      refreshLock.release();
+    }
     finished = true;
     releaseVelocity();
     if (pending != null) {

@@ -253,6 +253,7 @@ final class Viewer {
         };
     bar.setGravity(Gravity.CENTER_VERTICAL);
     bar.setBackground(shade(GradientDrawable.Orientation.TOP_BOTTOM));
+    DisplayRefresh.requestHighFrameRate(bar);
     bar.addView(
         Ui.icon(a, R.drawable.ic_back, "Back to library", viewerInkColor, a::returnToLibrary),
         a.dp(48),
@@ -317,6 +318,7 @@ final class Viewer {
         };
     bottom.setOrientation(LinearLayout.VERTICAL);
     bottom.setBackground(shade(GradientDrawable.Orientation.BOTTOM_TOP));
+    DisplayRefresh.requestHighFrameRate(bottom);
     actions = Ui.row(a);
     actions.setGravity(Gravity.CENTER);
     int ink = viewerInkColor;
