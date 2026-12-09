@@ -218,6 +218,22 @@ Audited all 6 prior commits (`50e45d7..HEAD`) line-by-line for concurrency hazar
 - `cargo test --locked`: 29 passed, 0 failed; `cargo clippy --all-targets -- -D warnings`: 0 warnings.
 - `./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest`: BUILD SUCCESSFUL (60 JVM unit tests pass, including expanded `PhotoEditTest`; 0 code/manifest/resource lint warnings).
 
+---
+
+## Cycle 11 — Material 3 Settings Redesign & Choreographed Photo Editor Animations
+
+### What changed & why
+1. **Material 3 Settings redesign** ([GallerySettings.java](app/src/main/java/dev/rosper/gallery/GallerySettings.java)):
+   - Consolidated 7 cluttered sections into **5 clean, scannable groups**: `Appearance`, `Grid & browsing`, `Viewer & motion`, `Library & Trash`, and `Home tabs`, styled with `colorSurfaceContainerLow` `20dp` rounded cards and subtle `colorOutlineVariant` borders.
+   - Replaced cramped left-label / right-value rows with balanced two-line vertical rows (`15sp` medium label above `13sp` subtitle/value), gave switches matching ripple feedback and optional haptics, moved the Trash retention explanation below its card, and replaced rotated back arrows in `Home tabs` with compact `ic_dropdown` chevrons while preserving all `GalleryTest` view hierarchy contracts.
+2. **Photo Editor animation engine overhaul** ([PhotoEditor.java](app/src/main/java/dev/rosper/gallery/PhotoEditor.java)):
+   - Added choreographed entry/exit transitions for toolbar, bottom dock, canvas scale, and backdrop fade; smooth tab-panel crossfade/glides; animated before/after badge fades; and animated Filter strength reveal.
+   - Replaced standalone rotation animation with a unified nanosecond `Choreographer.FrameCallback` canvas animation engine (`DisplayRefresh.setContentVelocity` at 2000 px/s) driving Crop ↔ Preview zoom-and-overlay transitions (`cropViewBlend`), animated `90°` rotations, smooth horizontal/vertical flip animations (`[-1..1]`), interpolated crop/aspect/reset/undo/redo bounds, smooth 2.5× double-tap inspect zoom & pan, and fading 9×9 straighten alignment grids.
+
+### Verification
+- `cargo test --locked`: 29 passed, 0 failed; `cargo clippy --all-targets -- -D warnings`: 0 warnings.
+- `./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest`: BUILD SUCCESSFUL (60 JVM unit tests pass; 0 code/manifest/resource lint warnings).
+
 
 
 

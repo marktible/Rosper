@@ -2,15 +2,18 @@ package dev.rosper.gallery;
 
 import android.content.SharedPreferences;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.text.format.Formatter;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.widget.*;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatDelegate;
 import androidx.core.widget.NestedScrollView;
 import com.google.android.material.color.DynamicColors;
+import com.google.android.material.color.MaterialColors;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.materialswitch.MaterialSwitch;
 import java.util.*;
@@ -89,6 +92,8 @@ final class GallerySettings {
   private static final String[] ALBUM_SORT_LABELS = {"Most recent", "Name (A–Z)", "Most items"};
   private static final String[] TRASH_LABELS = {"Never", "1 day", "7 days", "14 days", "30 days"};
   private static final int[] TRASH_DAYS = {0, 1, 7, 14, 30};
+  private static final Typeface ROW_TITLE_TYPEFACE =
+      Typeface.create("sans-serif-medium", Typeface.NORMAL);
   private static final int[] NIGHT_MODES = {
     AppCompatDelegate.MODE_NIGHT_NO,
     AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM,
@@ -375,10 +380,10 @@ final class GallerySettings {
     var list = Ui.column(a);
     int widthDp = a.getResources().getConfiguration().screenWidthDp;
     int sidePad = widthDp >= 680 ? Math.max(16, (widthDp - 640) / 2) : 16;
-    Ui.pad(list, sidePad, 0, sidePad, 24);
+    Ui.pad(list, sidePad, 4, sidePad, 28);
     scroll.addView(list, new FrameLayout.LayoutParams(-1, -2));
 
-    LinearLayout appearance = section(list, "Appearance");
+    LinearLayout appearance = section(list, "Appearance", true);
     choiceRow(
         appearance,
         "Theme",
@@ -392,10 +397,18 @@ final class GallerySettings {
     choiceRow(
         appearance, "Viewer background", "viewerBackground", VIEWER_BG_LABELS, 0, index -> {});
 
-    LinearLayout gallery = section(list, "Gallery");
+    LinearLayout grid = section(list, "Grid & browsing", false);
+    photoColumnsValue =
+        choiceRow(
+            grid,
+            "Photo columns",
+            "photoColumns",
+            COLUMN_LABELS,
+            0,
+            index -> a.onLibraryPreferencesChanged());
     sizeValue =
         choiceRow(
-            gallery,
+            grid,
             "Thumbnail size",
             "size",
             SIZES,
@@ -408,76 +421,30 @@ final class GallerySettings {
               }
               a.onLibraryPreferencesChanged();
             });
-    photoColumnsValue =
-        choiceRow(
-            gallery,
-            "Photo columns",
-            "photoColumns",
-            COLUMN_LABELS,
-            0,
-            index -> a.onLibraryPreferencesChanged());
     choiceRow(
-        gallery,
+        grid,
         "Tile corners",
         "tileCorners",
         CORNER_LABELS,
         0,
         index -> a.onGridAppearanceChanged());
     choiceRow(
-        gallery,
+        grid,
         "Tile spacing",
         "tileSpacing",
         SPACING_LABELS,
         0,
         index -> a.onGridAppearanceChanged());
     choiceRow(
-        gallery,
+        grid,
         "Group photos by",
         "groupMode",
         GROUP_LABELS,
         0,
         index -> a.onLibraryPreferencesChanged());
-    switchRow(gallery, "Show tile badges", "showBadges", true, c -> a.onGridAppearanceChanged());
-    switchRow(
-        gallery,
-        "Show favorite hearts",
-        "showFavoriteHearts",
-        true,
-        c -> a.onGridAppearanceChanged());
-    switchRow(gallery, "Keep scrollbar visible", "pinnedScrollbar", false, null);
-
-    LinearLayout viewer = section(list, "Motion and gestures");
-    choiceRow(viewer, "Double-tap zoom", "zoom", ZOOM_LABELS, 1, index -> {});
-    switchRow(
-        viewer,
-        "Animate transitions",
-        "motion",
-        true,
-        enabled -> updateAnimSpeedRowState(enabled));
-    animSpeedValue =
-        choiceRow(viewer, "Animation speed", "animSpeed", ANIM_SPEED_LABELS, 2, index -> {});
-    animSpeedRow = (View) animSpeedValue.getParent();
-    updateAnimSpeedRowState(motionEnabled);
-    switchRow(viewer, "Haptic feedback", "haptics", true, null);
-
-    LinearLayout playback = section(list, "Video and viewer");
-    switchRow(playback, "Autoplay videos", "autoplayVideos", true, null);
-    switchRow(playback, "Start videos muted", "startVideosMuted", false, null);
-    switchRow(playback, "Loop videos", "loopVideos", false, null);
-    switchRow(playback, "Max viewer brightness", "maxViewerBrightness", false, null);
-    hdrBrightnessValue =
-        choiceRow(
-            playback,
-            "HDR brightness",
-            "hdrBrightness",
-            HDR_LABELS,
-            0,
-            index -> a.onHdrSettingsChanged());
-
-    LinearLayout librarySection = section(list, "Library and storage");
     photoSortValue =
         choiceRow(
-            librarySection,
+            grid,
             "Sort photos",
             "photoSort",
             PHOTO_SORT_LABELS,
@@ -485,41 +452,78 @@ final class GallerySettings {
             index -> a.onLibraryPreferencesChanged());
     albumSortValue =
         choiceRow(
-            librarySection,
+            grid,
             "Sort albums",
             "albumSort",
             ALBUM_SORT_LABELS,
             0,
             index -> a.onLibraryPreferencesChanged());
+    switchRow(grid, "Show tile badges", "showBadges", true, c -> a.onGridAppearanceChanged());
+    switchRow(
+        grid,
+        "Show favorite hearts",
+        "showFavoriteHearts",
+        true,
+        c -> a.onGridAppearanceChanged());
+    switchRow(grid, "Keep scrollbar visible", "pinnedScrollbar", false, null);
+
+    LinearLayout viewerMotion = section(list, "Viewer & motion", false);
+    choiceRow(viewerMotion, "Double-tap zoom", "zoom", ZOOM_LABELS, 1, index -> {});
+    switchRow(
+        viewerMotion,
+        "Animate transitions",
+        "motion",
+        true,
+        enabled -> updateAnimSpeedRowState(enabled));
+    animSpeedValue =
+        choiceRow(viewerMotion, "Animation speed", "animSpeed", ANIM_SPEED_LABELS, 2, index -> {});
+    animSpeedRow = (View) animSpeedValue.getParent();
+    updateAnimSpeedRowState(motionEnabled);
+    switchRow(viewerMotion, "Haptic feedback", "haptics", true, null);
+    switchRow(viewerMotion, "Autoplay videos", "autoplayVideos", true, null);
+    switchRow(viewerMotion, "Start videos muted", "startVideosMuted", false, null);
+    switchRow(viewerMotion, "Loop videos", "loopVideos", false, null);
+    switchRow(viewerMotion, "Max viewer brightness", "maxViewerBrightness", false, null);
+    hdrBrightnessValue =
+        choiceRow(
+            viewerMotion,
+            "HDR brightness",
+            "hdrBrightness",
+            HDR_LABELS,
+            0,
+            index -> a.onHdrSettingsChanged());
+
+    LinearLayout libraryAndTrash = section(list, "Library & Trash", false);
     foldersValue =
-        actionRow(librarySection, "Added folders", a.addedFoldersSummary(), a::manageFolders);
+        actionRow(libraryAndTrash, "Added folders", a.addedFoldersSummary(), a::manageFolders);
     hiddenAlbumsValue =
-        actionRow(librarySection, "Hidden albums", hiddenAlbumsSummary(), a::manageHiddenAlbums);
+        actionRow(libraryAndTrash, "Hidden albums", hiddenAlbumsSummary(), a::manageHiddenAlbums);
     cacheSizeValue =
-        actionRow(librarySection, "Thumbnail cache", "Calculating…", a::clearThumbnailCache);
+        actionRow(libraryAndTrash, "Thumbnail cache", "Calculating…", a::clearThumbnailCache);
 
     if (Build.VERSION.SDK_INT >= 30) {
-      LinearLayout trash = section(list, "Trash");
-      trashCleanupValue = actionRow(trash, "Clean up expired", "", a::cleanupExpiredTrashDirect);
+      trashCleanupDivider = addDividerIfNeeded(libraryAndTrash);
+      trashCleanupValue =
+          actionRowBody(libraryAndTrash, "Clean up expired", "", a::cleanupExpiredTrashDirect);
       trashCleanupRow = (View) trashCleanupValue.getParent();
       trashCleanupRow.setVisibility(View.GONE);
-      trashSummaryValue = actionRow(trash, "View Trash", a.trashSummaryText(), a::openTrash);
-      trashCleanupDivider = trash.getChildAt(trash.getChildCount() - 2);
-      trashCleanupDivider.setVisibility(View.GONE);
-      addTrashScheduleRow(trash);
+      if (trashCleanupDivider != null) trashCleanupDivider.setVisibility(View.GONE);
+      trashSummaryValue =
+          actionRow(libraryAndTrash, "View Trash", a.trashSummaryText(), a::openTrash);
+      addTrashScheduleRow(libraryAndTrash);
       if (Build.VERSION.SDK_INT >= 31) {
         trashSilentValue =
             actionRow(
-                trash,
+                libraryAndTrash,
                 "Silent auto-delete & trash",
                 a.canManageMediaSilently()
                     ? "Enabled (no prompts)"
                     : "Tap to allow Media management",
                 a::requestManageMediaAccess);
       }
-      switchRow(trash, "Remind on launch", "trashLaunchReminder", true, null);
+      switchRow(libraryAndTrash, "Remind on launch", "trashLaunchReminder", true, null);
       note(
-          trash,
+          list,
           Build.VERSION.SDK_INT >= 31
               ? "Allow Media management so Rosper can auto-delete expired items, move to Trash,"
                   + " and restore without system prompts. Android also empties system Trash"
@@ -528,7 +532,8 @@ final class GallerySettings {
                   + " this. Android may also empty its system Trash automatically after 30 days.");
       refreshTrashSummary();
     }
-    LinearLayout home = section(list, "Home tabs");
+
+    LinearLayout home = section(list, "Home tabs", false);
     tabRows(home);
     refreshStorageSummary();
     return scroll;
@@ -568,15 +573,16 @@ final class GallerySettings {
     }
   }
 
-  private void addDividerIfNeeded(LinearLayout group) {
-    if (group.getChildCount() == 0) return;
+  private View addDividerIfNeeded(LinearLayout group) {
+    if (group.getChildCount() == 0) return null;
     View divider = new View(a);
     int dividerColor = (a.color(R.color.ink) & 0x00ffffff) | 0x14000000;
     divider.setBackgroundColor(dividerColor);
-    var params = new LinearLayout.LayoutParams(-1, Math.max(1, a.dp(0.5f)));
-    params.setMarginStart(a.dp(16));
-    params.setMarginEnd(a.dp(16));
+    var params = new LinearLayout.LayoutParams(-1, Math.max(1, a.dp(0.75f)));
+    params.setMarginStart(a.dp(18));
+    params.setMarginEnd(a.dp(18));
     group.addView(divider, params);
+    return divider;
   }
 
   private void tabRows(LinearLayout group) {
@@ -587,30 +593,34 @@ final class GallerySettings {
       int position = i;
       Destination tab = order.get(i);
       var row = Ui.row(a);
-      Ui.pad(row, 16, 0, 4, 0);
-      row.setMinimumHeight(a.dp(56));
+      Ui.pad(row, 18, 2, 8, 2);
+      row.setMinimumHeight(a.dp(52));
       if (tab.optional) {
         var toggle = new MaterialSwitch(a);
         toggle.setText(tab.title);
+        toggle.setTypeface(ROW_TITLE_TYPEFACE);
         toggle.setTextColor(a.color(R.color.ink));
-        toggle.setTextSize(16);
+        toggle.setTextSize(15);
         toggle.setMinimumHeight(a.dp(48));
         toggle.setChecked(shown(tab));
         toggle.setOnCheckedChangeListener(
             (button, checked) -> {
+              if (button.isPressed()) a.haptic(toggle, HapticFeedbackConstants.CLOCK_TICK);
               prefs.edit().putBoolean("show" + tab.name(), checked).apply();
               a.updateHomeTabs();
             });
         row.addView(toggle, Ui.weight());
       } else {
-        row.addView(Ui.label(a, tab.title, 16, a.color(R.color.ink)), Ui.weight());
+        TextView label = Ui.label(a, tab.title, 15, a.color(R.color.ink));
+        label.setTypeface(ROW_TITLE_TYPEFACE);
+        row.addView(label, Ui.weight());
       }
       for (int step : new int[] {-1, 1}) {
         int target = position + step;
         var move =
             Ui.icon(
                 a,
-                R.drawable.ic_back,
+                R.drawable.ic_dropdown,
                 "Move " + tab.title + (step < 0 ? " up" : " down"),
                 a.color(R.color.ink),
                 () -> {
@@ -625,53 +635,78 @@ final class GallerySettings {
                     View focusable = targetRow.findViewWithTag(step);
                     if (focusable != null) focusable.requestFocus();
                   }
+                  a.haptic(group, HapticFeedbackConstants.CLOCK_TICK);
                   a.updateHomeTabs();
                 });
         move.setTag(step);
-        move.setRotation(step < 0 ? 90 : -90);
+        move.setRotation(step < 0 ? 180 : 0);
         boolean enabled = target >= 0 && target < order.size();
         move.setEnabled(enabled);
-        move.setAlpha(enabled ? 1f : .28f);
-        row.addView(move, a.dp(48), a.dp(48));
+        move.setAlpha(enabled ? 0.85f : .24f);
+        row.addView(move, a.dp(40), a.dp(40));
       }
       group.addView(row, -1, -2);
     }
   }
 
-  private LinearLayout section(LinearLayout list, String name) {
-    var label = Ui.label(a, name, 14, a.color(R.color.primary));
-    label.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-    Ui.pad(label, 6, 20, 0, 8);
+  private LinearLayout section(LinearLayout list, String name, boolean first) {
+    var label = Ui.label(a, name, 13, a.color(R.color.primary));
+    label.setTypeface(ROW_TITLE_TYPEFACE);
+    label.setLetterSpacing(0.03f);
+    Ui.pad(label, 14, first ? 10 : 22, 14, 8);
     list.addView(label);
     var group = Ui.column(a);
-    group.setBackground(Ui.shape(a.color(R.color.tile), a.dp(16)));
+    int cardColor =
+        amoledBlack && ThemeColors.isNight(a)
+            ? a.color(R.color.tile)
+            : MaterialColors.getColor(
+                a, com.google.android.material.R.attr.colorSurfaceContainerLow, a.color(R.color.tile));
+    int outlineColor =
+        (MaterialColors.getColor(
+                    a, com.google.android.material.R.attr.colorOutlineVariant, a.color(R.color.muted))
+                & 0x00ffffff)
+            | 0x26000000;
+    GradientDrawable card = Ui.shape(cardColor, a.dp(20));
+    card.setStroke(Math.max(1, a.dp(1)), outlineColor);
+    group.setBackground(card);
     group.setClipToOutline(true);
     list.addView(group, -1, -2);
     return group;
   }
 
-  private void addTrashScheduleRow(LinearLayout group) {
-    addDividerIfNeeded(group);
-    var row = Ui.row(a);
-    Ui.pad(row, 16, 12, 16, 12);
-    row.setMinimumHeight(a.dp(58));
-    var labels = Ui.column(a);
-    labels.setFocusable(false);
-    labels.addView(Ui.label(a, "Auto-delete after", 16, a.color(R.color.ink)));
-    trashScheduleSubtitle = Ui.label(a, "", 12, a.color(R.color.muted));
-    Ui.pad(trashScheduleSubtitle, 0, 3, 8, 0);
-    trashScheduleSubtitle.setVisibility(View.GONE);
-    labels.addView(trashScheduleSubtitle);
-    row.addView(labels, Ui.weight());
-    int initial = choice("trashAutoDelete", TRASH_LABELS.length, 0);
-    trashScheduleValue = Ui.label(a, TRASH_LABELS[initial], 14, a.color(R.color.primary));
-    row.addView(trashScheduleValue);
+  private LinearLayout twoLineRow(LinearLayout group, String titleText, String initialValue, int valueColor) {
+    var row = Ui.column(a);
+    Ui.pad(row, 18, 12, 18, 12);
+    row.setMinimumHeight(a.dp(60));
+    row.setGravity(Gravity.CENTER_VERTICAL);
+    TextView label = Ui.label(a, titleText, 15, a.color(R.color.ink));
+    label.setTypeface(ROW_TITLE_TYPEFACE);
+    row.addView(label);
+    TextView value = Ui.label(a, initialValue, 13, valueColor);
+    Ui.pad(value, 0, 3, 0, 0);
+    row.addView(value);
     var attr = new android.util.TypedValue();
     a.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, attr, true);
     row.setBackgroundResource(attr.resourceId);
     row.setFocusable(true);
-    row.setOnClickListener(v -> showTrashScheduleDialog());
     group.addView(row, -1, -2);
+    return row;
+  }
+
+  private void addTrashScheduleRow(LinearLayout group) {
+    addDividerIfNeeded(group);
+    var row =
+        twoLineRow(
+            group,
+            "Auto-delete after",
+            TRASH_LABELS[choice("trashAutoDelete", TRASH_LABELS.length, 0)],
+            a.color(R.color.primary));
+    trashScheduleValue = (TextView) row.getChildAt(1);
+    trashScheduleSubtitle = Ui.label(a, "", 12, a.color(R.color.muted));
+    Ui.pad(trashScheduleSubtitle, 0, 2, 0, 0);
+    trashScheduleSubtitle.setVisibility(View.GONE);
+    row.addView(trashScheduleSubtitle);
+    row.setOnClickListener(v -> showTrashScheduleDialog());
   }
 
   void refreshTrashSummary() {
@@ -708,21 +743,16 @@ final class GallerySettings {
     }
   }
 
+  private TextView actionRowBody(
+      LinearLayout group, String name, String initialValue, Runnable click) {
+    var row = twoLineRow(group, name, initialValue, a.color(R.color.primary));
+    row.setOnClickListener(v -> click.run());
+    return (TextView) row.getChildAt(1);
+  }
+
   private TextView actionRow(LinearLayout group, String name, String initialValue, Runnable click) {
     addDividerIfNeeded(group);
-    var row = Ui.row(a);
-    Ui.pad(row, 16, 12, 16, 12);
-    row.setMinimumHeight(a.dp(58));
-    row.addView(Ui.label(a, name, 16, a.color(R.color.ink)), Ui.weight());
-    var value = Ui.label(a, initialValue, 14, a.color(R.color.primary));
-    row.addView(value);
-    var attr = new android.util.TypedValue();
-    a.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, attr, true);
-    row.setBackgroundResource(attr.resourceId);
-    row.setFocusable(true);
-    row.setOnClickListener(v -> click.run());
-    group.addView(row, -1, -2);
-    return value;
+    return actionRowBody(group, name, initialValue, click);
   }
 
   private TextView choiceRow(
@@ -738,17 +768,9 @@ final class GallerySettings {
       int fallback,
       IntConsumer changed) {
     addDividerIfNeeded(group);
-    var row = Ui.row(a);
-    Ui.pad(row, 16, 12, 16, 12);
-    row.setMinimumHeight(a.dp(58));
-    row.addView(Ui.label(a, name, 16, a.color(R.color.ink)), Ui.weight());
     int initial = choice(key, labels.length, fallback);
-    var value = Ui.label(a, labels[initial], 14, a.color(R.color.primary));
-    row.addView(value);
-    var attr = new android.util.TypedValue();
-    a.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, attr, true);
-    row.setBackgroundResource(attr.resourceId);
-    row.setFocusable(true);
+    var row = twoLineRow(group, name, labels[initial], a.color(R.color.muted));
+    var value = (TextView) row.getChildAt(1);
     row.setOnClickListener(
         v ->
             new MaterialAlertDialogBuilder(a)
@@ -764,14 +786,13 @@ final class GallerySettings {
                       changed.accept(index);
                     })
                 .show());
-    group.addView(row, -1, -2);
     return value;
   }
 
-  private void note(LinearLayout group, String text) {
-    var label = Ui.label(a, text, 13, a.color(R.color.muted));
-    Ui.pad(label, 16, 4, 16, 16);
-    group.addView(label, -1, -2);
+  private void note(LinearLayout list, String text) {
+    var label = Ui.label(a, text, 12, a.color(R.color.muted));
+    Ui.pad(label, 14, 10, 14, 4);
+    list.addView(label, -1, -2);
   }
 
   private void switchRow(
@@ -783,14 +804,19 @@ final class GallerySettings {
     addDividerIfNeeded(group);
     var control = new MaterialSwitch(a);
     control.setText(name);
+    control.setTypeface(ROW_TITLE_TYPEFACE);
     control.setGravity(Gravity.CENTER_VERTICAL);
-    control.setTextSize(16);
+    control.setTextSize(15);
     control.setTextColor(a.color(R.color.ink));
-    control.setMinHeight(a.dp(58));
-    Ui.pad(control, 16, 8, 16, 8);
+    control.setMinHeight(a.dp(56));
+    Ui.pad(control, 18, 8, 18, 8);
+    var attr = new android.util.TypedValue();
+    a.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, attr, true);
+    control.setBackgroundResource(attr.resourceId);
     control.setChecked(prefs.getBoolean(key, initial));
     control.setOnCheckedChangeListener(
         (button, checked) -> {
+          if (button.isPressed()) a.haptic(control, HapticFeedbackConstants.CLOCK_TICK);
           prefs.edit().putBoolean(key, checked).apply();
           syncCache();
           if (changed != null) changed.accept(checked);

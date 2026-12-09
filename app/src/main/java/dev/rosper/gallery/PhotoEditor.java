@@ -169,17 +169,7 @@ final class PhotoEditor {
     resetButton.setPadding(a.dp(10), 0, a.dp(10), 0);
     resetButton.setStrokeColor(ColorStateList.valueOf(mutedColor));
     resetButton.setTextColor(inkColor);
-    resetButton.setOnClickListener(
-        v -> {
-          if (!edit.hasEdits()) return;
-          pushHistory(edit.copy());
-          edit.reset();
-          selectedAspectIdx = 0;
-          aspectPortrait = false;
-          autoApplied = false;
-          syncAllControls();
-          a.haptic(resetButton, HapticFeedbackConstants.CLOCK_TICK);
-        });
+    resetButton.setOnClickListener(v -> resetAllEdits());
     var resetLp = new LinearLayout.LayoutParams(-2, a.dp(36));
     resetLp.setMargins(a.dp(4), 0, a.dp(6), 0);
     toolbar.addView(resetButton, resetLp);
@@ -283,7 +273,27 @@ final class PhotoEditor {
   private void setShowingBefore(boolean before) {
     if (showingBefore == before) return;
     showingBefore = before;
-    beforeBadge.setVisibility(before ? View.VISIBLE : View.GONE);
+    beforeBadge.animate().cancel();
+    int dur = a.settings.duration(120);
+    if (dur <= 0) {
+      beforeBadge.setAlpha(before ? 1f : 0f);
+      beforeBadge.setVisibility(before ? View.VISIBLE : View.GONE);
+    } else if (before) {
+      beforeBadge.setAlpha(0f);
+      beforeBadge.setVisibility(View.VISIBLE);
+      beforeBadge.animate().alpha(1f).setDuration(dur).setInterpolator(Motion.DECELERATE).start();
+    } else {
+      beforeBadge
+          .animate()
+          .alpha(0f)
+          .setDuration(dur)
+          .setInterpolator(Motion.EMPHASIZED_ACCELERATE)
+          .withEndAction(
+              () -> {
+                if (!showingBefore) beforeBadge.setVisibility(View.GONE);
+              })
+          .start();
+    }
     canvasView.invalidateFilterOnly();
   }
 
@@ -294,11 +304,24 @@ final class PhotoEditor {
     redoStack.clear();
   }
 
+  private void resetAllEdits() {
+    if (!edit.hasEdits() || saving || closed) return;
+    pushHistory(edit.copy());
+    edit.reset();
+    selectedAspectIdx = 0;
+    aspectPortrait = false;
+    autoApplied = false;
+    canvasView.animateCropToEdit();
+    syncAllControls();
+    a.haptic(resetButton, HapticFeedbackConstants.CLOCK_TICK);
+  }
+
   private void undo() {
     if (undoStack.isEmpty() || saving || closed) return;
     redoStack.push(edit.copy());
     edit.copyFrom(undoStack.pop());
     autoApplied = false;
+    canvasView.animateCropToEdit();
     syncAllControls();
     a.haptic(undoButton, HapticFeedbackConstants.CLOCK_TICK);
   }
@@ -308,33 +331,85 @@ final class PhotoEditor {
     undoStack.push(edit.copy());
     edit.copyFrom(redoStack.pop());
     autoApplied = false;
+    canvasView.animateCropToEdit();
     syncAllControls();
     a.haptic(redoButton, HapticFeedbackConstants.CLOCK_TICK);
   }
 
   private void animateIn() {
-    int dur = a.settings.duration(220);
+    toolbar.animate().cancel();
+    bottomDock.animate().cancel();
+    canvasView.animate().cancel();
+    int dur = a.settings.duration(240);
     if (dur <= 0) return;
     view.setAlpha(0f);
-    view.setTranslationY(a.dp(24));
     view.animate()
         .alpha(1f)
+        .setDuration(a.settings.duration(180))
+        .setInterpolator(Motion.EMPHASIZED_DECELERATE)
+        .start();
+    toolbar.setAlpha(0f);
+    toolbar.setTranslationY(-a.dp(14));
+    toolbar
+        .animate()
+        .alpha(1f)
         .translationY(0f)
+        .setDuration(dur)
+        .setInterpolator(Motion.EMPHASIZED_DECELERATE)
+        .start();
+    bottomDock.setAlpha(0f);
+    bottomDock.setTranslationY(a.dp(36));
+    bottomDock
+        .animate()
+        .alpha(1f)
+        .translationY(0f)
+        .setDuration(dur)
+        .setInterpolator(Motion.EMPHASIZED_DECELERATE)
+        .start();
+    canvasView.setScaleX(1.04f);
+    canvasView.setScaleY(1.04f);
+    canvasView
+        .animate()
+        .scaleX(1f)
+        .scaleY(1f)
         .setDuration(dur)
         .setInterpolator(Motion.EMPHASIZED_DECELERATE)
         .start();
   }
 
   private void animateOut(Runnable done) {
+    toolbar.animate().cancel();
+    bottomDock.animate().cancel();
+    canvasView.animate().cancel();
     int dur = a.settings.duration(180);
     if (dur <= 0) {
       disposeThumbnails();
       done.run();
       return;
     }
+    toolbar
+        .animate()
+        .alpha(0f)
+        .translationY(-a.dp(12))
+        .setDuration(dur)
+        .setInterpolator(Motion.EMPHASIZED_ACCELERATE)
+        .start();
+    bottomDock
+        .animate()
+        .alpha(0f)
+        .translationY(a.dp(28))
+        .setDuration(dur)
+        .setInterpolator(Motion.EMPHASIZED_ACCELERATE)
+        .start();
+    canvasView
+        .animate()
+        .scaleX(0.97f)
+        .scaleY(0.97f)
+        .setDuration(dur)
+        .setInterpolator(Motion.EMPHASIZED_ACCELERATE)
+        .start();
     view.animate()
         .alpha(0f)
-        .translationY(a.dp(20))
         .setDuration(dur)
         .setInterpolator(Motion.EMPHASIZED_ACCELERATE)
         .setListener(
@@ -484,6 +559,7 @@ final class PhotoEditor {
           edit.rotate90();
           reapplyAspectLock();
           canvasView.animateRotateFrom(-90f);
+          canvasView.animateCropToEdit();
           syncCropControls();
           onEditMutated();
           a.haptic(rotateChip, HapticFeedbackConstants.CLOCK_TICK);
@@ -495,6 +571,8 @@ final class PhotoEditor {
         v -> {
           pushHistory(edit.copy());
           edit.toggleFlipHorizontal();
+          canvasView.animateFlipHorizontal();
+          canvasView.animateCropToEdit();
           syncCropControls();
           onEditMutated();
           a.haptic(flipHChip, HapticFeedbackConstants.CLOCK_TICK);
@@ -506,6 +584,8 @@ final class PhotoEditor {
         v -> {
           pushHistory(edit.copy());
           edit.toggleFlipVertical();
+          canvasView.animateFlipVertical();
+          canvasView.animateCropToEdit();
           syncCropControls();
           onEditMutated();
           a.haptic(flipVChip, HapticFeedbackConstants.CLOCK_TICK);
@@ -527,6 +607,7 @@ final class PhotoEditor {
             if (selectedAspectIdx > 0) {
               pushHistory(edit.copy());
               reapplyAspectLock();
+              canvasView.animateCropToEdit();
               onEditMutated();
             }
             syncAspectChips();
@@ -878,18 +959,42 @@ final class PhotoEditor {
   }
 
   private void selectTab(int tab) {
+    int prevTab = activeTab;
     activeTab = tab;
-    cropPanel.setVisibility(tab == TAB_CROP ? View.VISIBLE : View.GONE);
-    adjustPanel.setVisibility(tab == TAB_ADJUST ? View.VISIBLE : View.GONE);
-    filterPanel.setVisibility(tab == TAB_FILTER ? View.VISIBLE : View.GONE);
+    LinearLayout[] panels = {cropPanel, adjustPanel, filterPanel};
+    int dur = a.settings.duration(170);
     for (int i = 0; i < 3; i++) {
       boolean active = i == tab;
+      LinearLayout panel = panels[i];
+      panel.animate().cancel();
+      if (active) {
+        panel.setVisibility(View.VISIBLE);
+        if (prevTab != tab && dur > 0) {
+          float dir = tab > prevTab ? 1f : -1f;
+          panel.setAlpha(0f);
+          panel.setTranslationX(dir * a.dp(14));
+          panel
+              .animate()
+              .alpha(1f)
+              .translationX(0f)
+              .setDuration(dur)
+              .setInterpolator(Motion.EMPHASIZED_DECELERATE)
+              .start();
+        } else {
+          panel.setAlpha(1f);
+          panel.setTranslationX(0f);
+        }
+      } else {
+        panel.setAlpha(1f);
+        panel.setTranslationX(0f);
+        panel.setVisibility(View.GONE);
+      }
       modeTabs[i].setTextColor(active ? onPrimaryColor : inkColor);
       modeTabs[i].setBackground(Ui.shape(active ? primaryColor : tileColor, a.dp(20)));
     }
-    if (tab == TAB_CROP) canvasView.resetInspectZoom();
+    canvasView.setCropModeAnimated(tab == TAB_CROP, prevTab != tab);
+    if (tab == TAB_CROP) canvasView.resetInspectZoomAnimated();
     updateDimsBadge();
-    canvasView.invalidate();
   }
 
   private float originalOrientedAspect() {
@@ -1020,7 +1125,27 @@ final class PhotoEditor {
   private void syncFilterControls() {
     PhotoEdit.Filter[] values = PhotoEdit.Filter.values();
     boolean hasFilter = edit.filter != PhotoEdit.Filter.ORIGINAL;
-    filterStrengthRow.setVisibility(hasFilter ? View.VISIBLE : View.INVISIBLE);
+    float targetAlpha = hasFilter ? 1f : 0f;
+    int dur = a.settings.duration(140);
+    filterStrengthRow.animate().cancel();
+    if (dur > 0) {
+      if (hasFilter) filterStrengthRow.setVisibility(View.VISIBLE);
+      filterStrengthRow
+          .animate()
+          .alpha(targetAlpha)
+          .setDuration(dur)
+          .setInterpolator(Motion.DECELERATE)
+          .withEndAction(
+              () -> {
+                if (edit.filter == PhotoEdit.Filter.ORIGINAL) {
+                  filterStrengthRow.setVisibility(View.INVISIBLE);
+                }
+              })
+          .start();
+    } else {
+      filterStrengthRow.setAlpha(targetAlpha);
+      filterStrengthRow.setVisibility(hasFilter ? View.VISIBLE : View.INVISIBLE);
+    }
     int pct = Math.round(edit.filterStrength * 100f);
     filterStrengthBar.setProgress(pct);
     filterStrengthValue.setText(a.getString(R.string.editor_value_pct, pct));
@@ -1237,9 +1362,17 @@ final class PhotoEditor {
 
   void forceClose() {
     closed = true;
-    canvasView.stopRotationAnim();
+    canvasView.stopAllAnimations();
     if (discardDialog != null && discardDialog.isShowing()) discardDialog.dismiss();
     discardDialog = null;
+    toolbar.animate().cancel();
+    bottomDock.animate().cancel();
+    canvasView.animate().cancel();
+    beforeBadge.animate().cancel();
+    filterStrengthRow.animate().cancel();
+    for (LinearLayout panel : new LinearLayout[] {cropPanel, adjustPanel, filterPanel}) {
+      panel.animate().cancel();
+    }
     view.animate().cancel();
     disposeThumbnails();
   }
@@ -1247,11 +1380,11 @@ final class PhotoEditor {
   private void closeNow() {
     if (closed) return;
     closed = true;
-    canvasView.stopRotationAnim();
+    canvasView.stopAllAnimations();
     animateOut(onClose);
   }
 
-  /** Interactive preview canvas with oriented/straightened rendering, 8 crop handles, live vignette, and inspect zoom. */
+  /** Interactive preview canvas with unified nanosecond Choreographer animation engine. */
   @SuppressLint("ViewConstructor")
   private final class EditorCanvas extends View {
     private final Paint imagePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
@@ -1259,6 +1392,7 @@ final class PhotoEditor {
     private final Paint scrimPaint = new Paint();
     private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint gridPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint fineGridPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint handlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Matrix drawMatrix = new Matrix();
     private final RectF displayRect = new RectF();
@@ -1273,17 +1407,57 @@ final class PhotoEditor {
     private int activeHandle = HANDLE_NONE;
     private float lastTouchX, lastTouchY;
     private PhotoEdit cropStartSnapshot;
-    private boolean showFineGrid;
 
-    private float inspectZoom = 1f, inspectPanX, inspectPanY;
     private final GestureDetector inspectDetector;
-
     private final Choreographer choreographer = Choreographer.getInstance();
-    private final Choreographer.FrameCallback rotFrame = this::stepRotateAnim;
+    private final Choreographer.FrameCallback animFrame = this::stepAnimations;
+    private boolean animScheduled;
+
+    // 1. Discrete 90-degree rotation
     private boolean rotAnimating;
     private long rotAnimStartNanos;
     private int rotAnimDurationMs;
     private float rotStartDeg, visualRotOffset;
+
+    // 2. Smooth horizontal / vertical flip scale [-1..1]
+    private boolean flipXAnimating, flipYAnimating;
+    private long flipXStartNanos, flipYStartNanos;
+    private int flipXDurMs, flipYDurMs;
+    private float flipXFrom = 1f, visualFlipX = 1f;
+    private float flipYFrom = 1f, visualFlipY = 1f;
+
+    // 3. Crop rect animation
+    private boolean cropRectAnimating;
+    private long cropRectStartNanos;
+    private int cropRectDurMs;
+    private float fromCropL = 0f, fromCropT = 0f, fromCropR = 1f, fromCropB = 1f;
+    private float visCropL = 0f, visCropT = 0f, visCropR = 1f, visCropB = 1f;
+
+    // 4. Crop <-> Preview zoom-and-overlay blend (1 = Crop view, 0 = Preview view)
+    private boolean cropModeAnimating;
+    private long cropModeStartNanos;
+    private int cropModeDurMs;
+    private float cropViewFrom = 1f, cropViewTarget = 1f, cropViewBlend = 1f;
+
+    // 5. Inspect zoom & pan in Adjust / Filter tabs
+    private boolean inspectAnimating;
+    private long inspectStartNanos;
+    private int inspectDurMs;
+    private float inspectZoomFrom = 1f,
+        inspectZoomTarget = 1f,
+        inspectZoom = 1f,
+        inspectPanXFrom,
+        inspectPanXTarget,
+        inspectPanX,
+        inspectPanYFrom,
+        inspectPanYTarget,
+        inspectPanY;
+
+    // 6. Straighten 9x9 alignment grid fade
+    private boolean fineGridAnimating;
+    private long fineGridStartNanos;
+    private int fineGridDurMs;
+    private float fineGridFrom, fineGridTarget, fineGridAlpha;
 
     EditorCanvas(MainActivity c) {
       super(c);
@@ -1294,6 +1468,9 @@ final class PhotoEditor {
       gridPaint.setColor(0x66FFFFFF);
       gridPaint.setStyle(Paint.Style.STROKE);
       gridPaint.setStrokeWidth(Math.max(1f, c.dp(1)));
+      fineGridPaint.setColor(0x55FFFFFF);
+      fineGridPaint.setStyle(Paint.Style.STROKE);
+      fineGridPaint.setStrokeWidth(Math.max(1f, c.dp(0.75f)));
       handlePaint.setColor(0xFFFFFFFF);
       handlePaint.setStyle(Paint.Style.STROKE);
       handlePaint.setStrokeCap(Paint.Cap.ROUND);
@@ -1314,28 +1491,32 @@ final class PhotoEditor {
 
                 @Override
                 public boolean onDoubleTap(MotionEvent e) {
-                  if (inspectZoom > 1.05f) {
-                    inspectZoom = 1f;
-                    inspectPanX = 0f;
-                    inspectPanY = 0f;
+                  if (inspectZoomTarget > 1.05f || inspectZoom > 1.05f) {
+                    animateInspectTo(1f, 0f, 0f);
                   } else {
-                    inspectZoom = 2.5f;
                     float cx = getWidth() * 0.5f, cy = getHeight() * 0.5f;
-                    inspectPanX = (cx - e.getX()) * 1.5f;
-                    inspectPanY = (cy - e.getY()) * 1.5f;
-                    clampInspectPan();
+                    float targetX = (cx - e.getX()) * 1.5f;
+                    float targetY = (cy - e.getY()) * 1.5f;
+                    float maxPanX = Math.max(0f, displayRect.width() * 0.5f * 1.5f);
+                    float maxPanY = Math.max(0f, displayRect.height() * 0.5f * 1.5f);
+                    targetX = Math.max(-maxPanX, Math.min(maxPanX, targetX));
+                    targetY = Math.max(-maxPanY, Math.min(maxPanY, targetY));
+                    animateInspectTo(2.5f, targetX, targetY);
                   }
                   c.haptic(EditorCanvas.this, HapticFeedbackConstants.CLOCK_TICK);
-                  invalidate();
                   return true;
                 }
 
                 @Override
                 public boolean onScroll(MotionEvent a, MotionEvent b, float dx, float dy) {
                   if (inspectZoom > 1.05f) {
+                    inspectAnimating = false;
+                    inspectZoomTarget = inspectZoom;
                     inspectPanX -= dx;
                     inspectPanY -= dy;
                     clampInspectPan();
+                    inspectPanXTarget = inspectPanX;
+                    inspectPanYTarget = inspectPanY;
                     invalidate();
                     return true;
                   }
@@ -1345,67 +1526,298 @@ final class PhotoEditor {
       invalidateFilterOnly();
     }
 
-    void resetInspectZoom() {
-      if (inspectZoom != 1f || inspectPanX != 0f || inspectPanY != 0f) {
-        inspectZoom = 1f;
-        inspectPanX = 0f;
-        inspectPanY = 0f;
-        invalidate();
+    private void scheduleAnim() {
+      if (!animScheduled
+          && (rotAnimating
+              || flipXAnimating
+              || flipYAnimating
+              || cropRectAnimating
+              || cropModeAnimating
+              || inspectAnimating
+              || fineGridAnimating)) {
+        animScheduled = true;
+        choreographer.postFrameCallback(animFrame);
       }
+    }
+
+    private void stepAnimations(long frameTimeNanos) {
+      animScheduled = false;
+      boolean anyActive = false;
+
+      if (rotAnimating) {
+        float elapsed = Math.max(0f, (frameTimeNanos - rotAnimStartNanos) * 1e-6f);
+        float frac = rotAnimDurationMs > 0 ? Math.min(1f, elapsed / rotAnimDurationMs) : 1f;
+        if (frac >= 1f) {
+          rotAnimating = false;
+          visualRotOffset = 0f;
+        } else {
+          visualRotOffset = rotStartDeg * (1f - Motion.EMPHASIZED.getInterpolation(frac));
+          anyActive = true;
+        }
+      }
+
+      if (flipXAnimating) {
+        float elapsed = Math.max(0f, (frameTimeNanos - flipXStartNanos) * 1e-6f);
+        float frac = flipXDurMs > 0 ? Math.min(1f, elapsed / flipXDurMs) : 1f;
+        if (frac >= 1f) {
+          flipXAnimating = false;
+          visualFlipX = 1f;
+        } else {
+          float eased = Motion.EMPHASIZED.getInterpolation(frac);
+          visualFlipX = flipXFrom + (1f - flipXFrom) * eased;
+          anyActive = true;
+        }
+      }
+
+      if (flipYAnimating) {
+        float elapsed = Math.max(0f, (frameTimeNanos - flipYStartNanos) * 1e-6f);
+        float frac = flipYDurMs > 0 ? Math.min(1f, elapsed / flipYDurMs) : 1f;
+        if (frac >= 1f) {
+          flipYAnimating = false;
+          visualFlipY = 1f;
+        } else {
+          float eased = Motion.EMPHASIZED.getInterpolation(frac);
+          visualFlipY = flipYFrom + (1f - flipYFrom) * eased;
+          anyActive = true;
+        }
+      }
+
+      if (cropRectAnimating) {
+        float elapsed = Math.max(0f, (frameTimeNanos - cropRectStartNanos) * 1e-6f);
+        float frac = cropRectDurMs > 0 ? Math.min(1f, elapsed / cropRectDurMs) : 1f;
+        if (frac >= 1f) {
+          cropRectAnimating = false;
+          visCropL = edit.cropLeft;
+          visCropT = edit.cropTop;
+          visCropR = edit.cropRight;
+          visCropB = edit.cropBottom;
+        } else {
+          float e = Motion.EMPHASIZED.getInterpolation(frac);
+          visCropL = fromCropL + (edit.cropLeft - fromCropL) * e;
+          visCropT = fromCropT + (edit.cropTop - fromCropT) * e;
+          visCropR = fromCropR + (edit.cropRight - fromCropR) * e;
+          visCropB = fromCropB + (edit.cropBottom - fromCropB) * e;
+          anyActive = true;
+        }
+      }
+
+      if (cropModeAnimating) {
+        float elapsed = Math.max(0f, (frameTimeNanos - cropModeStartNanos) * 1e-6f);
+        float frac = cropModeDurMs > 0 ? Math.min(1f, elapsed / cropModeDurMs) : 1f;
+        if (frac >= 1f) {
+          cropModeAnimating = false;
+          cropViewBlend = cropViewTarget;
+        } else {
+          cropViewBlend =
+              cropViewFrom
+                  + (cropViewTarget - cropViewFrom) * Motion.EMPHASIZED.getInterpolation(frac);
+          anyActive = true;
+        }
+      }
+
+      if (inspectAnimating) {
+        float elapsed = Math.max(0f, (frameTimeNanos - inspectStartNanos) * 1e-6f);
+        float frac = inspectDurMs > 0 ? Math.min(1f, elapsed / inspectDurMs) : 1f;
+        if (frac >= 1f) {
+          inspectAnimating = false;
+          inspectZoom = inspectZoomTarget;
+          inspectPanX = inspectPanXTarget;
+          inspectPanY = inspectPanYTarget;
+        } else {
+          float e = Motion.EMPHASIZED.getInterpolation(frac);
+          inspectZoom = inspectZoomFrom + (inspectZoomTarget - inspectZoomFrom) * e;
+          inspectPanX = inspectPanXFrom + (inspectPanXTarget - inspectPanXFrom) * e;
+          inspectPanY = inspectPanYFrom + (inspectPanYTarget - inspectPanYFrom) * e;
+          anyActive = true;
+        }
+      }
+
+      if (fineGridAnimating) {
+        float elapsed = Math.max(0f, (frameTimeNanos - fineGridStartNanos) * 1e-6f);
+        float frac = fineGridDurMs > 0 ? Math.min(1f, elapsed / fineGridDurMs) : 1f;
+        if (frac >= 1f) {
+          fineGridAnimating = false;
+          fineGridAlpha = fineGridTarget;
+        } else {
+          fineGridAlpha =
+              fineGridFrom
+                  + (fineGridTarget - fineGridFrom) * Motion.DECELERATE.getInterpolation(frac);
+          anyActive = true;
+        }
+      }
+
+      invalidate();
+      if (anyActive) {
+        DisplayRefresh.setContentVelocity(this, 2000f);
+        scheduleAnim();
+      }
+    }
+
+    void resetInspectZoomAnimated() {
+      if (inspectZoomTarget == 1f
+          && inspectZoom == 1f
+          && inspectPanX == 0f
+          && inspectPanY == 0f) {
+        return;
+      }
+      animateInspectTo(1f, 0f, 0f);
+    }
+
+    private void animateInspectTo(float targetZoom, float targetPanX, float targetPanY) {
+      int dur = a.settings.duration(230);
+      if (dur <= 0) {
+        inspectAnimating = false;
+        inspectZoom = inspectZoomTarget = targetZoom;
+        inspectPanX = inspectPanXTarget = targetPanX;
+        inspectPanY = inspectPanYTarget = targetPanY;
+        invalidate();
+        return;
+      }
+      inspectZoomFrom = inspectZoom;
+      inspectZoomTarget = targetZoom;
+      inspectPanXFrom = inspectPanX;
+      inspectPanXTarget = targetPanX;
+      inspectPanYFrom = inspectPanY;
+      inspectPanYTarget = targetPanY;
+      inspectDurMs = dur;
+      inspectStartNanos = System.nanoTime();
+      inspectAnimating = true;
+      scheduleAnim();
+    }
+
+    void setCropModeAnimated(boolean isCrop, boolean animate) {
+      float target = isCrop ? 1f : 0f;
+      int dur = animate ? a.settings.duration(230) : 0;
+      if (dur <= 0 || Math.abs(cropViewBlend - target) < 0.001f) {
+        cropModeAnimating = false;
+        cropViewBlend = cropViewFrom = cropViewTarget = target;
+        invalidate();
+        return;
+      }
+      cropViewFrom = cropViewBlend;
+      cropViewTarget = target;
+      cropModeDurMs = dur;
+      cropModeStartNanos = System.nanoTime();
+      cropModeAnimating = true;
+      scheduleAnim();
+    }
+
+    void animateCropToEdit() {
+      int dur = a.settings.duration(200);
+      if (dur <= 0) {
+        snapCropToEdit();
+        invalidate();
+        return;
+      }
+      fromCropL = visCropL;
+      fromCropT = visCropT;
+      fromCropR = visCropR;
+      fromCropB = visCropB;
+      cropRectDurMs = dur;
+      cropRectStartNanos = System.nanoTime();
+      cropRectAnimating = true;
+      scheduleAnim();
+    }
+
+    void snapCropToEdit() {
+      cropRectAnimating = false;
+      visCropL = edit.cropLeft;
+      visCropT = edit.cropTop;
+      visCropR = edit.cropRight;
+      visCropB = edit.cropBottom;
     }
 
     void setStraightenGrid(boolean fine) {
-      if (showFineGrid != fine) {
-        showFineGrid = fine;
+      float target = fine ? 1f : 0f;
+      int dur = a.settings.duration(140);
+      if (dur <= 0) {
+        fineGridAnimating = false;
+        fineGridAlpha = fineGridTarget = target;
         invalidate();
+        return;
       }
+      fineGridFrom = fineGridAlpha;
+      fineGridTarget = target;
+      fineGridDurMs = dur;
+      fineGridStartNanos = System.nanoTime();
+      fineGridAnimating = true;
+      scheduleAnim();
     }
 
     void animateRotateFrom(float deltaDeg) {
-      int dur = a.settings.duration(180);
-      stopRotationAnim();
+      int dur = a.settings.duration(200);
       if (dur <= 0) {
+        rotAnimating = false;
         visualRotOffset = 0f;
         invalidate();
         return;
       }
-      rotStartDeg = deltaDeg;
-      visualRotOffset = deltaDeg;
+      rotStartDeg = visualRotOffset + deltaDeg;
+      visualRotOffset = rotStartDeg;
       rotAnimDurationMs = dur;
       rotAnimStartNanos = System.nanoTime();
       rotAnimating = true;
-      choreographer.postFrameCallback(rotFrame);
+      scheduleAnim();
       invalidate();
     }
 
-    void stopRotationAnim() {
-      if (rotAnimating) {
-        rotAnimating = false;
-        choreographer.removeFrameCallback(rotFrame);
-      }
-      visualRotOffset = 0f;
-    }
-
-    private void stepRotateAnim(long frameTimeNanos) {
-      if (!rotAnimating) return;
-      DisplayRefresh.setContentVelocity(this, 1800f);
-      float elapsed = Math.max(0f, (frameTimeNanos - rotAnimStartNanos) * 1e-6f);
-      float frac = rotAnimDurationMs > 0 ? Math.min(1f, elapsed / rotAnimDurationMs) : 1f;
-      if (frac >= 1f) {
-        rotAnimating = false;
-        visualRotOffset = 0f;
+    void animateFlipHorizontal() {
+      int dur = a.settings.duration(220);
+      if (dur <= 0) {
+        flipXAnimating = false;
+        visualFlipX = 1f;
         invalidate();
         return;
       }
-      float eased = Motion.EMPHASIZED.getInterpolation(frac);
-      visualRotOffset = rotStartDeg * (1f - eased);
-      invalidate();
-      choreographer.postFrameCallback(rotFrame);
+      flipXFrom = -visualFlipX;
+      visualFlipX = flipXFrom;
+      flipXDurMs = dur;
+      flipXStartNanos = System.nanoTime();
+      flipXAnimating = true;
+      scheduleAnim();
+    }
+
+    void animateFlipVertical() {
+      int dur = a.settings.duration(220);
+      if (dur <= 0) {
+        flipYAnimating = false;
+        visualFlipY = 1f;
+        invalidate();
+        return;
+      }
+      flipYFrom = -visualFlipY;
+      visualFlipY = flipYFrom;
+      flipYDurMs = dur;
+      flipYStartNanos = System.nanoTime();
+      flipYAnimating = true;
+      scheduleAnim();
+    }
+
+    void stopAllAnimations() {
+      if (animScheduled) {
+        animScheduled = false;
+        choreographer.removeFrameCallback(animFrame);
+      }
+      rotAnimating = false;
+      visualRotOffset = 0f;
+      flipXAnimating = false;
+      visualFlipX = 1f;
+      flipYAnimating = false;
+      visualFlipY = 1f;
+      cropRectAnimating = false;
+      visCropL = edit.cropLeft;
+      visCropT = edit.cropTop;
+      visCropR = edit.cropRight;
+      visCropB = edit.cropBottom;
+      cropModeAnimating = false;
+      cropViewBlend = cropViewTarget = activeTab == TAB_CROP ? 1f : 0f;
+      inspectAnimating = false;
+      fineGridAnimating = false;
     }
 
     @Override
     protected void onDetachedFromWindow() {
-      stopRotationAnim();
+      stopAllAnimations();
       super.onDetachedFromWindow();
     }
 
@@ -1427,25 +1839,6 @@ final class PhotoEditor {
       inspectPanY = Math.max(-maxPanY, Math.min(maxPanY, inspectPanY));
     }
 
-    private void computeDisplayRect(int vw, int vh, int orientedW, int orientedH) {
-      float availW = Math.max(1f, vw - padPx * 2f);
-      float availH = Math.max(1f, vh - padPx * 2f);
-      float targetW =
-          activeTab == TAB_CROP
-              ? orientedW
-              : Math.max(1f, (edit.cropRight - edit.cropLeft) * orientedW);
-      float targetH =
-          activeTab == TAB_CROP
-              ? orientedH
-              : Math.max(1f, (edit.cropBottom - edit.cropTop) * orientedH);
-      float scale = Math.min(availW / targetW, availH / targetH);
-      float drawW = targetW * scale;
-      float drawH = targetH * scale;
-      float left = (vw - drawW) * 0.5f;
-      float top = (vh - drawH) * 0.5f;
-      displayRect.set(left, top, left + drawW, top + drawH);
-    }
-
     @Override
     protected void onDraw(Canvas canvas) {
       if (preview == null || preview.isRecycled()) return;
@@ -1454,13 +1847,7 @@ final class PhotoEditor {
       int sw = preview.getWidth(), sh = preview.getHeight();
       if (sw <= 0 || sh <= 0) return;
 
-      boolean showOriginal = showingBefore;
-      int rot = showOriginal ? 0 : edit.rotationDegrees;
-      boolean swapped = rot % 180 != 0;
-      int orientedW = swapped ? sh : sw;
-      int orientedH = swapped ? sw : sh;
-
-      if (showOriginal) {
+      if (showingBefore) {
         float availW = Math.max(1f, vw - padPx * 2f);
         float availH = Math.max(1f, vh - padPx * 2f);
         float scale = Math.min(availW / sw, availH / sh);
@@ -1477,55 +1864,67 @@ final class PhotoEditor {
       }
 
       imagePaint.setColorFilter(activeFilter);
-      computeDisplayRect(vw, vh, orientedW, orientedH);
-      drawMatrix.reset();
-      drawMatrix.postTranslate(-sw * 0.5f, -sh * 0.5f);
-      float totalDiscreteRot = rot + (activeTab == TAB_CROP ? visualRotOffset : 0f);
-      if (Math.abs(totalDiscreteRot) > 0.01f) drawMatrix.postRotate(totalDiscreteRot);
-      float sx = edit.flipHorizontal ? -1f : 1f;
-      float sy = edit.flipVertical ? -1f : 1f;
+      int rot = edit.rotationDegrees;
+      boolean swapped = rot % 180 != 0;
+      int orientedW = swapped ? sh : sw;
+      int orientedH = swapped ? sw : sh;
+
+      float blend = Math.max(0f, Math.min(1f, cropViewBlend));
+      float frameL = visCropL * (1f - blend);
+      float frameT = visCropT * (1f - blend);
+      float frameR = 1f - (1f - visCropR) * (1f - blend);
+      float frameB = 1f - (1f - visCropB) * (1f - blend);
+      float frameW = Math.max(0.01f, frameR - frameL);
+      float frameH = Math.max(0.01f, frameB - frameT);
+
+      float availW = Math.max(1f, vw - padPx * 2f);
+      float availH = Math.max(1f, vh - padPx * 2f);
+      float targetW = frameW * orientedW;
+      float targetH = frameH * orientedH;
+      float scale = Math.min(availW / targetW, availH / targetH);
+      float drawW = targetW * scale;
+      float drawH = targetH * scale;
+      float dLeft = (vw - drawW) * 0.5f;
+      float dTop = (vh - drawH) * 0.5f;
+      displayRect.set(dLeft, dTop, dLeft + drawW, dTop + drawH);
+
+      float fx = (edit.flipHorizontal ? -1f : 1f) * (Math.abs(visualFlipX) < 0.002f ? 0.002f : visualFlipX);
+      float fy = (edit.flipVertical ? -1f : 1f) * (Math.abs(visualFlipY) < 0.002f ? 0.002f : visualFlipY);
       float strScale =
           Math.abs(edit.straightenDegrees) > 0.01f
               ? PhotoEdit.straightenScale(orientedW, orientedH, edit.straightenDegrees)
               : 1f;
-      drawMatrix.postScale(sx * strScale, sy * strScale);
+
+      drawMatrix.reset();
+      drawMatrix.postTranslate(-sw * 0.5f, -sh * 0.5f);
+      float totalDiscreteRot = rot + visualRotOffset;
+      if (Math.abs(totalDiscreteRot) > 0.01f) drawMatrix.postRotate(totalDiscreteRot);
+      drawMatrix.postScale(fx * strScale, fy * strScale);
       if (Math.abs(edit.straightenDegrees) > 0.01f) {
         drawMatrix.postRotate(edit.straightenDegrees);
       }
-      drawMatrix.postTranslate(orientedW * 0.5f, orientedH * 0.5f);
+      drawMatrix.postTranslate(orientedW * 0.5f - frameL * orientedW, orientedH * 0.5f - frameT * orientedH);
+      drawMatrix.postScale(scale, scale);
+      drawMatrix.postTranslate(dLeft, dTop);
 
-      if (activeTab == TAB_CROP) {
-        float scale = displayRect.width() / orientedW;
-        drawMatrix.postScale(scale, scale);
-        drawMatrix.postTranslate(displayRect.left, displayRect.top);
-        int save = canvas.save();
-        canvas.clipRect(displayRect);
-        canvas.drawBitmap(preview, drawMatrix, imagePaint);
-        float cl = displayRect.left + edit.cropLeft * displayRect.width();
-        float ct = displayRect.top + edit.cropTop * displayRect.height();
-        float cr = displayRect.left + edit.cropRight * displayRect.width();
-        float cb = displayRect.top + edit.cropBottom * displayRect.height();
-        cropScreen.set(cl, ct, cr, cb);
-        drawVignetteIfNeeded(canvas, cropScreen);
-        canvas.restoreToCount(save);
-        drawCropOverlay(canvas, cl, ct, cr, cb);
-      } else {
-        float cl = edit.cropLeft * orientedW;
-        float ct = edit.cropTop * orientedH;
-        float scale =
-            displayRect.width() / Math.max(1f, (edit.cropRight - edit.cropLeft) * orientedW);
-        drawMatrix.postTranslate(-cl, -ct);
-        drawMatrix.postScale(scale, scale);
-        drawMatrix.postTranslate(displayRect.left, displayRect.top);
-        int save = canvas.save();
-        if (inspectZoom > 1.01f) {
-          canvas.translate(inspectPanX, inspectPanY);
-          canvas.scale(inspectZoom, inspectZoom, vw * 0.5f, vh * 0.5f);
-        }
-        canvas.clipRect(displayRect);
-        canvas.drawBitmap(preview, drawMatrix, imagePaint);
-        drawVignetteIfNeeded(canvas, displayRect);
-        canvas.restoreToCount(save);
+      float cl = dLeft + ((visCropL - frameL) / frameW) * drawW;
+      float ct = dTop + ((visCropT - frameT) / frameH) * drawH;
+      float cr = dLeft + ((visCropR - frameL) / frameW) * drawW;
+      float cb = dTop + ((visCropB - frameT) / frameH) * drawH;
+      cropScreen.set(cl, ct, cr, cb);
+
+      int save = canvas.save();
+      if (inspectZoom > 1.005f) {
+        canvas.translate(inspectPanX, inspectPanY);
+        canvas.scale(inspectZoom, inspectZoom, vw * 0.5f, vh * 0.5f);
+      }
+      canvas.clipRect(displayRect);
+      canvas.drawBitmap(preview, drawMatrix, imagePaint);
+      drawVignetteIfNeeded(canvas, blend > 0.005f ? cropScreen : displayRect);
+      canvas.restoreToCount(save);
+
+      if (blend > 0.005f) {
+        drawCropOverlay(canvas, cl, ct, cr, cb, blend);
       }
     }
 
@@ -1549,25 +1948,45 @@ final class PhotoEditor {
       canvas.drawRect(bounds, vignettePaint);
     }
 
-    private void drawCropOverlay(Canvas canvas, float cl, float ct, float cr, float cb) {
-      canvas.drawRect(displayRect.left, displayRect.top, displayRect.right, ct, scrimPaint);
-      canvas.drawRect(displayRect.left, cb, displayRect.right, displayRect.bottom, scrimPaint);
-      canvas.drawRect(displayRect.left, ct, cl, cb, scrimPaint);
-      canvas.drawRect(cr, ct, displayRect.right, cb, scrimPaint);
-
-      int divs = showFineGrid ? 9 : 3;
-      float w = cr - cl;
-      float h = cb - ct;
-      for (int i = 1; i < divs; i++) {
-        float frac = (float) i / divs;
-        canvas.drawLine(cl + w * frac, ct, cl + w * frac, cb, gridPaint);
-        canvas.drawLine(cl, ct + h * frac, cr, ct + h * frac, gridPaint);
+    private void drawCropOverlay(
+        Canvas canvas, float cl, float ct, float cr, float cb, float alphaScale) {
+      int aScrim = Math.round(0x99 * alphaScale);
+      if (aScrim > 0) {
+        scrimPaint.setAlpha(aScrim);
+        canvas.drawRect(displayRect.left, displayRect.top, displayRect.right, ct, scrimPaint);
+        canvas.drawRect(displayRect.left, cb, displayRect.right, displayRect.bottom, scrimPaint);
+        canvas.drawRect(displayRect.left, ct, cl, cb, scrimPaint);
+        canvas.drawRect(cr, ct, displayRect.right, cb, scrimPaint);
       }
 
+      float w = cr - cl;
+      float h = cb - ct;
+      int thirdAlpha = Math.round(0x66 * alphaScale * (1f - fineGridAlpha * 0.4f));
+      if (thirdAlpha > 0) {
+        gridPaint.setAlpha(thirdAlpha);
+        for (int i = 1; i < 3; i++) {
+          float frac = i / 3f;
+          canvas.drawLine(cl + w * frac, ct, cl + w * frac, cb, gridPaint);
+          canvas.drawLine(cl, ct + h * frac, cr, ct + h * frac, gridPaint);
+        }
+      }
+      int fineAlpha = Math.round(0x55 * alphaScale * fineGridAlpha);
+      if (fineAlpha > 2) {
+        fineGridPaint.setAlpha(fineAlpha);
+        for (int i = 1; i < 9; i++) {
+          if (i % 3 == 0) continue;
+          float frac = i / 9f;
+          canvas.drawLine(cl + w * frac, ct, cl + w * frac, cb, fineGridPaint);
+          canvas.drawLine(cl, ct + h * frac, cr, ct + h * frac, fineGridPaint);
+        }
+      }
+
+      int strokeAlpha = Math.round(255f * alphaScale);
+      borderPaint.setAlpha(strokeAlpha);
       canvas.drawRect(cropScreen, borderPaint);
 
+      handlePaint.setAlpha(strokeAlpha);
       float len = Math.min(handleLen, Math.min(w, h) * 0.4f);
-      // 4 corners
       canvas.drawLine(cl, ct, cl + len, ct, handlePaint);
       canvas.drawLine(cl, ct, cl, ct + len, handlePaint);
       canvas.drawLine(cr - len, ct, cr, ct, handlePaint);
@@ -1576,7 +1995,7 @@ final class PhotoEditor {
       canvas.drawLine(cl, cb, cl + len, cb, handlePaint);
       canvas.drawLine(cr - len, cb, cr, cb, handlePaint);
       canvas.drawLine(cr, cb - len, cr, cb, handlePaint);
-      // 4 side midpoint pills
+
       float halfBarW = Math.min(midBarLen * 0.5f, w * 0.18f);
       float halfBarH = Math.min(midBarLen * 0.5f, h * 0.18f);
       float cx = (cl + cr) * 0.5f;
@@ -1607,6 +2026,7 @@ final class PhotoEditor {
           lastTouchX = x;
           lastTouchY = y;
           if (activeHandle != HANDLE_NONE) {
+            snapCropToEdit();
             cropStartSnapshot = edit.copy();
           }
           return activeHandle != HANDLE_NONE;
@@ -1618,6 +2038,7 @@ final class PhotoEditor {
           lastTouchX = x;
           lastTouchY = y;
           dragCrop(activeHandle, dx, dy);
+          snapCropToEdit();
           onEditMutated();
           return true;
         }
