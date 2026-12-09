@@ -7,6 +7,7 @@ import android.graphics.Canvas;
 import android.graphics.Matrix;
 import android.graphics.Outline;
 import android.graphics.Paint;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.view.*;
 import android.widget.FrameLayout;
@@ -54,6 +55,9 @@ final class SwipeStage extends FrameLayout {
   private final Choreographer choreographer = Choreographer.getInstance();
   private final Choreographer.FrameCallback settleFrame = this::stepSettle;
   private final RectF dismissOutlineBounds = new RectF();
+  private final Rect cachedDismissOutline = new Rect();
+  private boolean hasCachedDismissOutline;
+  private int lastDismissOutlineRadius = -1;
   private VelocityTracker velocity;
   private Bitmap preview;
   private int previewDirection;
@@ -103,23 +107,11 @@ final class SwipeStage extends FrameLayout {
         new ViewOutlineProvider() {
           @Override
           public void getOutline(View view, Outline outline) {
-            int w = view.getWidth(), h = view.getHeight();
-            if (view instanceof ViewGroup group
-                && group.getChildCount() > 0
-                && group.getChildAt(0) instanceof ZoomImage img
-                && img.getDrawable() != null) {
-              img.imageBounds(dismissOutlineBounds);
-              if (dismissOutlineBounds.intersect(0f, 0f, w, h)) {
-                outline.setRoundRect(
-                    Math.round(dismissOutlineBounds.left),
-                    Math.round(dismissOutlineBounds.top),
-                    Math.round(dismissOutlineBounds.right),
-                    Math.round(dismissOutlineBounds.bottom),
-                    dismissCornerRadius);
-                return;
-              }
+            if (hasCachedDismissOutline) {
+              outline.setRoundRect(cachedDismissOutline, dismissCornerRadius);
+              return;
             }
-            outline.setRoundRect(0, 0, w, h, dismissCornerRadius);
+            outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dismissCornerRadius);
           }
         });
     addView(content, -1, -1);
@@ -212,18 +204,44 @@ final class SwipeStage extends FrameLayout {
 
   private void updateDismissOutline(float progress) {
     float radius = progress > 0f && canClipDismissCorners() ? dismissCornerMax * progress : 0f;
-    boolean clip = radius >= .5f;
-    if (clip) {
-      dismissCornerRadius = radius;
+    int qRadius = radius >= .5f ? Math.max(2, Math.round(radius / 2f) * 2) : 0;
+    if (qRadius > 0) {
+      if (!hasCachedDismissOutline) {
+        int w = content.getWidth(), h = content.getHeight();
+        if (content.getChildCount() > 0
+            && content.getChildAt(0) instanceof ZoomImage img
+            && img.getDrawable() != null) {
+          img.imageBounds(dismissOutlineBounds);
+          if (dismissOutlineBounds.intersect(0f, 0f, w, h)) {
+            cachedDismissOutline.set(
+                Math.round(dismissOutlineBounds.left),
+                Math.round(dismissOutlineBounds.top),
+                Math.round(dismissOutlineBounds.right),
+                Math.round(dismissOutlineBounds.bottom));
+          } else {
+            cachedDismissOutline.set(0, 0, w, h);
+          }
+        } else {
+          cachedDismissOutline.set(0, 0, w, h);
+        }
+        hasCachedDismissOutline = true;
+      }
+      dismissCornerRadius = qRadius;
       if (!content.getClipToOutline()) content.setClipToOutline(true);
-      content.invalidateOutline();
-    } else if (dismissCornerRadius != 0f || content.getClipToOutline()) {
+      if (qRadius != lastDismissOutlineRadius) {
+        lastDismissOutlineRadius = qRadius;
+        content.invalidateOutline();
+      }
+    } else if (dismissCornerRadius != 0f || content.getClipToOutline() || hasCachedDismissOutline) {
       dismissCornerRadius = 0f;
+      hasCachedDismissOutline = false;
+      lastDismissOutlineRadius = -1;
       content.setClipToOutline(false);
     }
   }
 
   private void move(float x, float y) {
+    if (x != 0f || y != 0f) DisplayRefresh.setContentVelocity(this, 2000f);
     if (content.getTranslationX() != x) content.setTranslationX(x);
     if (content.getTranslationY() != y) {
       content.setTranslationY(y);
@@ -469,6 +487,7 @@ final class SwipeStage extends FrameLayout {
 
   private void stepSettle(long frameTimeNanos) {
     if (!settling) return;
+    DisplayRefresh.setContentVelocity(this, 2000f);
     float t = Math.max(0f, (frameTimeNanos - settleStartNanos) * 1e-9f);
     float dx = 0f, vx = 0f;
     if (settleDx0 != 0f || settleVx0 != 0f) {

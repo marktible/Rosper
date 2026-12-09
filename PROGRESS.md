@@ -183,6 +183,24 @@ Audited all 6 prior commits (`50e45d7..HEAD`) line-by-line for concurrency hazar
 - `cargo test --locked`: 29 passed, 0 failed; `cargo clippy --all-targets -- -D warnings`: 0 warnings.
 - `./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest`: BUILD SUCCESSFUL (51 JVM unit tests pass, including new `DisplayRefreshTest`; 0 code/manifest/resource lint warnings).
 
+---
+
+## Cycle 9 — Eliminate Open/Close Frame Drops on 144 Hz LTPO & Add Simple Photo Editor
+
+### What changed & why
+1. **Eliminated frame-rate drops during photo open and swipe-down-to-close** ([MainActivity.java](app/src/main/java/dev/rosper/gallery/MainActivity.java), [Viewer.java](app/src/main/java/dev/rosper/gallery/Viewer.java), [SwipeStage.java](app/src/main/java/dev/rosper/gallery/SwipeStage.java), [TileTransition.java](app/src/main/java/dev/rosper/gallery/TileTransition.java), [DisplayRefresh.java](app/src/main/java/dev/rosper/gallery/DisplayRefresh.java)):
+   - Moved `Viewer`'s 4 worker pools (`worker`, `preloader`, `detailExecutor`, `metadata`) onto shared, timeout-enabled pools on `MainActivity` so opening a photo never pays thread-pool creation/teardown overhead.
+   - Cached `library` on a `LAYER_TYPE_HARDWARE` surface while viewer open/dismiss animations play over it (auto-cleared on `library` `ACTION_DOWN` so parallel grid touch-through scrolling stays sharp).
+   - Enabled bitmap mipmaps (`setHasMipMap(true)`) on viewer bitmaps and deferred both `prepareToDraw()` texture uploads and secondary EXIF/motion-photo probing until `finishOpening()`, preventing RenderThread upload stalls mid-transition.
+   - Cached `SwipeStage` dismiss outline bounds (updating only on 2 px quantized radius steps instead of every frame), upgraded `TileTransition` from `ValueAnimator` to a nanosecond `Choreographer.FrameCallback` loop with immediate close start when already laid out, simplified the elevation shadow to one `drawRoundRect`, and fed Android 15 `setFrameContentVelocity()` hints during active drag/settle/transition frames.
+2. **Added built-in simple photo editor** ([PhotoEdit.java](app/src/main/java/dev/rosper/gallery/PhotoEdit.java), [PhotoEditor.java](app/src/main/java/dev/rosper/gallery/PhotoEditor.java), [ic_edit.xml](app/src/main/res/drawable/ic_edit.xml), [Viewer.java](app/src/main/java/dev/rosper/gallery/Viewer.java), [MainActivity.java](app/src/main/java/dev/rosper/gallery/MainActivity.java)):
+   - Added an **Edit photo** action button in `Viewer` for static photos (`Crop`, `Adjust`, `Filter` tabs).
+   - Supports free and aspect-locked interactive crop (`Free`, `Original`, `1:1`, `4:3`, `16:9`), 90° rotate and horizontal flip (automatically transforming normalized crop bounds), 4 real-time adjustments (`Brightness`, `Contrast`, `Saturation`, `Warmth` via reusable `ColorMatrixColorFilter`), 8 presets (`Original`, `Vivid`, `Warm`, `Cool`, `B&W`, `Noir`, `Fade`, `Sepia`), hold-to-compare original preview, discard confirmation, and non-destructive `"Save copy"` export to `Pictures/Rosper`.
+
+### Verification
+- `cargo test --locked`: 29 passed, 0 failed; `cargo clippy --all-targets -- -D warnings`: 0 warnings.
+- `./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest`: BUILD SUCCESSFUL (57 JVM unit tests pass, including new `PhotoEditTest`; 0 code/manifest/resource lint warnings).
+
 
 
 

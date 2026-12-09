@@ -1,6 +1,5 @@
 package dev.rosper.gallery;
 
-import android.animation.*;
 import android.annotation.SuppressLint;
 import android.graphics.*;
 import android.graphics.drawable.ColorDrawable;
@@ -64,7 +63,18 @@ final class TileTransition extends View {
   private RectF midFlightStartBounds;
   private float midFlightStartCorner, midFlightStartBackdrop;
   Runnable onStartClosing;
-  private ValueAnimator animator;
+  private final Choreographer choreographer = Choreographer.getInstance();
+  private final Choreographer.FrameCallback animFrame = this::stepAnimation;
+  private boolean animRunning, animCustom;
+  private long animStartNanos;
+  private int animDurationMs;
+  private float animFrom,
+      animDist,
+      animVx,
+      animVy,
+      animMaxDriftX,
+      animMaxDriftY,
+      animInitialSlope;
   private VelocityTracker velocityTracker;
   private long downTime, lastTapUpTime;
   private float downX, downY, heldProgress, lastTapX, lastTapY, queuedTapX, queuedTapY;
@@ -78,7 +88,7 @@ final class TileTransition extends View {
       dragMinTravel,
       dismissDragThreshold,
       flingVelocity;
-  private final int shadowSpreadOuter, shadowSpreadInner, shadowOffsetOuter, shadowOffsetInner;
+  private final int shadowSpreadOuter, shadowOffsetOuter;
   private OneShotPreDrawListener pending;
   private boolean finished;
   private float progress;
@@ -119,10 +129,8 @@ final class TileTransition extends View {
     dismissCornerMax = Ui.dp(context, 16);
     dragMinTravel = Ui.dp(context, 96);
     dismissDragThreshold = Ui.dp(context, 36);
-    shadowSpreadOuter = Ui.dp(context, 8);
-    shadowSpreadInner = Ui.dp(context, 3);
-    shadowOffsetOuter = Ui.dp(context, 6);
-    shadowOffsetInner = Ui.dp(context, 2);
+    shadowSpreadOuter = Ui.dp(context, 7);
+    shadowOffsetOuter = Ui.dp(context, 5);
     var config = ViewConfiguration.get(context);
     slop = config.getScaledTouchSlop();
     tapTimeout = ViewConfiguration.getTapTimeout();
@@ -241,6 +249,23 @@ final class TileTransition extends View {
           midFlightStartBackdrop);
     } else {
       updateStandard(towardViewer ? 0f : 1f);
+    }
+    if (!towardViewer
+        && midFlightStartBounds == null
+        && tileVisible
+        && !tileClip.isEmpty()
+        && tile.isAttachedToWindow()
+        && tile.getWidth() > 0
+        && viewer.getWidth() > 0
+        && media.getWidth() > 0
+        && media.getHeight() > 0
+        && updateTileRects()) {
+      media.getLocationInWindow(tmpPoint);
+      setMediaBounds(tmpPoint[0] - tmpOrigin[0], tmpPoint[1] - tmpOrigin[1]);
+      media.setVisibility(INVISIBLE);
+      updateStandard(1f);
+      if (!tracking) settleStandard(false, duration, 0f);
+      return;
     }
     pending =
         OneShotPreDrawListener.add(
@@ -524,24 +549,13 @@ final class TileTransition extends View {
     float outerOffset = shadowOffsetOuter * strength;
     shadowBounds.set(
         bounds.left - outerSpread,
-        bounds.top - outerSpread * .5f + outerOffset,
+        bounds.top - outerSpread * .45f + outerOffset,
         bounds.right + outerSpread,
         bounds.bottom + outerSpread + outerOffset);
     shadowPaint.setColor(0x00000000);
-    shadowPaint.setAlpha(Math.round(22 * strength));
-    float outerCorner = corner + outerSpread * .6f;
+    shadowPaint.setAlpha(Math.round(36 * strength));
+    float outerCorner = corner + outerSpread * .55f;
     canvas.drawRoundRect(shadowBounds, outerCorner, outerCorner, shadowPaint);
-
-    float innerSpread = shadowSpreadInner * strength;
-    float innerOffset = shadowOffsetInner * strength;
-    shadowBounds.set(
-        bounds.left - innerSpread,
-        bounds.top - innerSpread * .4f + innerOffset,
-        bounds.right + innerSpread,
-        bounds.bottom + innerSpread + innerOffset);
-    shadowPaint.setAlpha(Math.round(28 * strength));
-    float innerCorner = corner + innerSpread * .5f;
-    canvas.drawRoundRect(shadowBounds, innerCorner, innerCorner, shadowPaint);
   }
 
   private void updateShaderMatrix() {
@@ -719,7 +733,7 @@ final class TileTransition extends View {
           // Pre-draw listener will launch the opening animation as soon as layout is ready.
         } else if (wasDragging) {
           resumeOpenFromCurrentFrame(vx, vy);
-        } else if (animator == null && !finished) {
+        } else if (!animRunning && !finished) {
           if (customPath) resumeOpenFromCurrentFrame(0f, 0f);
           else settleStandard(true, scaledRemainingDuration(true), 0f);
         }
@@ -782,28 +796,18 @@ final class TileTransition extends View {
       finish();
       return;
     }
-    float durationSec = millis / 1000f;
-    float maxDriftX = getWidth() * .09f;
-    float maxDriftY = getHeight() * .12f;
-    animator = ValueAnimator.ofFloat(0f, 1f);
-    animator.setInterpolator(Motion.EMPHASIZED);
-    animator.setDuration(millis);
-    animator.addUpdateListener(
-        animation -> {
-          float frac = animation.getAnimatedFraction();
-          driftX = Motion.momentumDrift(frac, vx, durationSec, maxDriftX);
-          driftY = Motion.momentumDrift(frac, vy, durationSec, maxDriftY);
-          updateCustom((float) animation.getAnimatedValue());
-        });
-    animator.addListener(
-        new AnimatorListenerAdapter() {
-          @Override
-          public void onAnimationEnd(Animator animation) {
-            animator = null;
-            finish();
-          }
-        });
-    animator.start();
+    int vw = getWidth() > 0 ? getWidth() : viewer.getWidth();
+    int vh = getHeight() > 0 ? getHeight() : viewer.getHeight();
+    animCustom = true;
+    animDurationMs = millis;
+    animVx = vx;
+    animVy = vy;
+    animMaxDriftX = vw * .09f;
+    animMaxDriftY = vh * .12f;
+    animInitialSlope = 0f;
+    animStartNanos = System.nanoTime();
+    animRunning = true;
+    choreographer.postFrameCallback(animFrame);
   }
 
   private void settleStandard(boolean opening, int millis, float dragVelocityY) {
@@ -814,59 +818,60 @@ final class TileTransition extends View {
       finish();
       return;
     }
-    float from = progress;
+    int vw = getWidth() > 0 ? getWidth() : viewer.getWidth();
+    int vh = getHeight() > 0 ? getHeight() : viewer.getHeight();
     float durationSec = millis / 1000f;
-    float vx = !opening ? releaseVelocityX : 0f;
-    float vy = !opening ? Math.max(0f, releaseVelocityY) : 0f;
-    float maxDriftX = getWidth() * .08f;
-    float maxDriftY = getHeight() * .11f;
     float launch = 0f;
     if (dragVelocityY != 0f) {
-      float travel = Math.max(dragMinTravel, getHeight() * .30f);
+      float travel = Math.max(dragMinTravel, vh * .30f);
       float progressRate = -dragVelocityY / travel;
       float slope = progressRate * durationSec / dist;
       launch = Math.max(0f, Math.min(2.5f, slope));
     }
-    final float initialSlope = launch;
-    if (initialSlope > .05f) {
-      animator = ValueAnimator.ofFloat(0f, 1f);
-      animator.setInterpolator(s -> s * s * (3f - 2f * s) + initialSlope * s * (1f - s) * (1f - s));
-      animator.addUpdateListener(
-          animation -> {
-            float frac = animation.getAnimatedFraction();
-            driftX = Motion.momentumDrift(frac, vx, durationSec, maxDriftX);
-            driftY = Motion.momentumDrift(frac, vy, durationSec, maxDriftY);
-            float eased = (float) animation.getAnimatedValue();
-            updateStandard(Math.max(0f, Math.min(1f, from + dist * eased)));
-          });
-    } else {
-      animator = ValueAnimator.ofFloat(from, target);
-      animator.setInterpolator(Motion.EMPHASIZED);
-      animator.addUpdateListener(
-          animation -> {
-            float frac = animation.getAnimatedFraction();
-            driftX = Motion.momentumDrift(frac, vx, durationSec, maxDriftX);
-            driftY = Motion.momentumDrift(frac, vy, durationSec, maxDriftY);
-            updateStandard((float) animation.getAnimatedValue());
-          });
+    animCustom = false;
+    animDurationMs = millis;
+    animFrom = progress;
+    animDist = dist;
+    animVx = !opening ? releaseVelocityX : 0f;
+    animVy = !opening ? Math.max(0f, releaseVelocityY) : 0f;
+    animMaxDriftX = vw * .08f;
+    animMaxDriftY = vh * .11f;
+    animInitialSlope = launch;
+    animStartNanos = System.nanoTime();
+    animRunning = true;
+    choreographer.postFrameCallback(animFrame);
+  }
+
+  private void stepAnimation(long frameTimeNanos) {
+    if (!animRunning) return;
+    DisplayRefresh.setContentVelocity(this, 2400f);
+    float elapsedMs = Math.max(0f, (frameTimeNanos - animStartNanos) * 1e-6f);
+    float rawFrac = animDurationMs > 0 ? Math.min(1f, elapsedMs / animDurationMs) : 1f;
+    if (rawFrac >= 1f) {
+      animRunning = false;
+      finish();
+      return;
     }
-    animator.setDuration(millis);
-    animator.addListener(
-        new AnimatorListenerAdapter() {
-          @Override
-          public void onAnimationEnd(Animator animation) {
-            animator = null;
-            finish();
-          }
-        });
-    animator.start();
+    float durationSec = animDurationMs / 1000f;
+    driftX = Motion.momentumDrift(rawFrac, animVx, durationSec, animMaxDriftX);
+    driftY = Motion.momentumDrift(rawFrac, animVy, durationSec, animMaxDriftY);
+    if (animCustom) {
+      updateCustom(Motion.EMPHASIZED.getInterpolation(rawFrac));
+    } else if (animInitialSlope > .05f) {
+      float s = rawFrac;
+      float eased = s * s * (3f - 2f * s) + animInitialSlope * s * (1f - s) * (1f - s);
+      updateStandard(Math.max(0f, Math.min(1f, animFrom + animDist * eased)));
+    } else {
+      float eased = Motion.EMPHASIZED.getInterpolation(rawFrac);
+      updateStandard(animFrom + animDist * eased);
+    }
+    choreographer.postFrameCallback(animFrame);
   }
 
   private void stopAnimator() {
-    if (animator == null) return;
-    animator.removeAllListeners();
-    animator.cancel();
-    animator = null;
+    if (!animRunning) return;
+    animRunning = false;
+    choreographer.removeFrameCallback(animFrame);
   }
 
   void returnToTile() {
@@ -919,6 +924,7 @@ final class TileTransition extends View {
   }
 
   private void cleanup(boolean restoreTile) {
+    stopAnimator();
     finished = true;
     releaseVelocity();
     if (pending != null) {

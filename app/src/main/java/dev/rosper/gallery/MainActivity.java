@@ -38,7 +38,34 @@ public final class MainActivity extends AppCompatActivity {
       SORT_LIBRARY = 50;
   private final Handler main = new Handler(Looper.getMainLooper());
   private final ExecutorService indexer = Executors.newSingleThreadExecutor();
-  private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
+  final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
+  final ThreadPoolExecutor viewerWorker =
+      viewerPool("rosper-viewer", 2, android.os.Process.THREAD_PRIORITY_BACKGROUND + android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE);
+  final ThreadPoolExecutor viewerPreloader =
+      viewerPool("rosper-preload", 1, android.os.Process.THREAD_PRIORITY_BACKGROUND);
+  final ThreadPoolExecutor viewerDetail =
+      viewerPool("rosper-detail", 1, android.os.Process.THREAD_PRIORITY_BACKGROUND);
+  final ThreadPoolExecutor viewerMeta =
+      viewerPool("rosper-meta", 1, android.os.Process.THREAD_PRIORITY_BACKGROUND);
+
+  private static ThreadPoolExecutor viewerPool(String name, int threads, int priority) {
+    ThreadPoolExecutor pool =
+        new ThreadPoolExecutor(
+            threads,
+            threads,
+            15L,
+            TimeUnit.SECONDS,
+            new LinkedBlockingQueue<>(),
+            task ->
+                new Thread(
+                    () -> {
+                      android.os.Process.setThreadPriority(priority);
+                      task.run();
+                    },
+                    name));
+    pool.allowCoreThreadTimeOut(true);
+    return pool;
+  }
   private final Runnable refresh = this::reload;
   private final Runnable renderInactivePages = this::renderPendingPages;
   private long lastSelfReloadMs;
@@ -130,13 +157,14 @@ public final class MainActivity extends AppCompatActivity {
   private ImageButton libraryBack;
   private BottomNavigationView nav;
   private Viewer viewer;
+  private PhotoEditor photoEditor;
   private final ArrayList<Viewer> closingViewers = new ArrayList<>();
   private boolean refreshFavorites;
   private LibraryPage albumFolder;
   private android.animation.ValueAnimator albumMotion, standaloneMotion;
   private OneShotPreDrawListener albumPreDraw, standalonePreDraw;
   private Destination standaloneDest;
-  private boolean albumLayerActive, selectionBarLayerActive;
+  private boolean albumLayerActive, selectionBarLayerActive, libraryLayerActive;
   private float albumProgress, standaloneProgress, standaloneBackStart = 1f;
   private List<Library.Stack> stacks = List.of();
   private List<Library.Stack> trashed = List.of();
@@ -226,6 +254,7 @@ public final class MainActivity extends AppCompatActivity {
           library.setPadding(safeArea.left, safeArea.top, safeArea.right, bottom);
           updateNavVisibility();
           if (viewer != null) viewer.insets(safeArea);
+          if (photoEditor != null) photoEditor.insets(safeArea);
           return WindowInsetsCompat.CONSUMED;
         });
     getOnBackPressedDispatcher()
@@ -290,7 +319,7 @@ public final class MainActivity extends AppCompatActivity {
   private void onPredictiveBackStarted() {
     predictiveBackMode = 0;
     predictiveBackDest = null;
-    if (settings.duration(1) == 0) return;
+    if (photoEditor != null || settings.duration(1) == 0) return;
     if (viewer != null) {
       predictiveBackMode = 1;
     } else if (!selecting() && !tab.isHome()) {
@@ -348,7 +377,7 @@ public final class MainActivity extends AppCompatActivity {
 
   private void bars(boolean immersive) {
     boolean light =
-        (viewer == null || !viewer.usesDarkBars())
+        (photoEditor != null || viewer == null || !viewer.usesDarkBars())
             && (getResources().getConfiguration().uiMode
                     & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
                 != android.content.res.Configuration.UI_MODE_NIGHT_YES;
@@ -375,7 +404,16 @@ public final class MainActivity extends AppCompatActivity {
   }
 
   void showLibraryBehindViewer(boolean show) {
-    if (viewer != null) library.setVisibility(show ? View.VISIBLE : View.INVISIBLE);
+    if (viewer != null) {
+      setLibraryHardwareLayer(show);
+      library.setVisibility(show ? View.VISIBLE : View.INVISIBLE);
+    }
+  }
+
+  private void setLibraryHardwareLayer(boolean active) {
+    if (libraryLayerActive == active || library == null) return;
+    libraryLayerActive = active;
+    library.setLayerType(active ? View.LAYER_TYPE_HARDWARE : View.LAYER_TYPE_NONE, null);
   }
 
   private void buildLibrary() {
@@ -386,7 +424,14 @@ public final class MainActivity extends AppCompatActivity {
     albumFolderShift = dp(32);
     standalonePagerShift = dp(24);
     standalonePageShift = dp(48);
-    library = new FrameLayout(this);
+    library =
+        new FrameLayout(this) {
+          @Override
+          public boolean dispatchTouchEvent(MotionEvent ev) {
+            if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) setLibraryHardwareLayer(false);
+            return super.dispatchTouchEvent(ev);
+          }
+        };
     library.setFocusableInTouchMode(true);
     root.addView(library, -1, -1);
     homeContainer = Ui.column(this);
@@ -1070,6 +1115,7 @@ public final class MainActivity extends AppCompatActivity {
   private void finishAlbum(boolean inside) {
     cancelAlbumPreDraw();
     setAlbumHardwareLayer(false);
+    setLibraryHardwareLayer(false);
     setAlbumProgress(inside ? 1f : 0f);
     pages.get(Destination.ALBUMS).content.setVisibility(inside ? View.INVISIBLE : View.VISIBLE);
     albumFolder.view.setVisibility(inside ? View.VISIBLE : View.INVISIBLE);
@@ -3159,7 +3205,12 @@ public final class MainActivity extends AppCompatActivity {
     }
     search.finishEditing();
     library.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-    if (tile == null && closingViewers.isEmpty()) library.setVisibility(View.INVISIBLE);
+    if (tile != null) {
+      setLibraryHardwareLayer(true);
+    } else if (closingViewers.isEmpty()) {
+      setLibraryHardwareLayer(false);
+      library.setVisibility(View.INVISIBLE);
+    }
     viewer = new Viewer(this, s, index, tile != null);
     if (seekMs > 0L || playWhenReady != null) {
       viewer.restoreVideoState(
@@ -3180,7 +3231,10 @@ public final class MainActivity extends AppCompatActivity {
           catchBackdrop,
           () -> {
             if (viewer == opened) {
-              if (closingViewers.isEmpty()) library.setVisibility(View.INVISIBLE);
+              if (closingViewers.isEmpty()) {
+                setLibraryHardwareLayer(false);
+                library.setVisibility(View.INVISIBLE);
+              }
               opened.finishOpening();
               viewerChrome(true);
             }
@@ -3222,6 +3276,7 @@ public final class MainActivity extends AppCompatActivity {
     viewer = null;
     closingViewers.add(target);
     target.beginPassThrough();
+    setLibraryHardwareLayer(true);
     library.setVisibility(View.VISIBLE);
     library.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
     applyLibraryWindowHdr();
@@ -3235,12 +3290,14 @@ public final class MainActivity extends AppCompatActivity {
     old.close(noActiveViewer, restoreTile);
     root.removeView(old.view);
     if (noActiveViewer) {
+      setLibraryHardwareLayer(false);
       applyLibraryWindowHdr();
       library.setVisibility(View.VISIBLE);
       library.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
       bars(false);
       flushPendingFavoritesRefresh();
     } else if (!viewer.isOpening() && !viewer.isDismissing() && closingViewers.isEmpty()) {
+      setLibraryHardwareLayer(false);
       library.setVisibility(View.INVISIBLE);
     }
   }
@@ -3251,6 +3308,7 @@ public final class MainActivity extends AppCompatActivity {
     viewer = null;
     old.close();
     root.removeView(old.view);
+    setLibraryHardwareLayer(false);
     applyLibraryWindowHdr();
     library.setVisibility(View.VISIBLE);
     library.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
@@ -3272,8 +3330,45 @@ public final class MainActivity extends AppCompatActivity {
     }
   }
 
+  void openPhotoEditor(Library.Item item, android.graphics.Bitmap preview) {
+    if (item == null || item.video() || preview == null || preview.isRecycled() || photoEditor != null) {
+      return;
+    }
+    if (viewer != null) viewer.setDialogPaused(true);
+    PhotoEditor[] holder = new PhotoEditor[1];
+    holder[0] =
+        new PhotoEditor(
+            this,
+            item,
+            preview,
+            () -> closePhotoEditor(holder[0]),
+            savedUri -> {
+              closePhotoEditor(holder[0]);
+              libraryDirty = true;
+              reload();
+              snackbar("Saved edited copy", null, null);
+            });
+    photoEditor = holder[0];
+    photoEditor.insets(safeArea);
+    root.addView(photoEditor.view, -1, -1);
+    bars(false);
+  }
+
+  private void closePhotoEditor(PhotoEditor editor) {
+    if (photoEditor != editor) return;
+    photoEditor = null;
+    root.removeView(editor.view);
+    if (viewer != null) {
+      viewer.setDialogPaused(false);
+      viewerChrome(true);
+    } else {
+      bars(false);
+    }
+  }
+
   private void back() {
-    if (viewer != null) returnToLibrary();
+    if (photoEditor != null) photoEditor.requestClose();
+    else if (viewer != null) returnToLibrary();
     else if (selecting()) clearSelection();
     else if (!tab.isHome()) selectTab(homeTab);
     else if (tab == Destination.ALBUMS && folder != null) {
@@ -3402,6 +3497,11 @@ public final class MainActivity extends AppCompatActivity {
     }
     main.removeCallbacksAndMessages(null);
     if (viewer != null) viewer.close();
+    if (photoEditor != null) {
+      photoEditor.forceClose();
+      root.removeView(photoEditor.view);
+      photoEditor = null;
+    }
     for (int i = closingViewers.size() - 1; i >= 0; i--) {
       closingViewers.get(i).close(false, true);
     }
@@ -3414,6 +3514,7 @@ public final class MainActivity extends AppCompatActivity {
       albumMotion = null;
     }
     setAlbumHardwareLayer(false);
+    setLibraryHardwareLayer(false);
     if (selectionBar != null) {
       selectionBar.animate().cancel();
       setSelectionBarHardwareLayer(false);
@@ -3448,6 +3549,10 @@ public final class MainActivity extends AppCompatActivity {
     if (settings != null) settings.close();
     indexer.shutdownNow();
     ioExecutor.shutdownNow();
+    viewerWorker.shutdownNow();
+    viewerPreloader.shutdownNow();
+    viewerDetail.shutdownNow();
+    viewerMeta.shutdownNow();
     images.close();
     super.onDestroy();
   }

@@ -95,4 +95,10 @@ final class DisplayRefresh {
       view.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_HIGH);
     }
   }
+
+  static void setContentVelocity(View view, float velocityPxPerSec) {
+    if (Build.VERSION.SDK_INT >= 35 && view != null) {
+      view.setFrameContentVelocity(velocityPxPerSec);
+    }
+  }
 }

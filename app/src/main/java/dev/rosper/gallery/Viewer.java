@@ -63,26 +63,12 @@ final class Viewer {
     }
   }
 
-  private static ThreadFactory threadFactory(String name, int priority) {
-    return task ->
-        new Thread(
-            () -> {
-              android.os.Process.setThreadPriority(priority);
-              task.run();
-            },
-            name);
-  }
-
   final FrameLayout view;
   private final MainActivity a;
   private Library.Stack stack;
   private final BurstStrip burst;
-  private final ExecutorService preloader =
-      Executors.newSingleThreadExecutor(
-          threadFactory("rosper-preload", android.os.Process.THREAD_PRIORITY_BACKGROUND));
-  private final ExecutorService detailExecutor =
-      Executors.newSingleThreadExecutor(
-          threadFactory("rosper-detail", android.os.Process.THREAD_PRIORITY_BACKGROUND));
+  private final ExecutorService preloader;
+  private final ExecutorService detailExecutor;
   private final ThreadPoolExecutor metadata;
   private final Map<Library.Item, Future<?>> pendingPreloads = new HashMap<>();
   private final Map<Library.Item, Boolean> motionPhotoCache =
@@ -117,7 +103,12 @@ final class Viewer {
   private final SwipeStage swipe;
   private final LinearLayout bar, headerLabels, bottom, actions;
   private final MaterialButton restoreButton, trashDeleteButton, motionButton;
-  private final ImageButton favoriteButton, shareButton, deleteButton, animToggleButton, moreButton;
+  private final ImageButton favoriteButton,
+      editButton,
+      shareButton,
+      deleteButton,
+      animToggleButton,
+      moreButton;
   private final ColorStateList primaryTint, inkTint;
   private final int viewerSurfaceColor, viewerInkColor, viewerMutedColor;
   private final boolean pureBlackBackdrop;
@@ -159,9 +150,7 @@ final class Viewer {
   private Runnable interruptedClose;
   private volatile boolean closing;
   private final Handler main = new Handler(Looper.getMainLooper());
-  private final ExecutorService worker =
-      Executors.newSingleThreadExecutor(
-          threadFactory("rosper-viewer", android.os.Process.THREAD_PRIORITY_DEFAULT));
+  private final ExecutorService worker;
   private int member;
   private volatile int generation;
   private volatile boolean closed;
@@ -176,6 +165,8 @@ final class Viewer {
   private volatile boolean paused;
   private boolean lifecyclePaused, dialogPaused;
   private boolean embedded, motionPlaying, resumePlayer, animationFinished;
+  private boolean pendingMotionProbe, pendingRawCaption;
+  private CachedEntry pendingMotionEntry;
   private ExoPlayer player;
   private final Player.Listener playerListener =
       new Player.Listener() {
@@ -227,15 +218,10 @@ final class Viewer {
     this.stack = stack;
     this.member = member;
     this.opening = opening;
-    metadata =
-        new ThreadPoolExecutor(
-            1,
-            1,
-            10L,
-            TimeUnit.SECONDS,
-            new LinkedBlockingQueue<>(),
-            threadFactory("rosper-meta", android.os.Process.THREAD_PRIORITY_BACKGROUND));
-    metadata.allowCoreThreadTimeOut(true);
+    worker = a.viewerWorker;
+    preloader = a.viewerPreloader;
+    detailExecutor = a.viewerDetail;
+    metadata = a.viewerMeta;
     pureBlackBackdrop = a.settings.blackViewer();
     viewerSurfaceColor = pureBlackBackdrop ? 0xFF000000 : a.color(R.color.surface);
     viewerInkColor = pureBlackBackdrop ? 0xFFF2ECE6 : a.color(R.color.ink);
@@ -377,12 +363,20 @@ final class Viewer {
                     stack.motion() == null ? item() : stack.motion(),
                     embedded && stack.motion() == null);
             });
+    editButton =
+        Ui.icon(
+            a,
+            R.drawable.ic_edit,
+            "Edit photo",
+            ink,
+            () -> a.openPhotoEditor(item(), currentEditableBitmap()));
     shareButton = Ui.icon(a, R.drawable.ic_share, "Share", ink, () -> a.share(item()));
     deleteButton =
         Ui.icon(a, R.drawable.ic_delete, "Move to Trash", ink, () -> a.delete(stack, item()));
     actions.addView(restoreButton);
     actions.addView(trashDeleteButton, trashDeleteParams);
     actions.addView(favoriteButton, a.dp(58), a.dp(48));
+    actions.addView(editButton, a.dp(48), a.dp(48));
     actions.addView(animToggleButton, a.dp(48), a.dp(48));
     actions.addView(motionButton);
     actions.addView(shareButton, a.dp(48), a.dp(48));
@@ -556,9 +550,23 @@ final class Viewer {
     opening = false;
     applyWindowHdr();
     if (firstVideoFrame) revealVideoFrame();
+    if (drawable instanceof BitmapDrawable still) {
+      still.getBitmap().prepareToDraw();
+    }
     if (drawable != null && image.getParent() == stage) {
       image.upgrade(drawable);
       startImageAnimation();
+    }
+    if (pendingRawCaption) {
+      pendingRawCaption = false;
+      if (!a.inTrash()) caption.setText(a.getString(R.string.embedded_raw_preview));
+    }
+    if (isAnimatedImage() || embedded) controls();
+    if (pendingMotionProbe) {
+      pendingMotionProbe = false;
+      CachedEntry entry = pendingMotionEntry;
+      pendingMotionEntry = null;
+      probeMotionPhoto(item(), generation, entry);
     }
     warmNeighbors();
   }
@@ -1120,6 +1128,7 @@ final class Viewer {
                   }
                 }
                 if (!closed && b != null && b.getAllocationByteCount() <= maxNearbyEntryBytes()) {
+                  b.setHasMipMap(true);
                   Images.applyHdrCap(b, hdrModeSnapshot, hdrCapSnapshot);
                   boolean hasGainmap = Build.VERSION.SDK_INT >= 34 && b.hasGainmap();
                   b.prepareToDraw();
@@ -1989,8 +1998,9 @@ final class Viewer {
               return;
             }
             if (d instanceof BitmapDrawable still) {
+              still.getBitmap().setHasMipMap(true);
               Images.applyHdrCap(still.getBitmap(), hdrModeSnapshot, hdrCapSnapshot);
-              still.getBitmap().prepareToDraw();
+              if (!opening) still.getBitmap().prepareToDraw();
             }
             Images.Session ready = decoder;
             Drawable result = d;
@@ -2046,8 +2056,10 @@ final class Viewer {
                       nearby.put(item, storedEntry);
                     }
                   }
-                  if (usingRawPreview && !a.inTrash())
-                    caption.setText(a.getString(R.string.embedded_raw_preview));
+                  if (usingRawPreview && !a.inTrash()) {
+                    if (opening) pendingRawCaption = true;
+                    else caption.setText(a.getString(R.string.embedded_raw_preview));
+                  }
                   boolean needsHdr =
                       (info != null && info.optString("space").startsWith("BT2020")) || hasGainmap;
                   updateColorMode(
@@ -2060,12 +2072,15 @@ final class Viewer {
                   }
                   if (!opening || image.getDrawable() == null) image.upgrade(result);
                   if (!opening) startImageAnimation();
-                  if (isAnimatedImage()) controls();
+                  if (!opening && isAnimatedImage()) controls();
                   Boolean cachedMotion = motionPhotoCache.get(item);
                   if (cachedMotion != null) {
                     if (storedEntry != null) storedEntry.motionPhoto = cachedMotion;
                     embedded = cachedMotion;
-                    if (embedded) controls();
+                    if (!opening && embedded) controls();
+                  } else if (opening) {
+                    pendingMotionProbe = true;
+                    pendingMotionEntry = storedEntry;
                   } else {
                     probeMotionPhoto(item, token, storedEntry);
                   }
@@ -2206,6 +2221,18 @@ final class Viewer {
     show();
   }
 
+  private Bitmap currentEditableBitmap() {
+    if (drawable instanceof BitmapDrawable bd && bd.getBitmap() != null && !bd.getBitmap().isRecycled()) {
+      return bd.getBitmap();
+    }
+    if (image.getDrawable() instanceof BitmapDrawable bd
+        && bd.getBitmap() != null
+        && !bd.getBitmap().isRecycled()) {
+      return bd.getBitmap();
+    }
+    return null;
+  }
+
   private void controls() {
     boolean trash = a.inTrash();
     restoreButton.setVisibility(trash ? View.VISIBLE : View.GONE);
@@ -2214,6 +2241,8 @@ final class Viewer {
     shareButton.setVisibility(trash ? View.GONE : View.VISIBLE);
     deleteButton.setVisibility(trash ? View.GONE : View.VISIBLE);
     boolean animated = isAnimatedImage();
+    boolean editablePhoto = !trash && !item().video() && !motionPlaying && !animated;
+    editButton.setVisibility(editablePhoto ? View.VISIBLE : View.GONE);
     animToggleButton.setVisibility(animated ? View.VISIBLE : View.GONE);
     if (animated) {
       animToggleButton.setImageResource(
@@ -2526,6 +2555,9 @@ final class Viewer {
     animationFinished = false;
     userPausedAnimation = false;
     backPreviewing = false;
+    pendingMotionProbe = false;
+    pendingRawCaption = false;
+    pendingMotionEntry = null;
     frame = 0;
     loops = 0;
     clearStage(keepImage);
@@ -2604,21 +2636,9 @@ final class Viewer {
     setSwipeHardwareLayer(false);
     reset(false, null, null, null);
     releasePlayer();
-    preloader.shutdownNow();
-    if (!detailExecutor.isShutdown()) {
-      try {
-        detailExecutor.execute(this::releaseRegionDecoderNow);
-      } catch (RejectedExecutionException ignored) {
-        releaseRegionDecoderNow();
-      }
-      detailExecutor.shutdown();
-    } else {
-      releaseRegionDecoderNow();
-    }
+    releaseRegionDecoderAsync();
     nearby.evictAll();
     motionPhotoCache.clear();
-    metadata.shutdown();
-    worker.shutdown();
   }
 
   private void showMoreMenu() {
