@@ -3346,7 +3346,10 @@ public final class MainActivity extends AppCompatActivity {
               closePhotoEditor(holder[0]);
               libraryDirty = true;
               reload();
-              snackbar("Saved edited copy", null, null);
+              snackbar(
+                  getString(R.string.editor_saved_copy),
+                  getString(R.string.editor_open_copy),
+                  () -> openExternal(savedUri));
             });
     photoEditor = holder[0];
     photoEditor.insets(safeArea);

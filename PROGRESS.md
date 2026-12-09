@@ -201,6 +201,23 @@ Audited all 6 prior commits (`50e45d7..HEAD`) line-by-line for concurrency hazar
 - `cargo test --locked`: 29 passed, 0 failed; `cargo clippy --all-targets -- -D warnings`: 0 warnings.
 - `./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest`: BUILD SUCCESSFUL (57 JVM unit tests pass, including new `PhotoEditTest`; 0 code/manifest/resource lint warnings).
 
+---
+
+## Cycle 10 — Photo Editor Overhaul (8-Handle Crop, Straighten, Undo/Redo, Live Filter Cards, Inspect Zoom & EXIF Copy)
+
+### What changed & why
+1. **Rich transform & color math** ([PhotoEdit.java](app/src/main/java/dev/rosper/gallery/PhotoEdit.java), [PhotoEditTest.java](app/src/test/java/dev/rosper/gallery/PhotoEditTest.java)):
+   - Added vertical flip (`toggleFlipVertical()`), free-angle straightening (`-45°..+45°` with `straightenScale()` auto-fill preventing black corners), `exposure`, `tint`, `fade`, `vignette` (`RadialGradient` shader shared identically between live preview and full-res export), `filterStrength` blending (`0%..100%`), histogram-based `computeAutoEnhance()`, and value equality (`equalsEdit()`) for clean history deduplication.
+2. **Upgraded `PhotoEditor` UX & EXIF preservation** ([PhotoEditor.java](app/src/main/java/dev/rosper/gallery/PhotoEditor.java), [MainActivity.java](app/src/main/java/dev/rosper/gallery/MainActivity.java), [strings.xml](app/src/main/res/values/strings.xml), `ic_undo`/`ic_redo`/`ic_rotate`/`ic_flip`/`ic_auto_fix`):
+   - Added 32-step Undo/Redo history, top-corner Compare press-and-hold toggle, and live cropped dimension badge while cropping.
+   - Upgraded `EditorCanvas` with 8 crop handles (4 corners + 4 mid-edge handles + move), reversible aspect chips (`16:9 ↔ 9:16`, `4:3 ↔ 3:4`, `3:2 ↔ 2:3`, `4:5 ↔ 5:4`, `1:1`, `Original`, `Free`), animated 90° rotation transitions synced via `Choreographer`, 9×9 alignment grid while dragging the Straighten slider, and 2.5× double-tap zoom & pan inspection in Adjust/Filter tabs.
+   - Switched Adjust to a single full-width high-precision slider paired with a scrollable tool selector (**Auto**, **Exposure**, **Brightness**, **Contrast**, **Saturation**, **Warmth**, **Tint**, **Fade**, **Vignette**) showing dirty-state outlines; upgraded Filter to live thumbnail preview cards with an adjustable strength slider.
+   - Copied key camera/capture/GPS EXIF metadata (resetting orientation to `ORIENTATION_NORMAL` and updating output dimensions) onto exported `Pictures/Rosper` copies and added a one-tap **"Open"** action on the saved Snackbar.
+
+### Verification
+- `cargo test --locked`: 29 passed, 0 failed; `cargo clippy --all-targets -- -D warnings`: 0 warnings.
+- `./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest`: BUILD SUCCESSFUL (60 JVM unit tests pass, including expanded `PhotoEditTest`; 0 code/manifest/resource lint warnings).
+
 
 
 
