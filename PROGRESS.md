@@ -261,6 +261,25 @@ Audited all 6 prior commits (`50e45d7..HEAD`) line-by-line for concurrency hazar
 - `cargo test --locked`: 29 passed, 0 failed; `cargo clippy --all-targets -- -D warnings`: 0 warnings.
 - `./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest`: BUILD SUCCESSFUL (62 JVM unit tests pass, including new seamless mode tests in `DisplayRefreshTest`; 0 code/manifest/resource lint warnings).
 
+---
+
+## Cycle 13 — Real-User iQOO Neo 9 Follow-Up: Constant-Velocity 120 Hz Lock, Deferred Video Init & Early Occlusion
+
+### What changed & why (from live user-session `framestats` & `logcat`)
+1. **Unconditional constant-velocity 120 Hz lock on OriginOS 7** ([TileTransition.java](app/src/main/java/dev/rosper/gallery/TileTransition.java)):
+   - Real user traces exposed 15-frame 72 Hz drops when a dragged photo's top-left was close to its tile (mostly scaling rather than shifting `left`/`top`) and 5-frame 60 Hz drops during `EMPHASIZED`'s slow ease-out tail.
+   - Replaced bounds-clamped translation with a `100 dp` overscan buffer (`onMeasure` adds `motionPad` while viewport calculations use `viewer.getWidth()`/`viewer.getHeight()`) driven linearly by `rawFrac` (`~1800 px/s` diagonal `RenderNode` velocity from Frame 0 to the final frame, cancelled pixel-exact via `canvas.translate(-tx, -ty)`).
+   - Tightened opening `backdrop` opacity ramp to reach opaque (`alpha = 255`) earlier in the open curve so HWUI occlusion-culls the 250-view `library` behind it, and skipped `drawElevationShadow()` once opaque.
+2. **Eliminated video open/close UI-thread freezes & high-res bitmap upload stalls** ([Viewer.java](app/src/main/java/dev/rosper/gallery/Viewer.java)):
+   - Live `logcat` showed the user opening/closing videos while `Viewer.show()` synchronously inflated `PlayerView`, built `ExoPlayer`, and called `player.prepare()` on Frame 0 of the open animation. Deferred `play(item, false)` until `finishOpening()` lands (showing the video thumbnail cleanly during `TileTransition`) and deferred `player.release()` via `main.post(...)` off the closing frame (still synchronous in `onDestroy()`).
+   - Restored unconditional background-thread `still.getBitmap().prepareToDraw()` (without mipmaps) to eliminate the 7 `Slow bitmap uploads` observed during the user's real photo browsing session, and tightened default open/close durations (`325/285 ms` → `300/265 ms`).
+
+### Verification
+- On-device (`V2338A` iQOO Neo 9 CN): `0` refresh-rate drops (`intvl > 10 ms = 0`, `dPres > 11.5 ms = 0`) across all 3 grid columns on photo open and back-close (`p50=6 ms`, `p90=8 ms`, `p99=14 ms`, `0` missed VSyncs, `0` slow bitmap uploads), and `p50=7 ms`, `p90=8 ms`, `p95=8 ms` on swipe-down close.
+- `cargo test --locked`: 29 passed, 0 failed; `cargo clippy --all-targets -- -D warnings`: 0 warnings.
+- `./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest`: BUILD SUCCESSFUL (62 JVM unit tests pass; 0 code/manifest/resource lint warnings).
+
+
 
 
 

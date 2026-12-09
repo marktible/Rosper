@@ -160,7 +160,7 @@ final class Viewer {
   private volatile boolean paused;
   private boolean lifecyclePaused, dialogPaused;
   private boolean embedded, motionPlaying, resumePlayer, animationFinished;
-  private boolean pendingMotionProbe, pendingRawCaption;
+  private boolean pendingMotionProbe, pendingRawCaption, pendingVideoPlay;
   private CachedEntry pendingMotionEntry;
   private ExoPlayer player;
   private final Player.Listener playerListener =
@@ -573,7 +573,18 @@ final class Viewer {
   void finishOpening() {
     if (!opening) return;
     opening = false;
-    if (firstVideoFrame) revealVideoFrame();
+    if (pendingVideoPlay) {
+      pendingVideoPlay = false;
+      int token = generation;
+      main.post(
+          () -> {
+            if (!closed && !closing && token == generation && item().video()) {
+              play(item(), false);
+            }
+          });
+    } else if (firstVideoFrame) {
+      revealVideoFrame();
+    }
     if (drawable != null && image.getParent() == stage) {
       image.upgrade(drawable);
       startImageAnimation();
@@ -1213,7 +1224,7 @@ final class Viewer {
       Runnable finished,
       Runnable canceled,
       Runnable onStartClosing) {
-    int duration = a.settings.duration(325);
+    int duration = a.settings.duration(300);
     if (duration == 0 || !(tile.getDrawable() instanceof BitmapDrawable source)) {
       tile.setVisibility(View.VISIBLE);
       finished.run();
@@ -1221,8 +1232,12 @@ final class Viewer {
     }
     transitionTile = tile;
     Bitmap bitmap = source.getBitmap();
-    if (!item().video()) image.display(new BitmapDrawable(a.getResources(), bitmap), true);
-    else if (video != null) showVideoPoster(bitmap);
+    if (!item().video() || pendingVideoPlay) {
+      if (image.getParent() != stage) stage.addView(image, -1, -1);
+      image.display(new BitmapDrawable(a.getResources(), bitmap), true);
+    } else if (video != null) {
+      showVideoPoster(bitmap);
+    }
     TileTransition active =
         new TileTransition(
             view,
@@ -1358,7 +1373,7 @@ final class Viewer {
     }
     cancelOpenFinishAnim(true);
     boolean zoomed = videoZoom != null ? videoZoom.isZoomed() : image.isZoomed();
-    int duration = a.settings.duration(zoomed ? 330 : 285);
+    int duration = a.settings.duration(zoomed ? 310 : 265);
     if (duration == 0) {
       finished.run();
       return;
@@ -1888,7 +1903,14 @@ final class Viewer {
     if (headerChanged && showChrome) animateHeaderCrossfade();
     controls();
     if (item.video()) {
-      play(item, false);
+      if (opening) {
+        pendingVideoPlay = true;
+        if (image.getParent() != stage) stage.addView(image, -1, -1);
+        Bitmap preview = previewFor(item);
+        if (preview != null) image.display(new BitmapDrawable(a.getResources(), preview), true);
+      } else {
+        play(item, false);
+      }
       return;
     }
     pendingSeekMs = -1L;
@@ -2001,7 +2023,7 @@ final class Viewer {
             }
             if (d instanceof BitmapDrawable still) {
               Images.applyHdrCap(still.getBitmap(), hdrModeSnapshot, hdrCapSnapshot);
-              if (!opening) still.getBitmap().prepareToDraw();
+              still.getBitmap().prepareToDraw();
             }
             Images.Session ready = decoder;
             Drawable result = d;
@@ -2487,9 +2509,14 @@ final class Viewer {
   private void releasePlayer() {
     detachVideo();
     if (player != null) {
-      player.removeListener(playerListener);
-      player.release();
+      ExoPlayer old = player;
       player = null;
+      old.removeListener(playerListener);
+      if (!a.isDestroyed()) {
+        main.post(old::release);
+      } else {
+        old.release();
+      }
     }
   }
 
@@ -2572,6 +2599,7 @@ final class Viewer {
     backPreviewing = false;
     pendingMotionProbe = false;
     pendingRawCaption = false;
+    pendingVideoPlay = false;
     pendingMotionEntry = null;
     frame = 0;
     loops = 0;

@@ -90,7 +90,7 @@ final class TileTransition extends View {
       dragMinTravel,
       dismissDragThreshold,
       flingVelocity;
-  private final int shadowSpreadOuter, shadowOffsetOuter;
+  private final int shadowSpreadOuter, shadowOffsetOuter, motionPad;
   private OneShotPreDrawListener pending;
   private boolean finished;
   private float progress;
@@ -133,6 +133,7 @@ final class TileTransition extends View {
     dismissDragThreshold = Ui.dp(context, 36);
     shadowSpreadOuter = Ui.dp(context, 7);
     shadowOffsetOuter = Ui.dp(context, 5);
+    motionPad = Ui.dp(context, 100);
     var config = ViewConfiguration.get(context);
     slop = config.getScaledTouchSlop();
     tapTimeout = ViewConfiguration.getTapTimeout();
@@ -371,6 +372,32 @@ final class TileTransition extends View {
     }
   }
 
+  private int viewportWidth() {
+    int w = viewer.getWidth();
+    return w > 0 ? w : Math.max(0, getWidth() - motionPad);
+  }
+
+  private int viewportHeight() {
+    int h = viewer.getHeight();
+    return h > 0 ? h : Math.max(0, getHeight() - motionPad);
+  }
+
+  @Override
+  protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+    int w = viewer.getWidth() > 0 ? viewer.getWidth() : MeasureSpec.getSize(widthMeasureSpec);
+    int h = viewer.getHeight() > 0 ? viewer.getHeight() : MeasureSpec.getSize(heightMeasureSpec);
+    setMeasuredDimension(w + motionPad, h + motionPad);
+  }
+
+  private void syncMotionOffset(float rawFraction) {
+    if (motionPad <= 0) return;
+    float clamped = Math.max(0f, Math.min(1f, rawFraction));
+    float linear = towardViewer ? clamped : 1f - clamped;
+    float offset = -motionPad * linear;
+    if (getTranslationX() != offset) setTranslationX(offset);
+    if (getTranslationY() != offset) setTranslationY(offset);
+  }
+
   private void applyVisualState(
       RectF drawBounds,
       RectF drawClip,
@@ -383,36 +410,20 @@ final class TileTransition extends View {
     lastDrawnClip.set(drawClip);
     lastDrawnCorner = corner;
     applyChromeAndBackdrop(backdropFactor, chromeFactor);
-    syncRenderNodeTranslation(drawBounds);
+    syncMotionOffset(progress);
     invalidate();
-  }
-
-  private void syncRenderNodeTranslation(RectF targetBounds) {
-    int w = getWidth() > 0 ? getWidth() : viewer.getWidth();
-    int h = getHeight() > 0 ? getHeight() : viewer.getHeight();
-    if (w <= 0 || h <= 0 || targetBounds.isEmpty()) return;
-    float pad = shadowSpreadOuter + 2f;
-    float tx = Math.max(0f, Math.min(w - 1f, targetBounds.left - pad));
-    float ty = Math.max(0f, Math.min(h - 1f, targetBounds.top - pad));
-    if (getTranslationX() != tx) setTranslationX(tx);
-    if (getTranslationY() != ty) setTranslationY(ty);
   }
 
   private void updateStandard(float t) {
     progress = t;
     float clamped = Math.max(0f, Math.min(1f, t));
-    float bg = initialBackdrop * (1f - (float) Math.pow(1f - clamped, 1.45f));
+    float bg =
+        towardViewer
+            ? initialBackdrop * Math.min(1f, (1f - (float) Math.pow(1f - clamped, 1.8f)) / .88f)
+            : initialBackdrop * (1f - (float) Math.pow(1f - clamped, 1.45f));
     float tools = Math.max(0f, (t - .52f) / .48f);
     float nextChrome = initialChrome * Motion.smoothstep(tools);
     applyChromeAndBackdrop(bg, nextChrome);
-    if (!start.isEmpty() && !end.isEmpty()) {
-      bounds.set(
-          mix(start.left, end.left, t) + driftX,
-          mix(start.top, end.top, t) + driftY,
-          mix(start.right, end.right, t) + driftX,
-          mix(start.bottom, end.bottom, t) + driftY);
-      syncRenderNodeTranslation(bounds);
-    }
     invalidate();
   }
 
@@ -423,7 +434,11 @@ final class TileTransition extends View {
     float ch;
     float nextP;
     if (towardViewer) {
-      bg = mix(fromBackdrop, 1f, 1f - (float) Math.pow(1f - clamped, 1.35f));
+      bg =
+          mix(
+              fromBackdrop,
+              1f,
+              Math.min(1f, (1f - (float) Math.pow(1f - clamped, 1.6f)) / .88f));
       float tools = Math.max(0f, (clamped - .38f) / .62f);
       ch = mix(fromChrome, initialChrome, Motion.smoothstep(tools));
       nextP = mix(fromProgress, 1f, clamped);
@@ -434,15 +449,6 @@ final class TileTransition extends View {
     }
     progress = Math.max(0f, Math.min(1f, nextP));
     applyChromeAndBackdrop(bg, ch);
-    RectF target = towardViewer ? end : start;
-    if (!fromBounds.isEmpty() && !target.isEmpty()) {
-      bounds.set(
-          mix(fromBounds.left, target.left, u) + driftX,
-          mix(fromBounds.top, target.top, u) + driftY,
-          mix(fromBounds.right, target.right, u) + driftX,
-          mix(fromBounds.bottom, target.bottom, u) + driftY);
-      syncRenderNodeTranslation(bounds);
-    }
     invalidate();
   }
 
@@ -527,14 +533,14 @@ final class TileTransition extends View {
             || activeClip.bottom < bounds.bottom - .5f;
     float shadowStrength =
         (float) Math.sin(Math.PI * Math.max(0f, Math.min(1f, shadowProgress))) * mediaAlpha;
-    if (shadowStrength > .02f && !needClip) {
+    if (shadowStrength > .02f && !needClip && currentBackdropFactor < .99f) {
       drawElevationShadow(canvas, corner, shadowStrength);
     }
     int saved = -1;
     if (needClip || exitMedia != null || mediaAlpha < .995f) {
       if (mediaAlpha < .995f) {
         shadowBounds.set(bounds);
-        if (!shadowBounds.intersect(0f, 0f, getWidth(), getHeight())) {
+        if (!shadowBounds.intersect(0f, 0f, viewportWidth(), viewportHeight())) {
           if (translateSave != -1) canvas.restoreToCount(translateSave);
           return;
         }
@@ -708,7 +714,7 @@ final class TileTransition extends View {
           grabCorner = lastDrawnCorner;
         }
         if (dragging && !grabBounds.isEmpty()) {
-          float travel = Math.max(dragMinTravel, getHeight() * .30f);
+          float travel = Math.max(dragMinTravel, viewportHeight() * .30f);
           float travelY = Math.max(0f, dy - slop);
           float dismissP = Math.min(1f, travelY / travel);
           float scale = 1f - .24f * dismissP;
@@ -837,8 +843,8 @@ final class TileTransition extends View {
       finish();
       return;
     }
-    int vw = getWidth() > 0 ? getWidth() : viewer.getWidth();
-    int vh = getHeight() > 0 ? getHeight() : viewer.getHeight();
+    int vw = viewportWidth();
+    int vh = viewportHeight();
     animCustom = true;
     animDurationMs = millis;
     animVx = vx;
@@ -857,8 +863,8 @@ final class TileTransition extends View {
       finish();
       return;
     }
-    int vw = getWidth() > 0 ? getWidth() : viewer.getWidth();
-    int vh = getHeight() > 0 ? getHeight() : viewer.getHeight();
+    int vw = viewportWidth();
+    int vh = viewportHeight();
     float durationSec = millis / 1000f;
     float launch = 0f;
     if (dragVelocityY != 0f) {
@@ -882,6 +888,7 @@ final class TileTransition extends View {
   private void startAnimator(int millis) {
     animStartNanos = System.nanoTime();
     animRunning = true;
+    syncMotionOffset(0f);
     ValueAnimator a = ValueAnimator.ofFloat(0f, 1f);
     a.setDuration(millis);
     a.setInterpolator(null);
@@ -920,6 +927,7 @@ final class TileTransition extends View {
       finish();
       return;
     }
+    syncMotionOffset(rawFrac);
     float durationSec = animDurationMs / 1000f;
     driftX = Motion.momentumDrift(rawFrac, animVx, durationSec, animMaxDriftX);
     driftY = Motion.momentumDrift(rawFrac, animVy, durationSec, animMaxDriftY);
