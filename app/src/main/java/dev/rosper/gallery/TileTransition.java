@@ -1,5 +1,8 @@
 package dev.rosper.gallery;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.annotation.SuppressLint;
 import android.graphics.*;
 import android.graphics.drawable.ColorDrawable;
@@ -63,8 +66,7 @@ final class TileTransition extends View {
   private RectF midFlightStartBounds;
   private float midFlightStartCorner, midFlightStartBackdrop;
   Runnable onStartClosing;
-  private final Choreographer choreographer = Choreographer.getInstance();
-  private final Choreographer.FrameCallback animFrame = this::stepAnimation;
+  private ValueAnimator anim;
   private boolean animRunning, animCustom;
   private long animStartNanos;
   private int animDurationMs;
@@ -381,7 +383,19 @@ final class TileTransition extends View {
     lastDrawnClip.set(drawClip);
     lastDrawnCorner = corner;
     applyChromeAndBackdrop(backdropFactor, chromeFactor);
+    syncRenderNodeTranslation(drawBounds);
     invalidate();
+  }
+
+  private void syncRenderNodeTranslation(RectF targetBounds) {
+    int w = getWidth() > 0 ? getWidth() : viewer.getWidth();
+    int h = getHeight() > 0 ? getHeight() : viewer.getHeight();
+    if (w <= 0 || h <= 0 || targetBounds.isEmpty()) return;
+    float pad = shadowSpreadOuter + 2f;
+    float tx = Math.max(0f, Math.min(w - 1f, targetBounds.left - pad));
+    float ty = Math.max(0f, Math.min(h - 1f, targetBounds.top - pad));
+    if (getTranslationX() != tx) setTranslationX(tx);
+    if (getTranslationY() != ty) setTranslationY(ty);
   }
 
   private void updateStandard(float t) {
@@ -391,6 +405,14 @@ final class TileTransition extends View {
     float tools = Math.max(0f, (t - .52f) / .48f);
     float nextChrome = initialChrome * Motion.smoothstep(tools);
     applyChromeAndBackdrop(bg, nextChrome);
+    if (!start.isEmpty() && !end.isEmpty()) {
+      bounds.set(
+          mix(start.left, end.left, t) + driftX,
+          mix(start.top, end.top, t) + driftY,
+          mix(start.right, end.right, t) + driftX,
+          mix(start.bottom, end.bottom, t) + driftY);
+      syncRenderNodeTranslation(bounds);
+    }
     invalidate();
   }
 
@@ -412,6 +434,15 @@ final class TileTransition extends View {
     }
     progress = Math.max(0f, Math.min(1f, nextP));
     applyChromeAndBackdrop(bg, ch);
+    RectF target = towardViewer ? end : start;
+    if (!fromBounds.isEmpty() && !target.isEmpty()) {
+      bounds.set(
+          mix(fromBounds.left, target.left, u) + driftX,
+          mix(fromBounds.top, target.top, u) + driftY,
+          mix(fromBounds.right, target.right, u) + driftX,
+          mix(fromBounds.bottom, target.bottom, u) + driftY);
+      syncRenderNodeTranslation(bounds);
+    }
     invalidate();
   }
 
@@ -481,6 +512,14 @@ final class TileTransition extends View {
 
     if (bounds.isEmpty() || mediaAlpha <= .005f) return;
 
+    float tx = getTranslationX();
+    float ty = getTranslationY();
+    int translateSave = -1;
+    if (tx != 0f || ty != 0f) {
+      translateSave = canvas.save();
+      canvas.translate(-tx, -ty);
+    }
+
     boolean needClip =
         activeClip.left > bounds.left + .5f
             || activeClip.top > bounds.top + .5f
@@ -496,6 +535,7 @@ final class TileTransition extends View {
       if (mediaAlpha < .995f) {
         shadowBounds.set(bounds);
         if (!shadowBounds.intersect(0f, 0f, getWidth(), getHeight())) {
+          if (translateSave != -1) canvas.restoreToCount(translateSave);
           return;
         }
         saved = canvas.saveLayerAlpha(shadowBounds, Math.round(255f * mediaAlpha));
@@ -537,11 +577,12 @@ final class TileTransition extends View {
       } else {
         updateShaderMatrix();
         paint.setAlpha(255);
-        if (corner >= .5f) canvas.drawRoundRect(bounds, corner, corner, paint);
-        else canvas.drawRect(bounds, paint);
+        float drawCorner = Math.max(0.01f, corner);
+        canvas.drawRoundRect(bounds, drawCorner, drawCorner, paint);
       }
     }
     if (saved != -1) canvas.restoreToCount(saved);
+    if (translateSave != -1) canvas.restoreToCount(translateSave);
   }
 
   private void drawElevationShadow(Canvas canvas, float corner, float strength) {
@@ -805,9 +846,7 @@ final class TileTransition extends View {
     animMaxDriftX = vw * .09f;
     animMaxDriftY = vh * .12f;
     animInitialSlope = 0f;
-    animStartNanos = System.nanoTime();
-    animRunning = true;
-    choreographer.postFrameCallback(animFrame);
+    startAnimator(millis);
   }
 
   private void settleStandard(boolean opening, int millis, float dragVelocityY) {
@@ -837,18 +876,47 @@ final class TileTransition extends View {
     animMaxDriftX = vw * .08f;
     animMaxDriftY = vh * .11f;
     animInitialSlope = launch;
+    startAnimator(millis);
+  }
+
+  private void startAnimator(int millis) {
     animStartNanos = System.nanoTime();
     animRunning = true;
-    choreographer.postFrameCallback(animFrame);
+    ValueAnimator a = ValueAnimator.ofFloat(0f, 1f);
+    a.setDuration(millis);
+    a.setInterpolator(null);
+    a.addUpdateListener(
+        v -> {
+          if (anim == a && animRunning) {
+            stepAnimation(System.nanoTime());
+          }
+        });
+    a.addListener(
+        new AnimatorListenerAdapter() {
+          private boolean canceled;
+
+          @Override
+          public void onAnimationCancel(Animator animation) {
+            canceled = true;
+          }
+
+          @Override
+          public void onAnimationEnd(Animator animation) {
+            if (anim != a) return;
+            anim = null;
+            animRunning = false;
+            if (!canceled) finish();
+          }
+        });
+    anim = a;
+    a.start();
   }
 
   private void stepAnimation(long frameTimeNanos) {
     if (!animRunning) return;
-    DisplayRefresh.setContentVelocity(this, 2400f);
     float elapsedMs = Math.max(0f, (frameTimeNanos - animStartNanos) * 1e-6f);
     float rawFrac = animDurationMs > 0 ? Math.min(1f, elapsedMs / animDurationMs) : 1f;
     if (rawFrac >= 1f) {
-      animRunning = false;
       finish();
       return;
     }
@@ -865,13 +933,16 @@ final class TileTransition extends View {
       float eased = Motion.EMPHASIZED.getInterpolation(rawFrac);
       updateStandard(animFrom + animDist * eased);
     }
-    choreographer.postFrameCallback(animFrame);
   }
 
   private void stopAnimator() {
-    if (!animRunning) return;
     animRunning = false;
-    choreographer.removeFrameCallback(animFrame);
+    if (anim != null) {
+      ValueAnimator a = anim;
+      anim = null;
+      a.removeAllListeners();
+      a.cancel();
+    }
   }
 
   void returnToTile() {

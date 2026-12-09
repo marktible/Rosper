@@ -2,13 +2,30 @@ package dev.rosper.gallery;
 
 import android.content.Context;
 import android.content.res.ColorStateList;
+import android.content.res.Resources;
 import android.graphics.drawable.GradientDrawable;
 import android.util.TypedValue;
 import android.view.*;
 import android.widget.*;
 import com.google.android.material.button.MaterialButton;
+import java.lang.ref.WeakReference;
 
 final class Ui {
+  private static WeakReference<Resources.Theme> cachedTheme;
+  private static int cachedBorderlessRes;
+
+  private static int selectableBorderlessRes(Context c) {
+    Resources.Theme theme = c.getTheme();
+    if (cachedTheme != null && cachedTheme.get() == theme && cachedBorderlessRes != 0) {
+      return cachedBorderlessRes;
+    }
+    TypedValue attr = new TypedValue();
+    theme.resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, attr, true);
+    cachedTheme = new WeakReference<>(theme);
+    cachedBorderlessRes = attr.resourceId;
+    return cachedBorderlessRes;
+  }
+
   static int dp(Context c, float n) {
     return Math.round(n * c.getResources().getDisplayMetrics().density);
   }
@@ -39,9 +56,7 @@ final class Ui {
     v.setImageResource(res);
     v.setContentDescription(description);
     v.setImageTintList(ColorStateList.valueOf(color));
-    TypedValue attr = new TypedValue();
-    c.getTheme().resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, attr, true);
-    v.setBackgroundResource(attr.resourceId);
+    v.setBackgroundResource(selectableBorderlessRes(c));
     v.setOnClickListener(x -> click.run());
     v.setTooltipText(description);
     return v;

@@ -66,7 +66,7 @@ final class Viewer {
   final FrameLayout view;
   private final MainActivity a;
   private Library.Stack stack;
-  private final BurstStrip burst;
+  private BurstStrip burst;
   private final ExecutorService preloader;
   private final ExecutorService detailExecutor;
   private final ThreadPoolExecutor metadata;
@@ -102,13 +102,9 @@ final class Viewer {
   private final FrameLayout stage;
   private final SwipeStage swipe;
   private final LinearLayout bar, headerLabels, bottom, actions;
-  private final MaterialButton restoreButton, trashDeleteButton, motionButton;
-  private final ImageButton favoriteButton,
-      editButton,
-      shareButton,
-      deleteButton,
-      animToggleButton,
-      moreButton;
+  private MaterialButton restoreButton, trashDeleteButton, motionButton;
+  private final ImageButton favoriteButton, editButton, shareButton, deleteButton, moreButton;
+  private ImageButton animToggleButton;
   private final ColorStateList primaryTint, inkTint;
   private final int viewerSurfaceColor, viewerInkColor, viewerMutedColor;
   private final boolean pureBlackBackdrop;
@@ -119,7 +115,6 @@ final class Viewer {
   private ImageView poster;
   private boolean dismissing,
       firstVideoFrame,
-      chromeLayered,
       swipeLayered,
       hasShownItem,
       videoMuted,
@@ -246,9 +241,17 @@ final class Viewer {
             return closing || super.dispatchTouchEvent(event);
           }
         };
+    DisplayRefresh.requestHighFrameRate(view);
     backdrop = new ColorDrawable(viewerSurfaceColor);
     view.setBackground(backdrop);
-    bar = Ui.row(a);
+    bar =
+        new LinearLayout(a) {
+          @Override
+          public boolean hasOverlappingRendering() {
+            return false;
+          }
+        };
+    bar.setGravity(Gravity.CENTER_VERTICAL);
     bar.setBackground(shade(GradientDrawable.Orientation.TOP_BOTTOM));
     bar.addView(
         Ui.icon(a, R.drawable.ic_back, "Back to library", viewerInkColor, a::returnToLibrary),
@@ -305,6 +308,53 @@ final class Viewer {
     view.addView(swipe, -1, -1);
     view.addView(bar, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
 
+    bottom =
+        new LinearLayout(a) {
+          @Override
+          public boolean hasOverlappingRendering() {
+            return false;
+          }
+        };
+    bottom.setOrientation(LinearLayout.VERTICAL);
+    bottom.setBackground(shade(GradientDrawable.Orientation.BOTTOM_TOP));
+    actions = Ui.row(a);
+    actions.setGravity(Gravity.CENTER);
+    int ink = viewerInkColor;
+    favoriteButton =
+        Ui.icon(
+            a,
+            R.drawable.ic_heart_outline,
+            "Add to favorites",
+            ink,
+            () -> {
+              a.toggleFavorite(item());
+              boolean nowFav = a.isFavorite(item());
+              if (nowFav) a.hapticConfirm(actions);
+              else a.haptic(actions, HapticFeedbackConstants.CLOCK_TICK);
+              controls();
+              animateFavoritePulse(nowFav);
+            });
+    editButton =
+        Ui.icon(
+            a,
+            R.drawable.ic_edit,
+            "Edit photo",
+            ink,
+            () -> a.openPhotoEditor(item(), currentEditableBitmap()));
+    shareButton = Ui.icon(a, R.drawable.ic_share, "Share", ink, () -> a.share(item()));
+    deleteButton =
+        Ui.icon(a, R.drawable.ic_delete, "Move to Trash", ink, () -> a.delete(stack, item()));
+    actions.addView(favoriteButton, a.dp(58), a.dp(48));
+    actions.addView(editButton, a.dp(48), a.dp(48));
+    actions.addView(shareButton, a.dp(48), a.dp(48));
+    actions.addView(deleteButton, a.dp(48), a.dp(48));
+    bottom.addView(actions, -1, dp54);
+    view.addView(bottom, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+    applyViewerBrightness(true);
+  }
+
+  private BurstStrip ensureBurst() {
+    if (burst != null) return burst;
     burst =
         new BurstStrip(
             a,
@@ -314,12 +364,16 @@ final class Viewer {
                 show(preview);
               }
             });
-    bottom = Ui.column(a);
-    bottom.setBackground(shade(GradientDrawable.Orientation.BOTTOM_TOP));
-    bottom.addView(burst.view, -1, a.dp(58));
-    actions = Ui.row(a);
-    actions.setGravity(Gravity.CENTER);
-    int ink = viewerInkColor;
+    int actionsIndex = bottom.indexOfChild(actions);
+    bottom.addView(
+        burst.view,
+        Math.max(0, actionsIndex),
+        new LinearLayout.LayoutParams(-1, a.dp(58)));
+    return burst;
+  }
+
+  private void ensureTrashButtons() {
+    if (restoreButton != null) return;
     restoreButton = Ui.button(a, "Restore", () -> a.restore(item()));
     trashDeleteButton = Ui.button(a, "Delete permanently", () -> a.delete(stack, item()));
     int errorColor = MaterialColors.getColor(a, androidx.appcompat.R.attr.colorError, 0xFFB3261E);
@@ -335,23 +389,29 @@ final class Viewer {
     trashDeleteButton.setStrokeWidth(Math.max(1, a.dp(1)));
     LinearLayout.LayoutParams trashDeleteParams = new LinearLayout.LayoutParams(-2, -2);
     trashDeleteParams.setMarginStart(dp10);
-    favoriteButton =
+    actions.addView(restoreButton, 0);
+    actions.addView(trashDeleteButton, 1, trashDeleteParams);
+  }
+
+  private ImageButton ensureAnimToggleButton() {
+    if (animToggleButton != null) return animToggleButton;
+    animToggleButton =
         Ui.icon(
             a,
-            R.drawable.ic_heart_outline,
-            "Add to favorites",
-            ink,
-            () -> {
-              a.toggleFavorite(item());
-              boolean nowFav = a.isFavorite(item());
-              if (nowFav) a.hapticConfirm(actions);
-              else a.haptic(actions, HapticFeedbackConstants.CLOCK_TICK);
-              controls();
-              animateFavoritePulse(nowFav);
-            });
-    animToggleButton =
-        Ui.icon(a, R.drawable.ic_video_pause, "Pause animation", ink, this::toggleImageAnimation);
-    animToggleButton.setVisibility(View.GONE);
+            R.drawable.ic_video_pause,
+            "Pause animation",
+            viewerInkColor,
+            this::toggleImageAnimation);
+    int insertIndex = actions.indexOfChild(editButton) + 1;
+    actions.addView(
+        animToggleButton,
+        Math.max(0, insertIndex),
+        new LinearLayout.LayoutParams(a.dp(48), a.dp(48)));
+    return animToggleButton;
+  }
+
+  private MaterialButton ensureMotionButton() {
+    if (motionButton != null) return motionButton;
     motionButton =
         Ui.button(
             a,
@@ -363,27 +423,9 @@ final class Viewer {
                     stack.motion() == null ? item() : stack.motion(),
                     embedded && stack.motion() == null);
             });
-    editButton =
-        Ui.icon(
-            a,
-            R.drawable.ic_edit,
-            "Edit photo",
-            ink,
-            () -> a.openPhotoEditor(item(), currentEditableBitmap()));
-    shareButton = Ui.icon(a, R.drawable.ic_share, "Share", ink, () -> a.share(item()));
-    deleteButton =
-        Ui.icon(a, R.drawable.ic_delete, "Move to Trash", ink, () -> a.delete(stack, item()));
-    actions.addView(restoreButton);
-    actions.addView(trashDeleteButton, trashDeleteParams);
-    actions.addView(favoriteButton, a.dp(58), a.dp(48));
-    actions.addView(editButton, a.dp(48), a.dp(48));
-    actions.addView(animToggleButton, a.dp(48), a.dp(48));
-    actions.addView(motionButton);
-    actions.addView(shareButton, a.dp(48), a.dp(48));
-    actions.addView(deleteButton, a.dp(48), a.dp(48));
-    bottom.addView(actions, -1, dp54);
-    view.addView(bottom, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
-    applyViewerBrightness(true);
+    int insertIndex = actions.indexOfChild(shareButton);
+    actions.addView(motionButton, Math.max(0, insertIndex));
+    return motionButton;
   }
 
   boolean usesDarkBars() {
@@ -402,24 +444,13 @@ final class Viewer {
 
   private GradientDrawable shade(GradientDrawable.Orientation direction) {
     int surface = viewerSurfaceColor;
-    var shade = new GradientDrawable();
-    shade.setOrientation(direction);
-    shade.setColors(new int[] {surface, surface, surface & 0x00ffffff}, new float[] {0f, .55f, 1f});
-    return shade;
+    return new GradientDrawable(direction, new int[] {surface, surface & 0x00ffffff});
   }
 
   void insets(androidx.core.graphics.Insets insets) {
     safeArea = insets;
     bar.setPadding(insets.left + a.dp(4), insets.top + a.dp(4), insets.right + a.dp(6), dp10);
     bottom.setPadding(insets.left, a.dp(4), insets.right, insets.bottom);
-  }
-
-  private void setChromeHardwareLayer(boolean enabled) {
-    if (chromeLayered == enabled) return;
-    chromeLayered = enabled;
-    int layer = enabled ? View.LAYER_TYPE_HARDWARE : View.LAYER_TYPE_NONE;
-    bar.setLayerType(layer, null);
-    bottom.setLayerType(layer, null);
   }
 
   private void setSwipeHardwareLayer(boolean enabled) {
@@ -433,7 +464,6 @@ final class Viewer {
     showChrome = !showChrome;
     a.viewerChrome(showChrome);
     if (showChrome && playback != null && video != null && player != null) playback.show();
-    setChromeHardwareLayer(false);
     animateChrome(bar, -1);
     animateChrome(bottom, 1);
   }
@@ -452,7 +482,6 @@ final class Viewer {
     }
     controls
         .animate()
-        .withLayer()
         .alpha(alpha)
         .translationY(translation)
         .setInterpolator(showChrome ? Motion.EMPHASIZED_DECELERATE : Motion.EMPHASIZED_ACCELERATE)
@@ -520,18 +549,14 @@ final class Viewer {
     boolean active = progress > 0f;
     if (dismissing != active) {
       dismissing = active;
-      a.showLibraryBehindViewer(dismissing);
       if (dismissing) {
         bar.animate().cancel();
         bottom.animate().cancel();
-        if (showChrome) {
-          setChromeHardwareLayer(true);
-        } else {
+        if (!showChrome) {
           hideChrome(bar);
           hideChrome(bottom);
         }
       } else {
-        setChromeHardwareLayer(false);
         if (showChrome) {
           bar.setVisibility(View.VISIBLE);
           bottom.setVisibility(View.VISIBLE);
@@ -548,11 +573,7 @@ final class Viewer {
   void finishOpening() {
     if (!opening) return;
     opening = false;
-    applyWindowHdr();
     if (firstVideoFrame) revealVideoFrame();
-    if (drawable instanceof BitmapDrawable still) {
-      still.getBitmap().prepareToDraw();
-    }
     if (drawable != null && image.getParent() == stage) {
       image.upgrade(drawable);
       startImageAnimation();
@@ -562,13 +583,20 @@ final class Viewer {
       if (!a.inTrash()) caption.setText(a.getString(R.string.embedded_raw_preview));
     }
     if (isAnimatedImage() || embedded) controls();
-    if (pendingMotionProbe) {
-      pendingMotionProbe = false;
-      CachedEntry entry = pendingMotionEntry;
-      pendingMotionEntry = null;
-      probeMotionPhoto(item(), generation, entry);
-    }
-    warmNeighbors();
+    int token = generation;
+    boolean probe = pendingMotionProbe;
+    CachedEntry entry = pendingMotionEntry;
+    pendingMotionProbe = false;
+    pendingMotionEntry = null;
+    main.post(
+        () -> {
+          if (closed || closing) return;
+          applyWindowHdr();
+          if (token == generation && probe) {
+            probeMotionPhoto(item(), token, entry);
+          }
+          warmNeighbors();
+        });
   }
 
   void previewBack(float progress) {
@@ -580,10 +608,8 @@ final class Viewer {
     float clamped = Math.max(0f, Math.min(1f, progress));
     if (!backPreviewing) {
       backPreviewing = true;
-      a.showLibraryBehindViewer(true);
       bar.animate().cancel();
       bottom.animate().cancel();
-      if (showChrome) setChromeHardwareLayer(true);
     }
     float scale = 1f - .12f * clamped;
     stage.setScaleX(scale);
@@ -609,8 +635,6 @@ final class Viewer {
     float startChrome = bar.getAlpha();
     float endChrome = showChrome ? 1f : 0f;
     if (dur == 0) {
-      setChromeHardwareLayer(false);
-      a.showLibraryBehindViewer(false);
       stage.setScaleX(1f);
       stage.setScaleY(1f);
       backdrop.setAlpha(255);
@@ -635,8 +659,6 @@ final class Viewer {
           public void onAnimationEnd(Animator animation) {
             if (backCancelAnim != anim) return;
             backCancelAnim = null;
-            setChromeHardwareLayer(false);
-            if (!closing && !closed && !dismissing) a.showLibraryBehindViewer(false);
           }
         });
     backCancelAnim = anim;
@@ -934,7 +956,8 @@ final class Viewer {
         currentItem = item();
         leftItem = adjacentItem(-1);
         rightItem = adjacentItem(1);
-        burst.show(stack.members(), member);
+        if (stack.members().size() > 1) ensureBurst().show(stack.members(), member);
+        else if (burst != null) burst.show(stack.members(), member);
         caption.setText(captionFor(item()));
         controls();
         swipe.invalidatePreview();
@@ -956,14 +979,12 @@ final class Viewer {
     if (transition != null) {
       transition.cancel();
       transition = null;
-      setChromeHardwareLayer(false);
     }
     cancelOpenFinishAnim(true);
     if (exit != null) {
       exit.removeAllListeners();
       exit.cancel();
       exit = null;
-      setChromeHardwareLayer(false);
       setSwipeHardwareLayer(false);
     }
     swipe.stopMotion();
@@ -979,19 +1000,16 @@ final class Viewer {
     bottom.animate().cancel();
     int duration = a.settings.duration(160);
     if (duration == 0) {
-      setChromeHardwareLayer(false);
       setSwipeHardwareLayer(false);
       onClosed.run();
       return;
     }
-    a.showLibraryBehindViewer(true);
     boolean videoSurface =
         video != null
             && video.getVisibility() == View.VISIBLE
             && video.getVideoSurfaceView() instanceof SurfaceView;
     float background = backdrop.getAlpha() / 255f;
     float chrome = bar.getVisibility() == View.VISIBLE ? bar.getAlpha() : 0f;
-    if (chrome > 0f) setChromeHardwareLayer(true);
     if (!videoSurface) setSwipeHardwareLayer(true);
     exit = ValueAnimator.ofFloat(0f, 1f);
     exit.setDuration(duration);
@@ -1013,14 +1031,12 @@ final class Viewer {
           @Override
           public void onAnimationCancel(Animator animation) {
             canceled = true;
-            setChromeHardwareLayer(false);
             setSwipeHardwareLayer(false);
           }
 
           @Override
           public void onAnimationEnd(Animator animation) {
             exit = null;
-            setChromeHardwareLayer(false);
             setSwipeHardwareLayer(false);
             if (!canceled) onClosed.run();
           }
@@ -1128,7 +1144,6 @@ final class Viewer {
                   }
                 }
                 if (!closed && b != null && b.getAllocationByteCount() <= maxNearbyEntryBytes()) {
-                  b.setHasMipMap(true);
                   Images.applyHdrCap(b, hdrModeSnapshot, hdrCapSnapshot);
                   boolean hasGainmap = Build.VERSION.SDK_INT >= 34 && b.hasGainmap();
                   b.prepareToDraw();
@@ -1208,7 +1223,6 @@ final class Viewer {
     Bitmap bitmap = source.getBitmap();
     if (!item().video()) image.display(new BitmapDrawable(a.getResources(), bitmap), true);
     else if (video != null) showVideoPoster(bitmap);
-    if (showChrome) setChromeHardwareLayer(true);
     TileTransition active =
         new TileTransition(
             view,
@@ -1224,7 +1238,6 @@ final class Viewer {
               float tapX = transition != null ? transition.lastTapX() : 0f;
               float tapY = transition != null ? transition.lastTapY() : 0f;
               transition = null;
-              setChromeHardwareLayer(false);
               if (arrived) {
                 finished.run();
                 if (tapTime > 0L) {
@@ -1274,12 +1287,10 @@ final class Viewer {
     if (dur == 0) {
       backdrop.setAlpha(255);
       transitionChrome(targetChrome);
-      setChromeHardwareLayer(false);
       restorePendingTile();
       finished.run();
       return;
     }
-    if (showChrome) setChromeHardwareLayer(true);
     ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
     anim.setDuration(dur);
     anim.setInterpolator(Motion.EMPHASIZED_DECELERATE);
@@ -1302,7 +1313,6 @@ final class Viewer {
           public void onAnimationEnd(Animator animation) {
             if (openFinishAnim != anim) return;
             openFinishAnim = null;
-            setChromeHardwareLayer(false);
             restorePendingTile();
             if (!canceled && !closed && !closing) finished.run();
           }
@@ -1327,7 +1337,6 @@ final class Viewer {
       openFinishAnim = null;
       anim.removeAllListeners();
       anim.cancel();
-      setChromeHardwareLayer(false);
     }
     if (restoreTile) restorePendingTile();
     else {
@@ -1351,7 +1360,6 @@ final class Viewer {
     boolean zoomed = videoZoom != null ? videoZoom.isZoomed() : image.isZoomed();
     int duration = a.settings.duration(zoomed ? 330 : 285);
     if (duration == 0) {
-      setChromeHardwareLayer(false);
       finished.run();
       return;
     }
@@ -1364,7 +1372,6 @@ final class Viewer {
       exit.removeAllListeners();
       exit.cancel();
       exit = null;
-      setChromeHardwareLayer(false);
       setSwipeHardwareLayer(false);
     }
     detailRequest++;
@@ -1542,7 +1549,6 @@ final class Viewer {
         && tile.getLocalVisibleRect(new Rect())
         && !swipe.isPaging()
         && !bounds.isEmpty()) {
-      if (chrome > 0f) setChromeHardwareLayer(true);
       transition =
           new TileTransition(
               view,
@@ -1555,7 +1561,6 @@ final class Viewer {
               this::transitionChrome,
               arrived -> {
                 transition = null;
-                setChromeHardwareLayer(false);
                 finished.run();
               });
       if (bitmapOnly) {
@@ -1573,7 +1578,6 @@ final class Viewer {
     if (closed) return;
     int duration = a.settings.duration(230);
     if (duration == 0) {
-      setChromeHardwareLayer(false);
       setSwipeHardwareLayer(false);
       finished.run();
       return;
@@ -1586,7 +1590,6 @@ final class Viewer {
     float travelX = fromDismiss ? Math.max(-dp46, Math.min(dp46, velocityX * .020f)) : 0f;
     float travelY = fromDismiss ? dp54 + Math.min(dp46, Math.max(0f, velocityY) * .024f) : dp18;
     float dragX = stage.getTranslationX(), dragY = stage.getTranslationY();
-    if (chrome > 0f) setChromeHardwareLayer(true);
     if (!videoSurface) setSwipeHardwareLayer(true);
     exit = ValueAnimator.ofFloat(0f, 1f);
     exit.setDuration(duration);
@@ -1612,14 +1615,12 @@ final class Viewer {
           @Override
           public void onAnimationCancel(Animator animation) {
             canceled = true;
-            setChromeHardwareLayer(false);
             setSwipeHardwareLayer(false);
           }
 
           @Override
           public void onAnimationEnd(Animator animation) {
             exit = null;
-            setChromeHardwareLayer(false);
             setSwipeHardwareLayer(false);
             if (!canceled) finished.run();
           }
@@ -1872,7 +1873,8 @@ final class Viewer {
     reset(!item.video(), item, nextLeft, nextRight);
     int token = generation;
     if (!opening) warmNeighbors();
-    burst.show(stack.members(), member);
+    if (stack.members().size() > 1) ensureBurst().show(stack.members(), member);
+    else if (burst != null) burst.show(stack.members(), member);
     String nextName = item.name();
     String nextCaption = captionFor(item);
     boolean headerChanged =
@@ -1998,7 +2000,6 @@ final class Viewer {
               return;
             }
             if (d instanceof BitmapDrawable still) {
-              still.getBitmap().setHasMipMap(true);
               Images.applyHdrCap(still.getBitmap(), hdrModeSnapshot, hdrCapSnapshot);
               if (!opening) still.getBitmap().prepareToDraw();
             }
@@ -2235,17 +2236,24 @@ final class Viewer {
 
   private void controls() {
     boolean trash = a.inTrash();
-    restoreButton.setVisibility(trash ? View.VISIBLE : View.GONE);
-    trashDeleteButton.setVisibility(trash ? View.VISIBLE : View.GONE);
+    if (trash) {
+      ensureTrashButtons();
+      restoreButton.setVisibility(View.VISIBLE);
+      trashDeleteButton.setVisibility(View.VISIBLE);
+    } else if (restoreButton != null) {
+      restoreButton.setVisibility(View.GONE);
+      trashDeleteButton.setVisibility(View.GONE);
+    }
     favoriteButton.setVisibility(trash ? View.GONE : View.VISIBLE);
     shareButton.setVisibility(trash ? View.GONE : View.VISIBLE);
     deleteButton.setVisibility(trash ? View.GONE : View.VISIBLE);
     boolean animated = isAnimatedImage();
     boolean editablePhoto = !trash && !item().video() && !motionPlaying && !animated;
     editButton.setVisibility(editablePhoto ? View.VISIBLE : View.GONE);
-    animToggleButton.setVisibility(animated ? View.VISIBLE : View.GONE);
     if (animated) {
-      animToggleButton.setImageResource(
+      ImageButton animBtn = ensureAnimToggleButton();
+      animBtn.setVisibility(View.VISIBLE);
+      animBtn.setImageResource(
           userPausedAnimation || animationFinished
               ? R.drawable.ic_video_play
               : R.drawable.ic_video_pause);
@@ -2253,11 +2261,13 @@ final class Viewer {
           animationFinished
               ? "Replay animation"
               : userPausedAnimation ? "Play animation" : "Pause animation";
-      animToggleButton.setContentDescription(animDesc);
-      animToggleButton.setTooltipText(animDesc);
+      animBtn.setContentDescription(animDesc);
+      animBtn.setTooltipText(animDesc);
+    } else if (animToggleButton != null) {
+      animToggleButton.setVisibility(View.GONE);
     }
     if (trash) {
-      motionButton.setVisibility(View.GONE);
+      if (motionButton != null) motionButton.setVisibility(View.GONE);
       return;
     }
     boolean fav = a.isFavorite(item());
@@ -2267,8 +2277,13 @@ final class Viewer {
     favoriteButton.setTooltipText(favDescription);
     favoriteButton.setImageTintList(fav ? primaryTint : inkTint);
     boolean hasMotion = embedded || stack.motion() != null;
-    motionButton.setVisibility(hasMotion ? View.VISIBLE : View.GONE);
-    if (hasMotion) motionButton.setText(motionPlaying ? "Show photo" : "Play live");
+    if (hasMotion) {
+      MaterialButton motionBtn = ensureMotionButton();
+      motionBtn.setVisibility(View.VISIBLE);
+      motionBtn.setText(motionPlaying ? "Show photo" : "Play live");
+    } else if (motionButton != null) {
+      motionButton.setVisibility(View.GONE);
+    }
     String deleteDescription = a.canMoveToTrash(item()) ? "Move to Trash" : "Delete permanently";
     deleteButton.setContentDescription(deleteDescription);
     deleteButton.setTooltipText(deleteDescription);
@@ -2616,7 +2631,7 @@ final class Viewer {
     dismissActiveDialog();
     cancelBackRestoreAnim();
     cancelOpenFinishAnim(restoreTile);
-    burst.cancelPending();
+    if (burst != null) burst.cancelPending();
     main.removeCallbacksAndMessages(null);
     if (restoreBrightness) applyViewerBrightness(false);
     stage.animate().cancel();
@@ -2632,7 +2647,6 @@ final class Viewer {
     transitionTile = null;
     favoriteButton.animate().cancel();
     headerLabels.animate().cancel();
-    setChromeHardwareLayer(false);
     setSwipeHardwareLayer(false);
     reset(false, null, null, null);
     releasePlayer();

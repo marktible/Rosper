@@ -234,6 +234,34 @@ Audited all 6 prior commits (`50e45d7..HEAD`) line-by-line for concurrency hazar
 - `cargo test --locked`: 29 passed, 0 failed; `cargo clippy --all-targets -- -D warnings`: 0 warnings.
 - `./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest`: BUILD SUCCESSFUL (60 JVM unit tests pass; 0 code/manifest/resource lint warnings).
 
+---
+
+## Cycle 12 — Empirical iQOO Neo 9 CN (`OriginOS 7`, Android 17 / API 37) Open/Close Frametime Profiling & 120 Hz Lock
+
+### What changed & why (backed by live `adb dumpsys gfxinfo framestats` & `dumpsys display`)
+1. **Eliminated OriginOS 7 72 Hz / 90 Hz refresh-rate drops during photo open & swipe-down close** ([DisplayRefresh.java](app/src/main/java/dev/rosper/gallery/DisplayRefresh.java), [DisplayRefreshTest.java](app/src/test/java/dev/rosper/gallery/DisplayRefreshTest.java), [TileTransition.java](app/src/main/java/dev/rosper/gallery/TileTransition.java), [SwipeStage.java](app/src/main/java/dev/rosper/gallery/SwipeStage.java), [PhotoEditor.java](app/src/main/java/dev/rosper/gallery/PhotoEditor.java), [Viewer.java](app/src/main/java/dev/rosper/gallery/Viewer.java)):
+   - `dumpsys display` on `V2338A` (iQOO Neo 9 CN, OriginOS 7 / Android 17) revealed `FrameRateCategoryRate {normal=60.0, high=90.0}` (capping `REQUESTED_FRAME_RATE_CATEGORY_HIGH` at 90 Hz) and two separate mode groups (`modeId=1` @ `120 Hz` with seamless `alternativeRefreshRates=[60, 72, 90]`, vs `modeId=2` @ `144 Hz` with `allowGroupSwitching=false`).
+   - Added `pickSeamlessPeakRefreshRate()` and `pickSeamlessPreferredMode()` in `DisplayRefresh` to stay within the active seamless mode group (`120.00001 Hz`), updated `requestHighFrameRate(View)` on API 35+ to pass the explicit numeric `targetHz` instead of `CATEGORY_HIGH`, and removed `setFrameContentVelocity()` calls.
+   - Live `framestats` proved OriginOS 7's `RefreshRateAdjuster` dropped swipe-down close to 72 Hz (`13.93 ms`) exactly 4 frames after `ACTION_UP` because `TileTransition` sat stationary at `(0, 0)` while moving the photo solely inside `onDraw(Canvas)` (with chrome already at alpha 0). Syncing `TileTransition`'s `RenderNode` `translationX`/`translationY` with the moving photo bounds (compensating with `canvas.translate(-tx, -ty)` in `onDraw`) and driving `TileTransition` / `SwipeStage` settle loops via `ValueAnimator` (with nanosecond elapsed time) restored 120 Hz (`8.35 ms`) throughout swipe-down close and the end of photo open.
+2. **Removed Frame-0 FBO & `library` visibility stalls on open and close** ([MainActivity.java](app/src/main/java/dev/rosper/gallery/MainActivity.java), [Viewer.java](app/src/main/java/dev/rosper/gallery/Viewer.java)):
+   - **Removed / reverted from Cycle 9**: `MainActivity.setLibraryHardwareLayer(true)` allocated a 1260×2800 (14 MB) offscreen FBO on Frame 0 of every open and close (immediately invalidated when `tile.setVisibility(INVISIBLE)` ran), and toggling `library` `INVISIBLE → VISIBLE` on swipe-down/back-close triggered a full-subtree `Draw` stall (`9.5–18.4 ms`) and `GPU` stall (`8.6–14.0 ms`). Removed `setLibraryHardwareLayer`, kept `library` `VISIBLE` behind the opaque `viewer` (preserving `IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS`), and replaced `Viewer.setChromeHardwareLayer` with `hasOverlappingRendering() == false` on `bar` and `bottom` (zero offscreen FBOs).
+   - **Removed / reverted from Cycle 9**: removed `setHasMipMap(true)` on full-res viewer bitmaps in `Viewer` (avoiding expensive Adreno `glGenerateMipmap` stalls on 4K textures).
+3. **Eliminated 17–25 ms Frame-0 UI construction stall & mid/end-of-open hitches** ([Viewer.java](app/src/main/java/dev/rosper/gallery/Viewer.java), [Ui.java](app/src/main/java/dev/rosper/gallery/Ui.java), [TileTransition.java](app/src/main/java/dev/rosper/gallery/TileTransition.java), [MainActivity.java](app/src/main/java/dev/rosper/gallery/MainActivity.java)):
+   - Lazily created `Viewer` secondary controls (`BurstStrip`, Trash `Restore`/`Delete permanently` `MaterialButton`s, live-photo `motionButton`, and `animToggleButton`) only when needed and cached `selectableItemBackgroundBorderless` per `Resources.Theme` in `Ui`, eliminating all Frame-0 `WaitV` (`25.06 ms → 0.00 ms`, `0` missed VSyncs across all scenarios).
+   - Deferred non-visual `finishOpening()` work (`applyWindowHdr()`, `probeMotionPhoto()`, `warmNeighbors()`, `viewerChrome(true)`) off Choreographer's final transition frame, kept `drawRoundRect` consistent (`corner >= 0.01f`) throughout `TileTransition` to prevent mid-animation Skia shader switches, and simplified `Viewer.shade()` to a fast 2-stop linear gradient.
+
+### Measured On-Device Impact (`V2338A` iQOO Neo 9 CN, `dumpsys gfxinfo framestats`)
+- **Open Photo 1**: `Frame 0` `70.39 ms` (`WaitV=25.06 ms`, `p99=69 ms`) → warm `max=14.16 ms` (`WaitV=0.00 ms`, `p50=6 ms`, `p90=8 ms`, `p95=8 ms`, `p99=14 ms`, `0` frames below 120 Hz).
+- **Swipe-Down Close**: `Frame 0` `41.82 ms` (`Draw=18.37 ms`, `GPU=13.86 ms`), `Frame 1` `35.49 ms`, `19/22` post-release frames stuck at 72 Hz (`13.92 ms`) → `0.00%` jank (`Frame 0=12.48 ms`, `Draw=0.13 ms`, `GPU=3.58 ms`, `Frame 1=6.64 ms`, `p50=6 ms`, `p90=7 ms`, `p95=8 ms`, `p99=12 ms`, locked at 120 Hz).
+- **Open Photo 2**: `Frame 0` `41.99 ms` (`WaitV=25.06 ms`), end frames `dPres=13.9–16.7 ms` (60–72 Hz), final frame `11.91 ms` → `p50=6 ms`, `p90=7 ms`, `p95=9 ms`, `p99=17 ms`, `0` missed VSyncs, `100%` 120 Hz (`dPres=8.4 ms`), final frame `6.76 ms`.
+- **Back Close Photo 2**: `Frame 0` `19.83 ms` (`Draw=9.48 ms`), `Frame 1` `14.00 ms` → **`0.00%` jank** (`0/35`, `Draw=0.29 ms`, `Frame 1=7.66 ms`, `p50=6 ms`, `p90=7 ms`, `p95=8 ms`, `p99=12 ms`, `100%` 120 Hz).
+- **Parallel Open → Mid-Open Swipe-Down**: `Frame 0` `36.12 ms` (`p99=36 ms`) → `Frame 0=13.78 ms`, `Frame 1=7.55 ms`, `p50=6 ms`, `p90=9 ms`, `p95=10 ms`, `p99=13 ms`, `0` missed VSyncs, `100%` 120 Hz.
+
+### Verification
+- `cargo test --locked`: 29 passed, 0 failed; `cargo clippy --all-targets -- -D warnings`: 0 warnings.
+- `./gradlew testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest`: BUILD SUCCESSFUL (62 JVM unit tests pass, including new seamless mode tests in `DisplayRefreshTest`; 0 code/manifest/resource lint warnings).
+
+
 
 
 

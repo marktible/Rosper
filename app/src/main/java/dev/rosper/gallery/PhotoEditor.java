@@ -1648,7 +1648,6 @@ final class PhotoEditor {
 
       invalidate();
       if (anyActive) {
-        DisplayRefresh.setContentVelocity(this, 2000f);
         scheduleAnim();
       }
     }

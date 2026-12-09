@@ -164,7 +164,7 @@ public final class MainActivity extends AppCompatActivity {
   private android.animation.ValueAnimator albumMotion, standaloneMotion;
   private OneShotPreDrawListener albumPreDraw, standalonePreDraw;
   private Destination standaloneDest;
-  private boolean albumLayerActive, selectionBarLayerActive, libraryLayerActive;
+  private boolean albumLayerActive, selectionBarLayerActive;
   private float albumProgress, standaloneProgress, standaloneBackStart = 1f;
   private List<Library.Stack> stacks = List.of();
   private List<Library.Stack> trashed = List.of();
@@ -403,19 +403,6 @@ public final class MainActivity extends AppCompatActivity {
     if (viewer != null) bars(!shown);
   }
 
-  void showLibraryBehindViewer(boolean show) {
-    if (viewer != null) {
-      setLibraryHardwareLayer(show);
-      library.setVisibility(show ? View.VISIBLE : View.INVISIBLE);
-    }
-  }
-
-  private void setLibraryHardwareLayer(boolean active) {
-    if (libraryLayerActive == active || library == null) return;
-    libraryLayerActive = active;
-    library.setLayerType(active ? View.LAYER_TYPE_HARDWARE : View.LAYER_TYPE_NONE, null);
-  }
-
   private void buildLibrary() {
     tilePool = new RecyclerView.RecycledViewPool();
     tilePool.setMaxRecycledViews(0, 12);
@@ -424,14 +411,7 @@ public final class MainActivity extends AppCompatActivity {
     albumFolderShift = dp(32);
     standalonePagerShift = dp(24);
     standalonePageShift = dp(48);
-    library =
-        new FrameLayout(this) {
-          @Override
-          public boolean dispatchTouchEvent(MotionEvent ev) {
-            if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) setLibraryHardwareLayer(false);
-            return super.dispatchTouchEvent(ev);
-          }
-        };
+    library = new FrameLayout(this);
     library.setFocusableInTouchMode(true);
     root.addView(library, -1, -1);
     homeContainer = Ui.column(this);
@@ -1115,7 +1095,6 @@ public final class MainActivity extends AppCompatActivity {
   private void finishAlbum(boolean inside) {
     cancelAlbumPreDraw();
     setAlbumHardwareLayer(false);
-    setLibraryHardwareLayer(false);
     setAlbumProgress(inside ? 1f : 0f);
     pages.get(Destination.ALBUMS).content.setVisibility(inside ? View.INVISIBLE : View.VISIBLE);
     albumFolder.view.setVisibility(inside ? View.VISIBLE : View.INVISIBLE);
@@ -3205,12 +3184,6 @@ public final class MainActivity extends AppCompatActivity {
     }
     search.finishEditing();
     library.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-    if (tile != null) {
-      setLibraryHardwareLayer(true);
-    } else if (closingViewers.isEmpty()) {
-      setLibraryHardwareLayer(false);
-      library.setVisibility(View.INVISIBLE);
-    }
     viewer = new Viewer(this, s, index, tile != null);
     if (seekMs > 0L || playWhenReady != null) {
       viewer.restoreVideoState(
@@ -3231,12 +3204,16 @@ public final class MainActivity extends AppCompatActivity {
           catchBackdrop,
           () -> {
             if (viewer == opened) {
-              if (closingViewers.isEmpty()) {
-                setLibraryHardwareLayer(false);
-                library.setVisibility(View.INVISIBLE);
-              }
               opened.finishOpening();
-              viewerChrome(true);
+              main.post(
+                  () -> {
+                    if (viewer == opened
+                        && !opened.isOpening()
+                        && !opened.isDismissing()
+                        && closingViewers.isEmpty()) {
+                      viewerChrome(true);
+                    }
+                  });
             }
           },
           () -> {
@@ -3276,7 +3253,6 @@ public final class MainActivity extends AppCompatActivity {
     viewer = null;
     closingViewers.add(target);
     target.beginPassThrough();
-    setLibraryHardwareLayer(true);
     library.setVisibility(View.VISIBLE);
     library.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
     applyLibraryWindowHdr();
@@ -3290,15 +3266,11 @@ public final class MainActivity extends AppCompatActivity {
     old.close(noActiveViewer, restoreTile);
     root.removeView(old.view);
     if (noActiveViewer) {
-      setLibraryHardwareLayer(false);
       applyLibraryWindowHdr();
       library.setVisibility(View.VISIBLE);
       library.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
       bars(false);
       flushPendingFavoritesRefresh();
-    } else if (!viewer.isOpening() && !viewer.isDismissing() && closingViewers.isEmpty()) {
-      setLibraryHardwareLayer(false);
-      library.setVisibility(View.INVISIBLE);
     }
   }
 
@@ -3308,7 +3280,6 @@ public final class MainActivity extends AppCompatActivity {
     viewer = null;
     old.close();
     root.removeView(old.view);
-    setLibraryHardwareLayer(false);
     applyLibraryWindowHdr();
     library.setVisibility(View.VISIBLE);
     library.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
@@ -3517,7 +3488,6 @@ public final class MainActivity extends AppCompatActivity {
       albumMotion = null;
     }
     setAlbumHardwareLayer(false);
-    setLibraryHardwareLayer(false);
     if (selectionBar != null) {
       selectionBar.animate().cancel();
       setSelectionBarHardwareLayer(false);
