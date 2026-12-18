@@ -6,6 +6,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.ui.PlayerView;
+import java.util.function.Consumer;
 
 /** Transforms the video surface while the playback controls stay at their original size. */
 @androidx.annotation.OptIn(markerClass = UnstableApi.class)
@@ -20,9 +21,12 @@ final class ZoomVideo extends View implements MediaGestures.Viewport {
 
   ZoomVideo(MainActivity a, PlayerView playerView, Runnable tap) {
     super(a);
+    DisplayRefresh.requestHighFrameRate(this);
     content = playerView.findViewById(androidx.media3.ui.R.id.exo_content_frame);
+    DisplayRefresh.requestHighFrameRate(content);
     content.setClipChildren(false);
     surface = playerView.getVideoSurfaceView();
+    DisplayRefresh.requestHighFrameRate(surface);
     surface.setPivotX(0);
     surface.setPivotY(0);
     surface.addOnLayoutChangeListener(layoutListener);
@@ -30,6 +34,14 @@ final class ZoomVideo extends View implements MediaGestures.Viewport {
     setContentDescription("Video");
     setOnClickListener(v -> tap.run());
     playerView.getOverlayFrameLayout().addView(this, -1, -1);
+  }
+
+  void setOnMotionChanged(Consumer<Boolean> listener) {
+    gestures.onMotionChanged = listener;
+  }
+
+  boolean isMoving() {
+    return gestures.isMoving();
   }
 
   boolean isZoomed() {

@@ -2,6 +2,7 @@ package dev.rosper.gallery;
 
 import static org.junit.Assert.*;
 
+import android.view.View;
 import dev.rosper.gallery.DisplayRefresh.ModeCandidate;
 import java.util.List;
 import org.junit.Test;
@@ -87,5 +88,114 @@ public class DisplayRefreshTest {
         m120,
         DisplayRefresh.pickSeamlessPreferredMode(
             m60, modes, new float[] {72.00001f, 90.0f, 120.00001f}));
+  }
+
+  @Test
+  public void resolveRequestedFrameRateNeverFallsBackToCategoryHigh() {
+    assertEquals(120.00001f, DisplayRefresh.resolveRequestedFrameRate(120.00001f), 0.0001f);
+    assertEquals(144.00002f, DisplayRefresh.resolveRequestedFrameRate(144.00002f), 0.0001f);
+    assertEquals(90f, DisplayRefresh.resolveRequestedFrameRate(90f), 0.0001f);
+
+    float[] nonHighInputs = {
+      0f, -1f, 60f, 60.5f, Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY
+    };
+    for (float hz : nonHighInputs) {
+      float resolved = DisplayRefresh.resolveRequestedFrameRate(hz);
+      assertTrue(
+          "Expected CATEGORY_DEFAULT (NaN) for hz=" + hz + ", got " + resolved,
+          Float.isNaN(resolved));
+      assertNotEquals(View.REQUESTED_FRAME_RATE_CATEGORY_HIGH, resolved, 0f);
+    }
+  }
+
+  @Test
+  public void computeFlingHintVelocityClampsAndGuardsInvalidDensity() {
+    assertEquals(36_000, DisplayRefresh.computeFlingHintVelocityPx(3.0f));
+    assertEquals(DisplayRefresh.MotionLock.FLING_HINT_MIN_PX, DisplayRefresh.computeFlingHintVelocityPx(1.0f));
+    assertEquals(DisplayRefresh.MotionLock.FLING_HINT_MAX_PX, DisplayRefresh.computeFlingHintVelocityPx(6.0f));
+    assertEquals(DisplayRefresh.MotionLock.FLING_HINT_MIN_PX, DisplayRefresh.computeFlingHintVelocityPx(0f));
+    assertEquals(DisplayRefresh.MotionLock.FLING_HINT_MIN_PX, DisplayRefresh.computeFlingHintVelocityPx(-3f));
+    assertEquals(DisplayRefresh.MotionLock.FLING_HINT_MIN_PX, DisplayRefresh.computeFlingHintVelocityPx(Float.NaN));
+  }
+
+  @Test
+  public void motionLayerAlphaIsNonZeroAndQuantizesToZeroIn8Bit() {
+    assertTrue(DisplayRefresh.MotionLock.MOTION_LAYER_ALPHA > 0f);
+    assertEquals(0, Math.round(DisplayRefresh.MotionLock.MOTION_LAYER_ALPHA * 255f));
+  }
+
+  @Test
+  public void motionLockTokenLifecycleSupportsSeamlessHandoffAndPostPauseSafety() {
+    DisplayRefresh.MotionLock lock = new DisplayRefresh.MotionLock();
+    View anchor = new View(null);
+    Object swipeToken = new Object();
+    Object transitionToken = new Object();
+    Object nextGestureToken = new Object();
+
+    // Null arguments are safe no-ops.
+    lock.acquire(null, anchor);
+    lock.acquire(swipeToken, null);
+    lock.startFling(null, anchor);
+    lock.pulse(null, anchor);
+    lock.release(null);
+    assertEquals(0, lock.holderCount());
+
+    // Idempotent acquire per token.
+    lock.acquire(swipeToken, anchor);
+    lock.acquire(swipeToken, anchor);
+    assertEquals(1, lock.holderCount());
+    assertTrue(lock.hasHolder(swipeToken));
+
+    // Seamless SwipeStage -> TileTransition handoff: new token acquires & starts fling BEFORE old
+    // token releases, so holderCount never drops to 0 and fling stays active.
+    lock.acquire(transitionToken, anchor);
+    lock.startFling(transitionToken, anchor);
+    assertEquals(2, lock.holderCount());
+    assertEquals(1, lock.flingHolderCount());
+
+    lock.release(swipeToken);
+    assertEquals(1, lock.holderCount());
+    assertFalse(lock.hasHolder(swipeToken));
+    assertTrue(lock.hasHolder(transitionToken));
+    assertEquals(1, lock.flingHolderCount());
+    assertTrue(lock.hasFlingHolder(transitionToken));
+
+    // Simulate onPause(): clearImmediately wipes active tokens without letting stale pre-pause
+    // releases corrupt a newer holder acquired after resume.
+    lock.clearImmediately();
+    assertEquals(0, lock.holderCount());
+    assertEquals(0, lock.flingHolderCount());
+
+    lock.acquire(nextGestureToken, anchor);
+    lock.startFling(nextGestureToken, anchor);
+    lock.release(transitionToken); // stale pre-pause release must be ignored!
+    assertEquals(1, lock.holderCount());
+    assertTrue(lock.hasHolder(nextGestureToken));
+    assertEquals(1, lock.flingHolderCount());
+
+    // Simulate onStop(): detach clears state cleanly and leaves lock reusable after resume.
+    lock.detach();
+    assertEquals(0, lock.holderCount());
+    assertEquals(0, lock.flingHolderCount());
+
+    lock.startFling(nextGestureToken, anchor); // auto-acquires when not yet held
+    assertEquals(1, lock.holderCount());
+    assertEquals(1, lock.flingHolderCount());
+    lock.pulse(nextGestureToken, anchor);
+    lock.release(nextGestureToken);
+    assertEquals(0, lock.holderCount());
+    assertEquals(0, lock.flingHolderCount());
+
+    lock.destroy();
+    assertEquals(0, lock.holderCount());
+  }
+
+  @Test
+  public void staticHelpersHandleNullInputsSafely() {
+    DisplayRefresh.syncTargetRate(null);
+    DisplayRefresh.applyWindow(null);
+    DisplayRefresh.applyWindow(null, null);
+    DisplayRefresh.requestHighFrameRate(null);
+    DisplayRefresh.setVideoSurfaceFrameRate(null, null, true, 0f);
   }
 }

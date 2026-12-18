@@ -1,26 +1,46 @@
 package dev.rosper.gallery;
 
 import android.app.Activity;
+import android.content.res.Resources;
 import android.hardware.HardwareBuffer;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.DisplayMetrics;
 import android.view.AttachedSurfaceControl;
 import android.view.Display;
 import android.view.Surface;
 import android.view.SurfaceControl;
+import android.view.SurfaceView;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.OverScroller;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Set;
+import java.util.WeakHashMap;
 
 /** High-refresh-rate and SurfaceFlinger frame-rate voting helpers for smooth LTPO motion. */
 final class DisplayRefresh {
   record ModeCandidate(int id, int width, int height, float refreshRate) {}
 
   private static volatile float activeTargetHz;
+  private static final Set<View> highRateViews = Collections.newSetFromMap(new WeakHashMap<>());
+  private static final View.OnAttachStateChangeListener attachRefreshListener =
+      new View.OnAttachStateChangeListener() {
+        @Override
+        public void onViewAttachedToWindow(View v) {
+          if (Build.VERSION.SDK_INT >= 35) {
+            applyViewFrameRate(v, targetRefreshRate(v));
+          }
+        }
+
+        @Override
+        public void onViewDetachedFromWindow(View v) {}
+      };
 
   private DisplayRefresh() {}
 
@@ -89,6 +109,19 @@ final class DisplayRefresh {
     return false;
   }
 
+  /**
+   * Resolves the {@link View#setRequestedFrameRate(float)} argument on API 35+. Returns the
+   * explicit numeric peak refresh rate when above 60 Hz, or {@link
+   * View#REQUESTED_FRAME_RATE_CATEGORY_DEFAULT} otherwise. Never falls back to {@code
+   * CATEGORY_HIGH}, which OEMs such as OriginOS 7 cap at 90 Hz.
+   */
+  @android.annotation.SuppressLint("InlinedApi")
+  static float resolveRequestedFrameRate(float targetHz) {
+    return Float.isFinite(targetHz) && targetHz > 60.5f
+        ? targetHz
+        : View.REQUESTED_FRAME_RATE_CATEGORY_DEFAULT;
+  }
+
   static int displayId(Activity activity) {
     Display display = getDisplayCompat(activity);
     return display != null ? display.getDisplayId() : Display.INVALID_DISPLAY;
@@ -105,19 +138,14 @@ final class DisplayRefresh {
     return wm != null ? wm.getDefaultDisplay() : null;
   }
 
-  static void applyWindow(Activity activity) {
-    if (activity == null) return;
-    Window window = activity.getWindow();
-    if (window == null) return;
-    if (Build.VERSION.SDK_INT >= 35) {
-      window.setFrameRateBoostOnTouchEnabled(true);
-      window.setFrameRatePowerSavingsBalanced(false);
-    }
+  private record DisplayTarget(ModeCandidate bestMode, float targetHz) {}
+
+  private static DisplayTarget resolveDisplayTarget(Activity activity) {
     Display display = getDisplayCompat(activity);
-    if (display == null) return;
+    if (display == null) return null;
     Display.Mode current = display.getMode();
     Display.Mode[] rawModes = display.getSupportedModes();
-    if (current == null || rawModes == null || rawModes.length == 0) return;
+    if (current == null || rawModes == null || rawModes.length == 0) return null;
     ArrayList<ModeCandidate> supported = new ArrayList<>(rawModes.length);
     for (Display.Mode m : rawModes) {
       supported.add(
@@ -135,17 +163,65 @@ final class DisplayRefresh {
             supported,
             altRates);
     float seamlessPeak = pickSeamlessPeakRefreshRate(current.getRefreshRate(), altRates);
-    activeTargetHz =
-        best != null ? Math.max(best.refreshRate(), seamlessPeak) : seamlessPeak;
-    if (best == null) return;
+    float targetHz = best != null ? Math.max(best.refreshRate(), seamlessPeak) : seamlessPeak;
+    return new DisplayTarget(best, targetHz);
+  }
+
+  /**
+   * Populates {@code activeTargetHz} from the activity's display without installing a decor view,
+   * so views constructed before {@link Activity#setContentView} receive the exact numeric refresh
+   * rate immediately.
+   */
+  static void syncTargetRate(Activity activity) {
+    DisplayTarget target = resolveDisplayTarget(activity);
+    if (target == null) return;
+    updateActiveTargetHz(target.targetHz());
+  }
+
+  private static void updateActiveTargetHz(float nextTargetHz) {
+    float normalized = Float.isFinite(nextTargetHz) && nextTargetHz > 60.5f ? nextTargetHz : 0f;
+    boolean changed = Float.compare(activeTargetHz, normalized) != 0;
+    activeTargetHz = normalized;
+    if (changed && Build.VERSION.SDK_INT >= 35) {
+      refreshRegisteredViews(normalized);
+    }
+  }
+
+  static void applyWindow(Activity activity) {
+    if (activity == null) return;
+    applyWindow(activity.getWindow(), activity);
+  }
+
+  /** Applies high-refresh-rate window hints and seamless preferred mode to any activity/dialog window. */
+  static void applyWindow(Window window, Activity host) {
+    if (window == null || host == null) return;
+    if (Build.VERSION.SDK_INT >= 35) {
+      window.setFrameRateBoostOnTouchEnabled(true);
+      window.setFrameRatePowerSavingsBalanced(false);
+    }
+    DisplayTarget target = resolveDisplayTarget(host);
+    if (target == null) return;
+    if (window == host.getWindow()) {
+      updateActiveTargetHz(target.targetHz());
+    }
+    ModeCandidate best = target.bestMode();
     WindowManager.LayoutParams lp = window.getAttributes();
-    if (lp.preferredDisplayModeId != best.id()
-        || Float.compare(lp.preferredRefreshRate, best.refreshRate()) != 0) {
-      lp.preferredDisplayModeId = best.id();
-      lp.preferredRefreshRate = best.refreshRate();
+    if (best != null) {
+      if (lp.preferredDisplayModeId != best.id()
+          || Float.compare(lp.preferredRefreshRate, best.refreshRate()) != 0) {
+        lp.preferredDisplayModeId = best.id();
+        lp.preferredRefreshRate = best.refreshRate();
+        window.setAttributes(lp);
+      }
+    } else if (lp.preferredDisplayModeId != 0 || lp.preferredRefreshRate != 0f) {
+      lp.preferredDisplayModeId = 0;
+      lp.preferredRefreshRate = 0f;
       window.setAttributes(lp);
     }
-    requestHighFrameRate(window.getDecorView());
+    View decor = window.peekDecorView();
+    if (decor != null) {
+      requestHighFrameRate(decor);
+    }
   }
 
   private static float targetRefreshRate(View view) {
@@ -161,45 +237,140 @@ final class DisplayRefresh {
   }
 
   static void requestHighFrameRate(View view) {
-    if (Build.VERSION.SDK_INT >= 35 && view != null) {
-      float targetHz = targetRefreshRate(view);
-      view.setRequestedFrameRate(
-          targetHz > 60.5f ? targetHz : View.REQUESTED_FRAME_RATE_CATEGORY_HIGH);
+    if (Build.VERSION.SDK_INT < 35 || view == null) return;
+    boolean added;
+    synchronized (highRateViews) {
+      added = highRateViews.add(view);
+    }
+    if (added) {
+      view.addOnAttachStateChangeListener(attachRefreshListener);
+    }
+    applyViewFrameRate(view, targetRefreshRate(view));
+  }
+
+  @androidx.annotation.RequiresApi(35)
+  private static void refreshRegisteredViews(float targetHz) {
+    List<View> snapshot;
+    synchronized (highRateViews) {
+      if (highRateViews.isEmpty()) return;
+      snapshot = new ArrayList<>(highRateViews);
+    }
+    for (View v : snapshot) {
+      if (v != null) applyViewFrameRate(v, targetHz);
+    }
+  }
+
+  @androidx.annotation.RequiresApi(35)
+  private static void applyViewFrameRate(View view, float targetHz) {
+    float requested = resolveRequestedFrameRate(targetHz);
+    float current = view.getRequestedFrameRate();
+    if (Float.isNaN(requested)) {
+      if (!Float.isNaN(current)) {
+        view.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_DEFAULT);
+      }
+    } else if (Float.compare(current, requested) != 0) {
+      view.setRequestedFrameRate(requested);
     }
   }
 
   /**
-   * Holds a lightweight 1x1 transparent {@link SurfaceControl} reparented to the activity window on
-   * API 33+ that votes for exact peak seamless refresh rate ({@code
-   * FRAME_RATE_COMPATIBILITY_FIXED_SOURCE}) in SurfaceFlinger only while transitions/gestures are
-   * active, then clears the vote after a short grace period so LTPO panels can idle normally.
+   * Temporarily promotes a video {@link SurfaceView}'s {@link SurfaceControl} vote to the display's
+   * seamless peak refresh rate during interactive gestures/closes (so full-screen 24/30/60 fps
+   * video layers do not out-weight the 1x1 {@code rosper-motion-hz} layer in SurfaceFlinger), then
+   * restores the video's native frame rate when returning to passive playback.
+   */
+  static void setVideoSurfaceFrameRate(
+      View surfaceView, View anchor, boolean boost, float nativeFps) {
+    if (Build.VERSION.SDK_INT < 33 || !(surfaceView instanceof SurfaceView sv)) return;
+    SurfaceControl sc = sv.getSurfaceControl();
+    if (sc == null || !sc.isValid()) return;
+    try (SurfaceControl.Transaction tx = new SurfaceControl.Transaction()) {
+      if (boost) {
+        float targetHz = targetRefreshRate(anchor != null ? anchor : sv);
+        if (targetHz <= 60.5f) return;
+        tx.setFrameRate(
+                sc,
+                targetHz,
+                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
+            .apply();
+      } else if (Float.isFinite(nativeFps) && nativeFps > 0f) {
+        tx.setFrameRate(
+                sc,
+                nativeFps,
+                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
+            .apply();
+      } else if (Build.VERSION.SDK_INT >= 34) {
+        tx.clearFrameRate(sc).apply();
+      } else {
+        tx.setFrameRate(
+                sc,
+                0f,
+                Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
+            .apply();
+      }
+    } catch (RuntimeException ignored) {
+    }
+  }
+
+  static int computeFlingHintVelocityPx(float density) {
+    float safeDensity = Float.isFinite(density) && density > 0f ? density : 1f;
+    return Math.max(
+        MotionLock.FLING_HINT_MIN_PX,
+        Math.min(
+            MotionLock.FLING_HINT_MAX_PX,
+            Math.round(MotionLock.FLING_HINT_VELOCITY_DP * safeDensity)));
+  }
+
+  /**
+   * Holds a lightweight 1x1 {@link SurfaceControl} reparented to the activity window on API 33+
+   * that votes for exact peak seamless refresh rate ({@code FRAME_RATE_COMPATIBILITY_FIXED_SOURCE})
+   * in SurfaceFlinger only while transitions/gestures are active, then clears the vote after a
+   * short grace period so LTPO panels can idle normally.
    *
-   * <p>Ping-ponging two 1x1 transparent {@link HardwareBuffer}s on each animated frame via {@link
-   * AttachedSurfaceControl#applyTransactionOnDraw} keeps SurfaceFlinger's {@code LayerHistory}
-   * treating the vote layer as continuously active without extra Binder IPC.
+   * <p>Triple-buffering 1x1 {@link HardwareBuffer}s at {@code alpha = 1/512} (visible to
+   * SurfaceFlinger's {@code Layer::isVisible()}, quantized to 0 in 8-bit HWC) and coalescing
+   * updates to one {@link AttachedSurfaceControl#applyTransactionOnDraw} per frame keeps
+   * SurfaceFlinger's {@code LayerHistory} continuously active without extra Binder IPC or buffer
+   * latch races.
    */
   static final class MotionLock {
     private static final long RELEASE_GRACE_MS = 180L;
-    private static final float FLING_HINT_VELOCITY_DP = 12_000f;
-    private static final int FLING_HINT_MIN_PX = 16_000;
-    private static final int FLING_HINT_MAX_PX = 48_000;
+    private static final long PULSE_COALESCE_NANOS = 2_000_000L;
+    private static final float FLING_HINT_FRICTION = 0.002f;
+    static final float FLING_HINT_VELOCITY_DP = 12_000f;
+    static final int FLING_HINT_MIN_PX = 16_000;
+    static final int FLING_HINT_MAX_PX = 48_000;
+    private static final float FLING_HINT_REFRESH_MIN_PX = 12_000f;
+    private static final int BUFFER_COUNT = 3;
+    static final float MOTION_LAYER_ALPHA = 1f / 512f;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable clearVote = this::clearNow;
+    private final Set<Object> holders = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Set<Object> flingHolders = Collections.newSetFromMap(new IdentityHashMap<>());
     private SurfaceControl control;
-    private HardwareBuffer bufferA;
-    private HardwareBuffer bufferB;
-    private boolean useBufferB;
+    private final HardwareBuffer[] buffers = new HardwareBuffer[BUFFER_COUNT];
+    private int bufferIndex;
     private AttachedSurfaceControl attachedParent;
     private OverScroller flingHint;
-    private int activeCount;
     private boolean voting;
+    private long lastPulseNanos;
+    private long lastVoteNanos;
 
-    void acquire(View anchor) {
-      if (anchor == null) return;
-      activeCount++;
+    void acquire(Object token, View anchor) {
+      if (token == null || anchor == null) return;
+      boolean wasEmpty = holders.isEmpty();
+      holders.add(token);
       main.removeCallbacks(clearVote);
-      if (Build.VERSION.SDK_INT >= 33) applyVote(anchor, false);
+      if (Build.VERSION.SDK_INT >= 33) {
+        AttachedSurfaceControl parent = anchor.getRootSurfaceControl();
+        if (parent != null && (wasEmpty || !voting || attachedParent != parent)) {
+          applyVote(anchor, attachedParent == parent);
+        }
+      }
     }
 
     /**
@@ -207,43 +378,46 @@ final class DisplayRefresh {
      * VSync governors (e.g. OriginOS post-touch fling throttling) keep full peak refresh rate after
      * {@code ACTION_UP} instead of stepping down to 60/72/90 Hz.
      */
-    void startFling(View anchor) {
-      if (anchor == null || activeCount <= 0) return;
+    void startFling(Object token, View anchor) {
+      if (token == null || anchor == null) return;
+      if (!holders.contains(token)) {
+        acquire(token, anchor);
+      }
       main.removeCallbacks(clearVote);
-      if (flingHint == null) {
+      flingHolders.add(token);
+      if (flingHint == null && anchor.getContext() != null) {
         flingHint = new OverScroller(anchor.getContext());
+        flingHint.setFriction(FLING_HINT_FRICTION);
       }
-      float density = anchor.getResources().getDisplayMetrics().density;
-      int velocity =
-          Math.max(
-              FLING_HINT_MIN_PX,
-              Math.min(FLING_HINT_MAX_PX, Math.round(FLING_HINT_VELOCITY_DP * density)));
-      flingHint.abortAnimation();
-      flingHint.fling(
-          0,
-          0,
-          0,
-          velocity,
-          Integer.MIN_VALUE,
-          Integer.MAX_VALUE,
-          Integer.MIN_VALUE,
-          Integer.MAX_VALUE);
-      flingHint.computeScrollOffset();
-      if (Build.VERSION.SDK_INT >= 33) applyVote(anchor, false);
+      startOverScrollerFling(anchor);
+      if (Build.VERSION.SDK_INT >= 33) {
+        applyVote(anchor, true);
+      }
     }
 
-    void pulse(View anchor) {
-      if (anchor == null || activeCount <= 0) return;
+    void pulse(Object token, View anchor) {
+      if (token == null || anchor == null || !holders.contains(token)) return;
       main.removeCallbacks(clearVote);
-      if (flingHint != null && !flingHint.isFinished()) {
-        flingHint.computeScrollOffset();
+      long now = System.nanoTime();
+      boolean coalesced = lastPulseNanos != 0L && (now - lastPulseNanos) < PULSE_COALESCE_NANOS;
+      if (!coalesced) {
+        lastPulseNanos = now;
+        stepFlingHint(anchor);
       }
-      if (Build.VERSION.SDK_INT >= 33) applyVote(anchor, true);
+      if (Build.VERSION.SDK_INT >= 33) {
+        applyVote(anchor, true);
+      }
     }
 
-    void release() {
-      if (activeCount > 0) activeCount--;
-      if (activeCount == 0) {
+    void release(Object token) {
+      if (token == null) return;
+      boolean removedFling = flingHolders.remove(token);
+      boolean removedHolder = holders.remove(token);
+      if (removedFling && flingHolders.isEmpty()) {
+        abortFlingHint();
+      }
+      if (!removedHolder) return;
+      if (holders.isEmpty()) {
         abortFlingHint();
         if (Build.VERSION.SDK_INT >= 33 && voting) {
           main.removeCallbacks(clearVote);
@@ -254,9 +428,86 @@ final class DisplayRefresh {
 
     void clearImmediately() {
       main.removeCallbacks(clearVote);
-      activeCount = 0;
+      holders.clear();
+      flingHolders.clear();
+      lastPulseNanos = 0L;
+      lastVoteNanos = 0L;
       abortFlingHint();
       clearNow();
+    }
+
+    /**
+     * Releases the child {@link SurfaceControl} on {@link Activity#onStop()} so it is cleanly
+     * recreated and reparented onto the new window surface after resume instead of remaining
+     * orphaned under a destroyed parent surface.
+     */
+    void detach() {
+      clearImmediately();
+      if (Build.VERSION.SDK_INT >= 33) {
+        releaseControl();
+      }
+    }
+
+    void destroy() {
+      detach();
+      flingHint = null;
+      if (Build.VERSION.SDK_INT >= 33) {
+        for (int i = 0; i < buffers.length; i++) {
+          buffers[i] = closeBuffer(buffers[i]);
+        }
+        bufferIndex = 0;
+      }
+    }
+
+    int holderCount() {
+      return holders.size();
+    }
+
+    int flingHolderCount() {
+      return flingHolders.size();
+    }
+
+    boolean hasHolder(Object token) {
+      return holders.contains(token);
+    }
+
+    boolean hasFlingHolder(Object token) {
+      return flingHolders.contains(token);
+    }
+
+    private void startOverScrollerFling(View anchor) {
+      if (flingHint == null) return;
+      int velocity = flingHintVelocityPx(anchor);
+      if (!flingHint.isFinished()) {
+        flingHint.abortAnimation();
+      }
+      flingHint.fling(
+          0,
+          0,
+          0,
+          velocity,
+          Integer.MIN_VALUE,
+          Integer.MAX_VALUE,
+          Integer.MIN_VALUE,
+          Integer.MAX_VALUE);
+    }
+
+    private void stepFlingHint(View anchor) {
+      if (flingHolders.isEmpty() || flingHint == null) return;
+      boolean running = !flingHint.isFinished() && flingHint.computeScrollOffset();
+      if (!running || flingHint.getCurrVelocity() < FLING_HINT_REFRESH_MIN_PX) {
+        startOverScrollerFling(anchor);
+      }
+    }
+
+    private static int flingHintVelocityPx(View anchor) {
+      float density = 1f;
+      Resources res = anchor.getResources();
+      if (res != null) {
+        DisplayMetrics dm = res.getDisplayMetrics();
+        if (dm != null) density = dm.density;
+      }
+      return computeFlingHintVelocityPx(density);
     }
 
     private void abortFlingHint() {
@@ -265,26 +516,22 @@ final class DisplayRefresh {
       }
     }
 
-    void destroy() {
-      clearImmediately();
-      flingHint = null;
-      if (Build.VERSION.SDK_INT >= 33) {
-        if (control != null) {
-          try {
-            if (control.isValid()) {
-              try (SurfaceControl.Transaction tx = new SurfaceControl.Transaction()) {
-                tx.reparent(control, null).apply();
-              }
+    @androidx.annotation.RequiresApi(33)
+    private void releaseControl() {
+      if (control != null) {
+        try {
+          if (control.isValid()) {
+            try (SurfaceControl.Transaction tx = new SurfaceControl.Transaction()) {
+              tx.reparent(control, null).apply();
             }
-            control.release();
-          } catch (RuntimeException ignored) {
           }
-          control = null;
+          control.release();
+        } catch (RuntimeException ignored) {
         }
-        attachedParent = null;
-        bufferA = closeBuffer(bufferA);
-        bufferB = closeBuffer(bufferB);
+        control = null;
       }
+      attachedParent = null;
+      lastVoteNanos = 0L;
     }
 
     @androidx.annotation.RequiresApi(33)
@@ -309,11 +556,33 @@ final class DisplayRefresh {
     }
 
     @androidx.annotation.RequiresApi(33)
+    private HardwareBuffer nextBuffer() {
+      int idx = bufferIndex;
+      bufferIndex = (bufferIndex + 1) % BUFFER_COUNT;
+      HardwareBuffer hb = buffers[idx];
+      if (hb == null || hb.isClosed()) {
+        hb = createTransparentPixel();
+        buffers[idx] = hb;
+      }
+      return hb;
+    }
+
+    @androidx.annotation.RequiresApi(33)
     private void applyVote(View anchor, boolean onDraw) {
       float targetHz = targetRefreshRate(anchor);
       if (targetHz <= 60.5f) return;
       AttachedSurfaceControl parent = anchor.getRootSurfaceControl();
       if (parent == null) return;
+      long now = System.nanoTime();
+      if (attachedParent == parent
+          && control != null
+          && control.isValid()
+          && voting
+          && onDraw
+          && lastVoteNanos != 0L
+          && (now - lastVoteNanos) < PULSE_COALESCE_NANOS) {
+        return;
+      }
       try {
         if (control == null || !control.isValid()) {
           control =
@@ -324,19 +593,13 @@ final class DisplayRefresh {
                   .build();
           attachedParent = null;
         }
-        if (bufferA == null || bufferA.isClosed()) {
-          bufferA = createTransparentPixel();
-        }
-        if (bufferB == null || bufferB.isClosed()) {
-          bufferB = createTransparentPixel();
-        }
-        HardwareBuffer nextBuffer = useBufferB ? bufferB : bufferA;
-        useBufferB = !useBufferB;
+        HardwareBuffer nextBuffer = nextBuffer();
         if (attachedParent != parent) {
           SurfaceControl.Transaction reparent = parent.buildReparentTransaction(control);
           if (reparent == null) return;
           try (SurfaceControl.Transaction tx = reparent) {
             tx.setBuffer(control, nextBuffer)
+                .setAlpha(control, MOTION_LAYER_ALPHA)
                 .setVisibility(control, true)
                 .setFrameRate(
                     control,
@@ -349,6 +612,7 @@ final class DisplayRefresh {
         } else {
           try (SurfaceControl.Transaction tx = new SurfaceControl.Transaction()) {
             tx.setBuffer(control, nextBuffer)
+                .setAlpha(control, MOTION_LAYER_ALPHA)
                 .setVisibility(control, true)
                 .setFrameRate(
                     control,
@@ -361,6 +625,7 @@ final class DisplayRefresh {
           }
         }
         voting = true;
+        lastVoteNanos = now;
       } catch (RuntimeException ignored) {
       }
     }
@@ -368,6 +633,7 @@ final class DisplayRefresh {
     private void clearNow() {
       if (Build.VERSION.SDK_INT < 33 || !voting) return;
       voting = false;
+      lastVoteNanos = 0L;
       if (control == null || !control.isValid()) return;
       try (SurfaceControl.Transaction tx = new SurfaceControl.Transaction()) {
         if (Build.VERSION.SDK_INT >= 34) {

@@ -135,4 +135,35 @@ public class MotionTest {
     assertEquals(1, GallerySettings.scaledDuration(1, true, 2.0f));
     assertEquals(300, GallerySettings.scaledDuration(300, true, 0f));
   }
+
+  @Test
+  public void tileTransitionMotionOffsetStaysBoundedAndFastAtHalfSpeed() {
+    assertEquals(0f, TileTransition.motionOffsetPx(100f, 0, 1500f, true), 0f);
+    assertEquals(0f, TileTransition.motionOffsetPx(100f, 300, 0f, false), 0f);
+    assertEquals(0f, TileTransition.motionOffsetPx(-10f, 300, 1500f, true), 0f);
+    assertEquals(-300f, TileTransition.motionOffsetPx(0f, 300, 1500f, false), 0f);
+
+    int padPx = 300;
+    float perAxisSpeed = 1500f; // 3.0x density -> ~2121 px/s diagonal
+    float dtMs = 1000f / 120f;
+    for (boolean forward : new boolean[] {true, false}) {
+      float prev = TileTransition.motionOffsetPx(0f, padPx, perAxisSpeed, forward);
+      int fastFrames = 0;
+      int totalSteps = 75; // 625 ms (covers 0.5x animation speed zoomed close)
+      for (int frame = 1; frame <= totalSteps; frame++) {
+        float tMs = frame * dtMs;
+        float cur = TileTransition.motionOffsetPx(tMs, padPx, perAxisSpeed, forward);
+        assertTrue("Offset >= -padPx at t=" + tMs, cur >= -padPx - 1e-4f);
+        assertTrue("Offset <= 0 at t=" + tMs, cur <= 1e-4f);
+        float delta = Math.abs(cur - prev);
+        float diagVelocity = (float) (Math.hypot(delta, delta) / (dtMs * 0.001f));
+        if (diagVelocity >= 1800f) fastFrames++;
+        prev = cur;
+      }
+      // At most 3 frames straddle triangle-wave turnarounds over 625 ms; all others >= 1800 px/s.
+      assertTrue(
+          "Expected >= 70 fast frames out of " + totalSteps + ", got " + fastFrames,
+          fastFrames >= totalSteps - 4);
+    }
+  }
 }

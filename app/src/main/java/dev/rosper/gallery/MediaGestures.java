@@ -1,12 +1,15 @@
 package dev.rosper.gallery;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.os.SystemClock;
-import android.view.Choreographer;
 import android.view.GestureDetector;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.View;
 import android.view.ViewConfiguration;
+import java.util.function.Consumer;
 
 final class MediaGestures {
   private static final float BOUNCE_OMEGA = 28f;
@@ -31,22 +34,25 @@ final class MediaGestures {
     default void overscale(float factor, float pivotX, float pivotY) {}
   }
 
+  Consumer<Boolean> onMotionChanged;
   private final View view;
   private final GallerySettings settings;
+  private final DisplayRefresh.MotionLock refreshLock;
   private final Viewport viewport;
   private final ScaleGestureDetector pinch;
   private final GestureDetector gestures;
-  private final Choreographer choreographer = Choreographer.getInstance();
-  private final Choreographer.FrameCallback flingFrame = this::stepFling;
-  private final Choreographer.FrameCallback zoomFrame = this::stepZoom;
-  private final Choreographer.FrameCallback bounceFrame = this::stepBounce;
   private final int doubleTapTimeout, doubleTapSlopSq;
+  private ValueAnimator flingAnim, zoomAnim, bounceAnim;
   private boolean pinchGesture,
+      pinchActive,
+      draggingPan,
       quickScaled,
       flinging,
       zooming,
       bouncing,
-      swallowSeededDoubleTap;
+      swallowSeededDoubleTap,
+      refreshLockHeld,
+      lastMotionActive;
   private int zoomDurationMs;
   private long zoomStartNanos, bounceStartNanos, flingStartNanos, pinchEndedAtMs, seededTapUpTime;
   private float focusX, focusY, rawPinchZoom = 1f, overscale = 1f;
@@ -58,6 +64,7 @@ final class MediaGestures {
   MediaGestures(MainActivity activity, View view, Viewport viewport) {
     this.view = view;
     settings = activity.settings;
+    refreshLock = activity.motionRefreshLock;
     this.viewport = viewport;
     doubleTapTimeout = ViewConfiguration.getDoubleTapTimeout();
     int tapSlop = ViewConfiguration.get(activity).getScaledDoubleTapSlop();
@@ -68,7 +75,10 @@ final class MediaGestures {
             new ScaleGestureDetector.SimpleOnScaleGestureListener() {
               @Override
               public boolean onScaleBegin(ScaleGestureDetector d) {
-                cancel();
+                cancelAnimations(true);
+                draggingPan = false;
+                pinchActive = true;
+                updateRefreshLock();
                 quickScaled = true;
                 focusX = d.getFocusX();
                 focusY = d.getFocusY();
@@ -96,6 +106,7 @@ final class MediaGestures {
                 }
                 focusX = x;
                 focusY = y;
+                if (refreshLock != null && refreshLockHeld) refreshLock.pulse(MediaGestures.this, view);
                 return true;
               }
 
@@ -103,6 +114,8 @@ final class MediaGestures {
               public void onScaleEnd(ScaleGestureDetector d) {
                 rawPinchZoom = viewport.zoom();
                 if (Math.abs(overscale - 1f) > .001f) startBounce();
+                pinchActive = false;
+                updateRefreshLock();
               }
             });
     pinch.setQuickScaleEnabled(true);
@@ -135,7 +148,16 @@ final class MediaGestures {
 
               @Override
               public boolean onScroll(MotionEvent a, MotionEvent b, float dx, float dy) {
-                if (isZoomed() && !pinch.isInProgress()) viewport.pan(-dx, -dy);
+                if (isZoomed() && !pinch.isInProgress()) {
+                  if (!draggingPan) {
+                    draggingPan = true;
+                    updateRefreshLock();
+                  }
+                  viewport.pan(-dx, -dy);
+                  if (refreshLock != null && refreshLockHeld) {
+                    refreshLock.pulse(MediaGestures.this, view);
+                  }
+                }
                 return true;
               }
 
@@ -158,6 +180,26 @@ final class MediaGestures {
 
   boolean isZooming() {
     return zooming;
+  }
+
+  boolean isMoving() {
+    return pinchActive || draggingPan || flinging || zooming || bouncing;
+  }
+
+  private void updateRefreshLock() {
+    boolean active = isMoving();
+    if (onMotionChanged != null && active != lastMotionActive) {
+      lastMotionActive = active;
+      onMotionChanged.accept(active);
+    }
+    if (refreshLock == null) return;
+    if (active && (!refreshLockHeld || !refreshLock.hasHolder(this))) {
+      refreshLockHeld = true;
+      refreshLock.acquire(this, view);
+    } else if (!active && refreshLockHeld) {
+      refreshLockHeld = false;
+      refreshLock.release(this);
+    }
   }
 
   void seedFirstTap(long upTimeMs, float x, float y) {
@@ -216,30 +258,59 @@ final class MediaGestures {
     }
     pinch.onTouchEvent(e);
     gestures.onTouchEvent(e);
-    if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL)
-        && !bouncing
-        && Math.abs(overscale - 1f) > .001f) {
-      startBounce();
+    if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+      if (!bouncing && Math.abs(overscale - 1f) > .001f) {
+        startBounce();
+      }
+      if (draggingPan || pinchActive) {
+        draggingPan = false;
+        pinchActive = false;
+        updateRefreshLock();
+      }
     }
     return true;
   }
 
+  private void cancelAnimations(boolean resetBounce) {
+    stopZoom();
+    stopFling();
+    cancelBounce(resetBounce);
+  }
+
   void cancel() {
-    if (zooming) {
-      zooming = false;
-      choreographer.removeFrameCallback(zoomFrame);
+    draggingPan = false;
+    pinchActive = false;
+    cancelAnimations(true);
+    updateRefreshLock();
+  }
+
+  private void stopZoom() {
+    zooming = false;
+    if (zoomAnim != null) {
+      ValueAnimator a = zoomAnim;
+      zoomAnim = null;
+      a.removeAllListeners();
+      a.cancel();
     }
-    if (flinging) {
-      flinging = false;
-      choreographer.removeFrameCallback(flingFrame);
+  }
+
+  private void stopFling() {
+    flinging = false;
+    if (flingAnim != null) {
+      ValueAnimator a = flingAnim;
+      flingAnim = null;
+      a.removeAllListeners();
+      a.cancel();
     }
-    cancelBounce(true);
   }
 
   private void cancelBounce(boolean reset) {
-    if (bouncing) {
-      bouncing = false;
-      choreographer.removeFrameCallback(bounceFrame);
+    bouncing = false;
+    if (bounceAnim != null) {
+      ValueAnimator a = bounceAnim;
+      bounceAnim = null;
+      a.removeAllListeners();
+      a.cancel();
     }
     if (reset && overscale != 1f) {
       overscale = 1f;
@@ -252,12 +323,45 @@ final class MediaGestures {
     if (settings.duration(1) == 0 || Math.abs(overscale - 1f) <= .001f) {
       overscale = 1f;
       viewport.overscale(1f, bouncePivotX, bouncePivotY);
+      updateRefreshLock();
       return;
     }
     bounceFrom = overscale;
     bounceStartNanos = System.nanoTime();
     bouncing = true;
-    choreographer.postFrameCallback(bounceFrame);
+    updateRefreshLock();
+    if (refreshLock != null && refreshLockHeld) refreshLock.startFling(this, view);
+    long maxMs = Math.max(100L, Math.round(450f / Math.max(0.25f, settings.animationSpeed())));
+    ValueAnimator a = ValueAnimator.ofFloat(0f, 1f);
+    a.setDuration(maxMs);
+    a.setInterpolator(null);
+    a.addUpdateListener(
+        v -> {
+          if (bounceAnim == a && bouncing) stepBounce(System.nanoTime());
+        });
+    a.addListener(
+        new AnimatorListenerAdapter() {
+          private boolean canceled;
+
+          @Override
+          public void onAnimationCancel(Animator animation) {
+            canceled = true;
+          }
+
+          @Override
+          public void onAnimationEnd(Animator animation) {
+            if (bounceAnim != a) return;
+            bounceAnim = null;
+            if (!canceled && bouncing) {
+              bouncing = false;
+              overscale = 1f;
+              viewport.overscale(1f, bouncePivotX, bouncePivotY);
+              updateRefreshLock();
+            }
+          }
+        });
+    bounceAnim = a;
+    a.start();
   }
 
   private void stepBounce(long frameTimeNanos) {
@@ -269,26 +373,54 @@ final class MediaGestures {
     float exp = (float) Math.exp(-omega * t);
     float displacement = d0 * (1f + omega * t) * exp;
     if (t >= 0.45f / Math.max(0.25f, speed) || Math.abs(displacement) < .001f) {
-      bouncing = false;
-      overscale = 1f;
-      viewport.overscale(1f, bouncePivotX, bouncePivotY);
+      cancelBounce(true);
+      updateRefreshLock();
       return;
     }
     overscale = 1f + displacement;
     viewport.overscale(overscale, bouncePivotX, bouncePivotY);
-    choreographer.postFrameCallback(bounceFrame);
+    if (refreshLock != null && refreshLockHeld) refreshLock.pulse(this, view);
   }
 
   private void fling(float vx, float vy) {
     if (settings.duration(1) == 0) return;
-    cancel();
+    cancelAnimations(true);
     flingVx = vx;
     flingVy = vy;
     flingLastX = 0f;
     flingLastY = 0f;
     flingStartNanos = System.nanoTime();
     flinging = true;
-    choreographer.postFrameCallback(flingFrame);
+    updateRefreshLock();
+    if (refreshLock != null && refreshLockHeld) refreshLock.startFling(this, view);
+    ValueAnimator a = ValueAnimator.ofFloat(0f, 1f);
+    a.setDuration(3000L);
+    a.setInterpolator(null);
+    a.addUpdateListener(
+        v -> {
+          if (flingAnim == a && flinging) stepFling(System.nanoTime());
+        });
+    a.addListener(
+        new AnimatorListenerAdapter() {
+          private boolean canceled;
+
+          @Override
+          public void onAnimationCancel(Animator animation) {
+            canceled = true;
+          }
+
+          @Override
+          public void onAnimationEnd(Animator animation) {
+            if (flingAnim != a) return;
+            flingAnim = null;
+            if (!canceled && flinging) {
+              flinging = false;
+              updateRefreshLock();
+            }
+          }
+        });
+    flingAnim = a;
+    a.start();
   }
 
   private void stepFling(long frameTimeNanos) {
@@ -301,12 +433,17 @@ final class MediaGestures {
     flingLastX = curX;
     flingLastY = curY;
     if ((Math.abs(dx) >= .01f || Math.abs(dy) >= .01f) && !viewport.pan(dx, dy)) {
-      flinging = false;
+      stopFling();
+      updateRefreshLock();
       return;
     }
     float speedSq = (flingVx * flingVx + flingVy * flingVy) * decay * decay;
-    if (t >= 3f || speedSq < FLING_MIN_SPEED * FLING_MIN_SPEED) flinging = false;
-    else choreographer.postFrameCallback(flingFrame);
+    if (t >= 3f || speedSq < FLING_MIN_SPEED * FLING_MIN_SPEED) {
+      stopFling();
+      updateRefreshLock();
+      return;
+    }
+    if (refreshLock != null && refreshLockHeld) refreshLock.pulse(this, view);
   }
 
   private void animateZoom(float target, float x, float y) {
@@ -327,15 +464,45 @@ final class MediaGestures {
     zoomDurationMs = duration;
     zoomStartNanos = System.nanoTime();
     zooming = true;
-    choreographer.postFrameCallback(zoomFrame);
+    updateRefreshLock();
+    ValueAnimator a = ValueAnimator.ofFloat(0f, 1f);
+    a.setDuration(duration);
+    a.setInterpolator(null);
+    a.addUpdateListener(
+        v -> {
+          if (zoomAnim == a && zooming) stepZoom(System.nanoTime());
+        });
+    a.addListener(
+        new AnimatorListenerAdapter() {
+          private boolean canceled;
+
+          @Override
+          public void onAnimationCancel(Animator animation) {
+            canceled = true;
+          }
+
+          @Override
+          public void onAnimationEnd(Animator animation) {
+            if (zoomAnim != a) return;
+            zoomAnim = null;
+            if (!canceled && zooming) {
+              zooming = false;
+              viewport.scale(zoomTarget, zoomFocusX, zoomFocusY, 0f, 0f);
+              updateRefreshLock();
+            }
+          }
+        });
+    zoomAnim = a;
+    a.start();
   }
 
   private void stepZoom(long frameTimeNanos) {
     if (!zooming) return;
     float elapsedMs = Math.max(0f, (frameTimeNanos - zoomStartNanos) * 1e-6f);
     if (elapsedMs >= zoomDurationMs) {
-      zooming = false;
+      stopZoom();
       viewport.scale(zoomTarget, zoomFocusX, zoomFocusY, 0f, 0f);
+      updateRefreshLock();
       return;
     }
     float fraction = Math.max(0f, elapsedMs / zoomDurationMs);
@@ -343,6 +510,6 @@ final class MediaGestures {
     // Interpolate logarithmically so magnification rate feels uniform across 1x..4x+.
     float next = zoomStart * (float) Math.pow(zoomRatio, eased);
     viewport.scale(next, zoomFocusX, zoomFocusY, 0f, 0f);
-    choreographer.postFrameCallback(zoomFrame);
+    if (refreshLock != null && refreshLockHeld) refreshLock.pulse(this, view);
   }
 }

@@ -1,5 +1,7 @@
 package dev.rosper.gallery;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
 import android.annotation.SuppressLint;
 import android.graphics.*;
@@ -28,7 +30,7 @@ final class ScrollHandle extends View {
   private final Runnable fade = this::fade;
   private final int dp1, dp3, dp4, dp6, dp8, dp12, dp18, dp24, dp56;
   private final int primaryColor, onPrimaryColor;
-  private boolean dragging, revealed, fadingOut, hasExclusion;
+  private boolean dragging, revealed, fadingOut, hasExclusion, refreshLockHeld, postDragFading;
   private float grab, dragTop, fraction, dragVisual;
   private long lastExclusionUpdateMs;
   private ValueAnimator widthAnimator;
@@ -53,6 +55,7 @@ final class ScrollHandle extends View {
 
   ScrollHandle(MainActivity a, AppBarLayout header, View stage) {
     super(a);
+    DisplayRefresh.requestHighFrameRate(this);
     this.a = a;
     this.header = header;
     this.stage = stage;
@@ -94,8 +97,20 @@ final class ScrollHandle extends View {
     if (getImportantForAccessibility() != mode) setImportantForAccessibility(mode);
   }
 
+  private void updateRefreshLock() {
+    boolean active = dragging || widthAnimator != null || postDragFading;
+    if (active && (!refreshLockHeld || !a.motionRefreshLock.hasHolder(this))) {
+      refreshLockHeld = true;
+      a.motionRefreshLock.acquire(this, this);
+    } else if (!active && refreshLockHeld) {
+      refreshLockHeld = false;
+      a.motionRefreshLock.release(this);
+    }
+  }
+
   void setBubble(TextView bubble) {
     this.bubble = bubble;
+    DisplayRefresh.requestHighFrameRate(bubble);
   }
 
   private boolean isRtl() {
@@ -114,9 +129,13 @@ final class ScrollHandle extends View {
         bubble.animate().cancel();
         int dur = a.settings.duration(170);
         if (dur == 0) {
+          postDragFading = false;
           bubble.setAlpha(0f);
           bubble.setVisibility(INVISIBLE);
+          updateRefreshLock();
         } else {
+          postDragFading = true;
+          updateRefreshLock();
           bubble
               .animate()
               .alpha(0f)
@@ -126,10 +145,15 @@ final class ScrollHandle extends View {
               .setInterpolator(Motion.DECELERATE)
               .withEndAction(
                   () -> {
+                    postDragFading = false;
                     if (!dragging) bubble.setVisibility(INVISIBLE);
+                    updateRefreshLock();
                   })
               .start();
         }
+      } else if (postDragFading) {
+        postDragFading = false;
+        updateRefreshLock();
       }
       return;
     }
@@ -154,6 +178,10 @@ final class ScrollHandle extends View {
     bubble.setTranslationY(y);
     if (bubble.getVisibility() != VISIBLE || bubble.getAlpha() < .99f) {
       bubble.animate().cancel();
+      if (postDragFading) {
+        postDragFading = false;
+        updateRefreshLock();
+      }
       bubble.setVisibility(VISIBLE);
       int dur = a.settings.duration(150);
       if (dur == 0) {
@@ -281,24 +309,38 @@ final class ScrollHandle extends View {
 
   private void animateWidth(float target) {
     if (widthAnimator != null) {
+      widthAnimator.removeAllListeners();
       widthAnimator.cancel();
       widthAnimator = null;
     }
     int dur = a.settings.duration(140);
     if (dur == 0 || Math.abs(dragVisual - target) < .001f) {
       dragVisual = target;
+      updateRefreshLock();
       invalidate();
       return;
     }
-    widthAnimator = ValueAnimator.ofFloat(dragVisual, target);
-    widthAnimator.setDuration(dur);
-    widthAnimator.setInterpolator(Motion.EMPHASIZED);
-    widthAnimator.addUpdateListener(
+    ValueAnimator anim = ValueAnimator.ofFloat(dragVisual, target);
+    anim.setDuration(dur);
+    anim.setInterpolator(Motion.EMPHASIZED);
+    anim.addUpdateListener(
         animation -> {
           dragVisual = (float) animation.getAnimatedValue();
+          if (refreshLockHeld) a.motionRefreshLock.pulse(this, this);
           invalidate();
         });
-    widthAnimator.start();
+    anim.addListener(
+        new AnimatorListenerAdapter() {
+          @Override
+          public void onAnimationEnd(Animator animation) {
+            if (widthAnimator != anim) return;
+            widthAnimator = null;
+            updateRefreshLock();
+          }
+        });
+    widthAnimator = anim;
+    updateRefreshLock();
+    anim.start();
   }
 
   void attach(Timeline next) {
@@ -313,10 +355,13 @@ final class ScrollHandle extends View {
     if (getVisibility() != vis) setVisibility(vis);
     animate().cancel();
     if (widthAnimator != null) {
+      widthAnimator.removeAllListeners();
       widthAnimator.cancel();
       widthAnimator = null;
     }
+    postDragFading = false;
     dragVisual = 0f;
+    updateRefreshLock();
     removeCallbacks(fade);
     boolean pinned = enabled && a.settings.pinnedScrollbar();
     revealed = pinned;
@@ -339,6 +384,7 @@ final class ScrollHandle extends View {
     removeCallbacks(fade);
     animate().cancel();
     if (widthAnimator != null) {
+      widthAnimator.removeAllListeners();
       widthAnimator.cancel();
       widthAnimator = null;
     }
@@ -346,6 +392,9 @@ final class ScrollHandle extends View {
       bubble.animate().cancel();
       bubble.setVisibility(INVISIBLE);
     }
+    dragging = false;
+    postDragFading = false;
+    updateRefreshLock();
     super.onDetachedFromWindow();
   }
 
@@ -443,6 +492,7 @@ final class ScrollHandle extends View {
         fraction = timeline.scrollFraction();
         grab = onThumb ? y - top : height * .5f;
         dragging = true;
+        updateRefreshLock();
         getParent().requestDisallowInterceptTouchEvent(true);
         header.setExpanded(false, false);
         animateWidth(1f);
@@ -470,15 +520,21 @@ final class ScrollHandle extends View {
   private void move(float y) {
     fraction = Math.max(0, Math.min(1, (y - trackTop() - grab) / travel()));
     timeline.scrollToFraction(fraction);
+    if (refreshLockHeld) a.motionRefreshLock.pulse(this, this);
     updateBubble(true);
     invalidate();
   }
 
   private void endDrag() {
+    boolean wasDragging = dragging;
     dragging = false;
     if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
     animateWidth(0f);
     updateBubble(false);
+    updateRefreshLock();
+    if (wasDragging && refreshLockHeld) {
+      a.motionRefreshLock.startFling(this, this);
+    }
     invalidateThumb(true);
     scheduleFade();
   }

@@ -119,6 +119,11 @@ public final class MainActivity extends AppCompatActivity {
   Images images;
   GallerySettings settings;
   final DisplayRefresh.MotionLock motionRefreshLock = new DisplayRefresh.MotionLock();
+  private final Object pagerLockToken = new Object();
+  private final Object albumLockToken = new Object();
+  private final Object standaloneLockToken = new Object();
+  private final Object predictiveBackLockToken = new Object();
+  private boolean pagerLockHeld;
   private ScrollHandle scrollHandle, trashScrollHandle;
   private View openButton, optionsButton, standaloneScrim;
   private final LinkedHashMap<Uri, Library.Item> selection = new LinkedHashMap<>();
@@ -165,7 +170,7 @@ public final class MainActivity extends AppCompatActivity {
   private android.animation.ValueAnimator albumMotion, standaloneMotion;
   private OneShotPreDrawListener albumPreDraw, standalonePreDraw;
   private Destination standaloneDest;
-  private boolean albumLayerActive, selectionBarLayerActive;
+  private boolean selectionBarLayerActive;
   private float albumProgress, standaloneProgress, standaloneBackStart = 1f;
   private List<Library.Stack> stacks = List.of();
   private List<Library.Stack> trashed = List.of();
@@ -279,11 +284,17 @@ public final class MainActivity extends AppCompatActivity {
 
               @Override
               public void handleOnBackPressed() {
+                int prevMode = predictiveBackMode;
                 predictiveBackMode = 0;
                 predictiveBackDest = null;
-                back();
+                try {
+                  back();
+                } finally {
+                  if (prevMode != 0) motionRefreshLock.release(predictiveBackLockToken);
+                }
               }
             });
+    DisplayRefresh.syncTargetRate(this);
     buildLibrary();
     setContentView(root);
     DisplayRefresh.applyWindow(this);
@@ -299,6 +310,14 @@ public final class MainActivity extends AppCompatActivity {
   public void onAttachedToWindow() {
     super.onAttachedToWindow();
     DisplayRefresh.applyWindow(this);
+  }
+
+  @Override
+  public void onWindowFocusChanged(boolean hasFocus) {
+    super.onWindowFocusChanged(hasFocus);
+    if (hasFocus && !isDestroyed() && !isFinishing()) {
+      DisplayRefresh.applyWindow(this);
+    }
   }
 
   int safeAreaWidth() {
@@ -318,6 +337,7 @@ public final class MainActivity extends AppCompatActivity {
   }
 
   private void onPredictiveBackStarted() {
+    if (predictiveBackMode != 0) motionRefreshLock.release(predictiveBackLockToken);
     predictiveBackMode = 0;
     predictiveBackDest = null;
     if (photoEditor != null || settings.duration(1) == 0) return;
@@ -336,12 +356,17 @@ public final class MainActivity extends AppCompatActivity {
       predictiveBackMode = 3;
       pages.get(Destination.ALBUMS).content.setVisibility(View.VISIBLE);
       albumFolder.view.setVisibility(View.VISIBLE);
-      setAlbumHardwareLayer(true);
+    }
+    if (predictiveBackMode != 0) {
+      motionRefreshLock.acquire(predictiveBackLockToken, root);
     }
   }
 
   private void onPredictiveBackProgressed(float progress) {
     float p = Math.max(0f, Math.min(1f, progress));
+    if (predictiveBackMode != 0) {
+      motionRefreshLock.pulse(predictiveBackLockToken, root);
+    }
     if (predictiveBackMode == 1 && viewer != null) {
       viewer.previewBack(p);
     } else if (predictiveBackMode == 2 && predictiveBackDest != null) {
@@ -356,12 +381,16 @@ public final class MainActivity extends AppCompatActivity {
     Destination dest = predictiveBackDest;
     predictiveBackMode = 0;
     predictiveBackDest = null;
-    if (mode == 1 && viewer != null) {
-      viewer.cancelBackPreview();
-    } else if (mode == 2 && dest != null) {
-      animateStandalone(dest, true);
-    } else if (mode == 3 && folder != null) {
-      animateAlbum(true);
+    try {
+      if (mode == 1 && viewer != null) {
+        viewer.cancelBackPreview();
+      } else if (mode == 2 && dest != null) {
+        animateStandalone(dest, true, true);
+      } else if (mode == 3 && folder != null) {
+        animateAlbum(true, true);
+      }
+    } finally {
+      if (mode != 0) motionRefreshLock.release(predictiveBackLockToken);
     }
   }
 
@@ -418,6 +447,7 @@ public final class MainActivity extends AppCompatActivity {
     library.setFocusableInTouchMode(true);
     root.addView(library, -1, -1);
     homeContainer = Ui.column(this);
+    DisplayRefresh.requestHighFrameRate(homeContainer);
     library.addView(homeContainer, -1, -1);
     selectionBar = Ui.row(this);
     selectionBar.setBackgroundColor(color(R.color.surface));
@@ -479,6 +509,7 @@ public final class MainActivity extends AppCompatActivity {
     var coordinator = new androidx.coordinatorlayout.widget.CoordinatorLayout(this);
     homeContainer.addView(coordinator, new LinearLayout.LayoutParams(-1, 0, 1));
     header = new AppBarLayout(this);
+    DisplayRefresh.requestHighFrameRate(header);
     header.setBackgroundColor(color(R.color.surface));
     header.addOnOffsetChangedListener((bar, offset) -> headerOffset = offset);
     coordinator.addView(header, -1, -2);
@@ -528,6 +559,7 @@ public final class MainActivity extends AppCompatActivity {
             });
     headerColumn.addView(search.view, -1, -2);
     pager = new ViewPager2(this);
+    DisplayRefresh.requestHighFrameRate(pager);
     pager.setOffscreenPageLimit(1);
     pager.setPageTransformer(
         (page, position) -> {
@@ -543,7 +575,9 @@ public final class MainActivity extends AppCompatActivity {
             page.setScaleY(scale);
           }
         });
-    ((RecyclerView) pager.getChildAt(0)).setItemAnimator(null);
+    RecyclerView pagerRecycler = (RecyclerView) pager.getChildAt(0);
+    DisplayRefresh.requestHighFrameRate(pagerRecycler);
+    pagerRecycler.setItemAnimator(null);
     var scrollParams = new androidx.coordinatorlayout.widget.CoordinatorLayout.LayoutParams(-1, -1);
     scrollParams.setBehavior(
         new com.google.android.material.appbar.AppBarLayout.ScrollingViewBehavior());
@@ -553,6 +587,7 @@ public final class MainActivity extends AppCompatActivity {
     albumFolder = new LibraryPage(Destination.ALBUMS, true);
     DisplayRefresh.requestHighFrameRate(albumFolder.view);
     var albums = pages.get(Destination.ALBUMS);
+    DisplayRefresh.requestHighFrameRate(albums.content);
     albumFolder.view.setBackgroundColor(color(R.color.surface));
     albums.view.addView(albumFolder.view, -1, -1);
     finishAlbum(folder != null);
@@ -582,6 +617,11 @@ public final class MainActivity extends AppCompatActivity {
     pager.registerOnPageChangeCallback(
         new ViewPager2.OnPageChangeCallback() {
           @Override
+          public void onPageScrolled(int position, float positionOffset, int positionOffsetPixels) {
+            if (pagerLockHeld) motionRefreshLock.pulse(pagerLockToken, pager);
+          }
+
+          @Override
           public void onPageSelected(int position) {
             if (!syncingTabs && tab.isHome() && position < homeTabs.size())
               selectTab(homeTabs.get(position));
@@ -589,6 +629,14 @@ public final class MainActivity extends AppCompatActivity {
 
           @Override
           public void onPageScrollStateChanged(int state) {
+            boolean active = state != ViewPager2.SCROLL_STATE_IDLE;
+            if (active && (!pagerLockHeld || !motionRefreshLock.hasHolder(pagerLockToken))) {
+              pagerLockHeld = true;
+              motionRefreshLock.acquire(pagerLockToken, pager);
+            } else if (!active && pagerLockHeld) {
+              pagerLockHeld = false;
+              motionRefreshLock.release(pagerLockToken);
+            }
             if (!syncingTabs && state == ViewPager2.SCROLL_STATE_IDLE && tab != headerTab)
               updateHeader();
           }
@@ -610,6 +658,7 @@ public final class MainActivity extends AppCompatActivity {
     var standaloneCoordinator = new androidx.coordinatorlayout.widget.CoordinatorLayout(this);
     standaloneHost.addView(standaloneCoordinator, -1, -1);
     standaloneHeader = new AppBarLayout(this);
+    DisplayRefresh.requestHighFrameRate(standaloneHeader);
     standaloneHeader.setBackgroundColor(color(R.color.surface));
     standaloneHeader.addOnOffsetChangedListener((bar, offset) -> standaloneHeaderOffset = offset);
     standaloneCoordinator.addView(standaloneHeader, -1, -2);
@@ -873,6 +922,7 @@ public final class MainActivity extends AppCompatActivity {
       standaloneMotion.cancel();
       standaloneMotion = null;
     }
+    motionRefreshLock.release(standaloneLockToken);
   }
 
   private void setStandaloneProgress(float p) {
@@ -905,6 +955,11 @@ public final class MainActivity extends AppCompatActivity {
   }
 
   private void animateStandalone(Destination dest, boolean entering) {
+    animateStandalone(dest, entering, false);
+  }
+
+  private void animateStandalone(
+      Destination dest, boolean entering, boolean fromPredictiveBackCancel) {
     cancelStandaloneMotion();
     standaloneDest = dest;
     float target = entering ? 1f : 0f;
@@ -920,13 +975,20 @@ public final class MainActivity extends AppCompatActivity {
     homeContainer.setVisibility(View.VISIBLE);
     standaloneScrim.setVisibility(View.VISIBLE);
     standaloneHost.setVisibility(View.VISIBLE);
+    motionRefreshLock.acquire(standaloneLockToken, root);
+    if (fromPredictiveBackCancel) {
+      motionRefreshLock.startFling(standaloneLockToken, root);
+    }
     Runnable startMotion =
         () -> {
           standaloneMotion = android.animation.ValueAnimator.ofFloat(standaloneProgress, target);
           standaloneMotion.setDuration(duration);
           standaloneMotion.setInterpolator(Motion.EMPHASIZED);
           standaloneMotion.addUpdateListener(
-              frame -> setStandaloneProgress((float) frame.getAnimatedValue()));
+              frame -> {
+                setStandaloneProgress((float) frame.getAnimatedValue());
+                motionRefreshLock.pulse(standaloneLockToken, root);
+              });
           standaloneMotion.addListener(
               new android.animation.AnimatorListenerAdapter() {
                 @Override
@@ -1021,15 +1083,6 @@ public final class MainActivity extends AppCompatActivity {
     }
   }
 
-  private void setAlbumHardwareLayer(boolean active) {
-    if (albumLayerActive == active || albumFolder == null) return;
-    albumLayerActive = active;
-    int layer = active ? View.LAYER_TYPE_HARDWARE : View.LAYER_TYPE_NONE;
-    albumFolder.view.setLayerType(layer, null);
-    LibraryPage albums = pages.get(Destination.ALBUMS);
-    if (albums != null) albums.content.setLayerType(layer, null);
-  }
-
   private void cancelAlbumPreDraw() {
     if (albumPreDraw != null) {
       albumPreDraw.removeListener();
@@ -1038,12 +1091,17 @@ public final class MainActivity extends AppCompatActivity {
   }
 
   private void animateAlbum(boolean entering) {
+    animateAlbum(entering, false);
+  }
+
+  private void animateAlbum(boolean entering, boolean fromPredictiveBackCancel) {
     cancelAlbumPreDraw();
     if (albumMotion != null) {
       albumMotion.removeAllListeners();
       albumMotion.cancel();
       albumMotion = null;
     }
+    motionRefreshLock.release(albumLockToken);
     var albums = pages.get(Destination.ALBUMS);
     albums.timeline.view.stopScroll();
     albumFolder.timeline.view.stopScroll();
@@ -1064,14 +1122,20 @@ public final class MainActivity extends AppCompatActivity {
       finishAlbum(entering);
       return;
     }
-    setAlbumHardwareLayer(true);
+    motionRefreshLock.acquire(albumLockToken, root);
+    if (fromPredictiveBackCancel) {
+      motionRefreshLock.startFling(albumLockToken, root);
+    }
     Runnable startMotion =
         () -> {
           albumMotion = android.animation.ValueAnimator.ofFloat(albumProgress, target);
           albumMotion.setDuration(duration);
           albumMotion.setInterpolator(Motion.EMPHASIZED);
           albumMotion.addUpdateListener(
-              frame -> setAlbumProgress((float) frame.getAnimatedValue()));
+              frame -> {
+                setAlbumProgress((float) frame.getAnimatedValue());
+                motionRefreshLock.pulse(albumLockToken, root);
+              });
           albumMotion.addListener(
               new android.animation.AnimatorListenerAdapter() {
                 @Override
@@ -1097,7 +1161,7 @@ public final class MainActivity extends AppCompatActivity {
 
   private void finishAlbum(boolean inside) {
     cancelAlbumPreDraw();
-    setAlbumHardwareLayer(false);
+    motionRefreshLock.release(albumLockToken);
     setAlbumProgress(inside ? 1f : 0f);
     pages.get(Destination.ALBUMS).content.setVisibility(inside ? View.INVISIBLE : View.VISIBLE);
     albumFolder.view.setVisibility(inside ? View.VISIBLE : View.INVISIBLE);
@@ -3258,9 +3322,15 @@ public final class MainActivity extends AppCompatActivity {
     target.beginPassThrough();
     library.setVisibility(View.VISIBLE);
     library.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
-    applyLibraryWindowHdr();
-    bars(false);
-    flushPendingFavoritesRefresh();
+    // Defer WM color-mode/system-bar IPCs and background Favorites re-renders off Frame 0 of
+    // ACTION_UP so SwipeStage -> TileTransition runs without relayout stalls.
+    main.post(
+        () -> {
+          if (isDestroyed() || viewer != null) return;
+          applyLibraryWindowHdr();
+          bars(false);
+          flushPendingFavoritesRefresh();
+        });
   }
 
   private void finishClosingViewer(Viewer old, boolean restoreTile) {
@@ -3384,6 +3454,7 @@ public final class MainActivity extends AppCompatActivity {
 
   @Override
   protected void onStop() {
+    motionRefreshLock.detach();
     if (displayListenerRegistered) {
       DisplayManager dm = getSystemService(DisplayManager.class);
       if (dm != null) dm.unregisterDisplayListener(displayListener);
@@ -3491,7 +3562,6 @@ public final class MainActivity extends AppCompatActivity {
       albumMotion.cancel();
       albumMotion = null;
     }
-    setAlbumHardwareLayer(false);
     if (selectionBar != null) {
       selectionBar.animate().cancel();
       setSelectionBarHardwareLayer(false);

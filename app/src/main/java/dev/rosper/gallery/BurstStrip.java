@@ -42,6 +42,7 @@ final class BurstStrip extends RecyclerView.Adapter<BurstStrip.Frame> {
           }
         };
     view = new RecyclerView(a);
+    DisplayRefresh.requestHighFrameRate(view);
     view.setLayoutManager(new LinearLayoutManager(a, RecyclerView.HORIZONTAL, false));
     view.setAdapter(this);
     view.setHasFixedSize(true);

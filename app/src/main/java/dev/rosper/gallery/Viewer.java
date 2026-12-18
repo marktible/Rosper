@@ -115,13 +115,20 @@ final class Viewer {
   private ImageView poster;
   private boolean dismissing,
       firstVideoFrame,
-      swipeLayered,
       hasShownItem,
       videoMuted,
       videoLooping,
       userPausedAnimation,
       backPreviewing,
-      playerHdrDisabled;
+      playerHdrDisabled,
+      videoSurfaceBoosted,
+      scrubbingVideo,
+      closingVideoPixelCopy;
+  private final Object videoCloseToken = new Object();
+  private final Object videoScrubToken = new Object();
+  private final Object exitAnimToken = new Object();
+  private final Object backCancelToken = new Object();
+  private final Object openFinishToken = new Object();
   private int renderedHdrMode;
   private SurfaceHolder.Callback surfaceHdrCallback;
   private long pendingSeekMs = -1L;
@@ -287,6 +294,7 @@ final class Viewer {
             a::returnToLibrary);
     stage = swipe.content;
     swipe.dismissProgress = this::dismissProgress;
+    swipe.onMotionChanged = moving -> updateVideoSurfaceBoost();
     swipe.onSwipeUp = this::details;
     swipe.neighborPreview = d -> previewFor(d < 0 ? leftItem : rightItem);
     image.onViewportChanged =
@@ -453,12 +461,6 @@ final class Viewer {
     safeArea = insets;
     bar.setPadding(insets.left + a.dp(4), insets.top + a.dp(4), insets.right + a.dp(6), dp10);
     bottom.setPadding(insets.left, a.dp(4), insets.right, insets.bottom);
-  }
-
-  private void setSwipeHardwareLayer(boolean enabled) {
-    if (swipeLayered == enabled) return;
-    swipeLayered = enabled;
-    swipe.setLayerType(enabled ? View.LAYER_TYPE_HARDWARE : View.LAYER_TYPE_NONE, null);
   }
 
   private void toggleChrome() {
@@ -632,10 +634,14 @@ final class Viewer {
   }
 
   private void cancelBackRestoreAnim() {
-    if (backCancelAnim == null) return;
+    if (backCancelAnim == null) {
+      a.motionRefreshLock.release(backCancelToken);
+      return;
+    }
     backCancelAnim.removeAllListeners();
     backCancelAnim.cancel();
     backCancelAnim = null;
+    a.motionRefreshLock.release(backCancelToken);
   }
 
   void cancelBackPreview() {
@@ -654,6 +660,8 @@ final class Viewer {
       transitionChrome(endChrome);
       return;
     }
+    a.motionRefreshLock.acquire(backCancelToken, view);
+    a.motionRefreshLock.startFling(backCancelToken, view);
     ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
     anim.setDuration(dur);
     anim.setInterpolator(Motion.EMPHASIZED_DECELERATE);
@@ -665,6 +673,7 @@ final class Viewer {
           stage.setScaleY(s);
           backdrop.setAlpha(Math.round(255 * (startBg + (1f - startBg) * f)));
           transitionChrome(startChrome + (endChrome - startChrome) * f);
+          a.motionRefreshLock.pulse(backCancelToken, view);
         });
     anim.addListener(
         new AnimatorListenerAdapter() {
@@ -672,6 +681,7 @@ final class Viewer {
           public void onAnimationEnd(Animator animation) {
             if (backCancelAnim != anim) return;
             backCancelAnim = null;
+            a.motionRefreshLock.release(backCancelToken);
           }
         });
     backCancelAnim = anim;
@@ -747,6 +757,25 @@ final class Viewer {
     }
   }
 
+  private void updateVideoSurfaceBoost() {
+    if (video == null) return;
+    boolean shouldBoost =
+        swipe.moving()
+            || (videoZoom != null && videoZoom.isMoving())
+            || scrubbingVideo
+            || closingVideoPixelCopy
+            || closing;
+    if (shouldBoost == videoSurfaceBoosted) return;
+    videoSurfaceBoosted = shouldBoost;
+    float nativeFps = 0f;
+    if (!shouldBoost && player != null) {
+      Format format = player.getVideoFormat();
+      if (format != null && format.frameRate > 0f) nativeFps = format.frameRate;
+    }
+    DisplayRefresh.setVideoSurfaceFrameRate(
+        video.getVideoSurfaceView(), view, shouldBoost, nativeFps);
+  }
+
   void onHdrModeChanged() {
     if (closed) return;
     nearby.evictAll();
@@ -792,14 +821,22 @@ final class Viewer {
               @Override
               public void onScrubStart(TimeBar bar, long position) {
                 if (player != null) player.setSeekParameters(SeekParameters.CLOSEST_SYNC);
+                scrubbingVideo = true;
+                a.motionRefreshLock.acquire(videoScrubToken, view);
+                updateVideoSurfaceBoost();
               }
 
               @Override
-              public void onScrubMove(TimeBar bar, long position) {}
+              public void onScrubMove(TimeBar bar, long position) {
+                a.motionRefreshLock.pulse(videoScrubToken, view);
+              }
 
               @Override
               public void onScrubStop(TimeBar bar, long position, boolean canceled) {
                 if (player != null) player.setSeekParameters(SeekParameters.EXACT);
+                scrubbingVideo = false;
+                a.motionRefreshLock.release(videoScrubToken);
+                updateVideoSurfaceBoost();
               }
             });
       }
@@ -998,7 +1035,7 @@ final class Viewer {
       exit.removeAllListeners();
       exit.cancel();
       exit = null;
-      setSwipeHardwareLayer(false);
+      a.motionRefreshLock.release(exitAnimToken);
     }
     swipe.stopMotion();
     image.stopMotion();
@@ -1013,7 +1050,6 @@ final class Viewer {
     bottom.animate().cancel();
     int duration = a.settings.duration(160);
     if (duration == 0) {
-      setSwipeHardwareLayer(false);
       onClosed.run();
       return;
     }
@@ -1023,7 +1059,8 @@ final class Viewer {
             && video.getVideoSurfaceView() instanceof SurfaceView;
     float background = backdrop.getAlpha() / 255f;
     float chrome = bar.getVisibility() == View.VISIBLE ? bar.getAlpha() : 0f;
-    if (!videoSurface) setSwipeHardwareLayer(true);
+    updateVideoSurfaceBoost();
+    a.motionRefreshLock.acquire(exitAnimToken, view);
     exit = ValueAnimator.ofFloat(0f, 1f);
     exit.setDuration(duration);
     exit.setInterpolator(Motion.EMPHASIZED);
@@ -1036,6 +1073,7 @@ final class Viewer {
           if (!videoSurface) swipe.setAlpha(remaining);
           backdrop.setAlpha(Math.round(255 * background * remaining));
           transitionChrome(chrome * remaining);
+          a.motionRefreshLock.pulse(exitAnimToken, view);
         });
     exit.addListener(
         new AnimatorListenerAdapter() {
@@ -1044,13 +1082,13 @@ final class Viewer {
           @Override
           public void onAnimationCancel(Animator animation) {
             canceled = true;
-            setSwipeHardwareLayer(false);
+            a.motionRefreshLock.release(exitAnimToken);
           }
 
           @Override
           public void onAnimationEnd(Animator animation) {
             exit = null;
-            setSwipeHardwareLayer(false);
+            a.motionRefreshLock.release(exitAnimToken);
             if (!canceled) onClosed.run();
           }
         });
@@ -1211,6 +1249,7 @@ final class Viewer {
     closing = true;
     view.setClickable(false);
     view.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+    updateVideoSurfaceBoost();
     updatePaused();
   }
 
@@ -1308,6 +1347,7 @@ final class Viewer {
       finished.run();
       return;
     }
+    a.motionRefreshLock.acquire(openFinishToken, view);
     ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
     anim.setDuration(dur);
     anim.setInterpolator(Motion.EMPHASIZED_DECELERATE);
@@ -1316,6 +1356,7 @@ final class Viewer {
           float f = (float) v.getAnimatedValue();
           backdrop.setAlpha(Math.round(255f * (fromBg + (1f - fromBg) * f)));
           transitionChrome(fromChrome + (targetChrome - fromChrome) * f);
+          a.motionRefreshLock.pulse(openFinishToken, view);
         });
     anim.addListener(
         new AnimatorListenerAdapter() {
@@ -1324,12 +1365,14 @@ final class Viewer {
           @Override
           public void onAnimationCancel(Animator animation) {
             canceled = true;
+            a.motionRefreshLock.release(openFinishToken);
           }
 
           @Override
           public void onAnimationEnd(Animator animation) {
             if (openFinishAnim != anim) return;
             openFinishAnim = null;
+            a.motionRefreshLock.release(openFinishToken);
             restorePendingTile();
             if (!canceled && !closed && !closing) finished.run();
           }
@@ -1355,6 +1398,7 @@ final class Viewer {
       anim.removeAllListeners();
       anim.cancel();
     }
+    a.motionRefreshLock.release(openFinishToken);
     if (restoreTile) restorePendingTile();
     else {
       pendingRestoreTile = null;
@@ -1389,7 +1433,7 @@ final class Viewer {
       exit.removeAllListeners();
       exit.cancel();
       exit = null;
-      setSwipeHardwareLayer(false);
+      a.motionRefreshLock.release(exitAnimToken);
     }
     detailRequest++;
     detailScheduled = false;
@@ -1478,6 +1522,7 @@ final class Viewer {
     Format format = player != null ? player.getVideoFormat() : null;
     boolean hdr =
         !a.settings.hdrDisabled() && format != null && ColorInfo.isTransferHdr(format.colorInfo);
+    Runnable timeoutFallback = null;
     try {
       Bitmap frame =
           Bitmap.createBitmap(
@@ -1486,37 +1531,68 @@ final class Viewer {
               hdr ? Bitmap.Config.RGBA_F16 : Bitmap.Config.ARGB_8888,
               false,
               ColorSpace.get(hdr ? ColorSpace.Named.EXTENDED_SRGB : ColorSpace.Named.SRGB));
-      // Keep the playback surface visible until its replacement is ready to draw.
-      main.postDelayed(fallback, VIDEO_FRAME_TIMEOUT_MS);
+      // Keep the playback surface visible until its replacement is ready to draw, holding
+      // MotionLock across the async PixelCopy window so OriginOS does not step down before
+      // TileTransition or fadeOut begins.
+      closingVideoPixelCopy = true;
+      a.motionRefreshLock.acquire(videoCloseToken, view);
+      if (background < .999f || velocityX != 0f || velocityY != 0f) {
+        a.motionRefreshLock.startFling(videoCloseToken, view);
+      }
+      updateVideoSurfaceBoost();
+      Runnable postedFallback =
+          () -> {
+            try {
+              fallback.run();
+            } finally {
+              closingVideoPixelCopy = false;
+              a.motionRefreshLock.release(videoCloseToken);
+            }
+          };
+      timeoutFallback = postedFallback;
+      main.postDelayed(postedFallback, VIDEO_FRAME_TIMEOUT_MS);
       PixelCopy.request(
           surface,
           frame,
           result -> {
-            if (closed || !main.hasCallbacks(fallback)) {
+            if (closed || !main.hasCallbacks(postedFallback)) {
               frame.recycle();
+              closingVideoPixelCopy = false;
+              a.motionRefreshLock.release(videoCloseToken);
               return;
             }
-            main.removeCallbacks(fallback);
-            if (result != PixelCopy.SUCCESS) {
-              frame.recycle();
-              fallback.run();
-              return;
+            main.removeCallbacks(postedFallback);
+            try {
+              if (result != PixelCopy.SUCCESS) {
+                frame.recycle();
+                fallback.run();
+                return;
+              }
+              ImageView still = new ImageView(a);
+              Matrix transform = new Matrix();
+              transform.setRectToRect(
+                  new RectF(0, 0, width, height), bounds, Matrix.ScaleToFit.FILL);
+              still.setScaleType(ImageView.ScaleType.MATRIX);
+              still.setImageBitmap(frame);
+              still.setImageMatrix(transform);
+              still.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+              stage.addView(still, -1, -1);
+              closeVideoFrame(
+                  tile, still, bounds, duration, background, chrome, velocityX, velocityY, finished);
+            } finally {
+              closingVideoPixelCopy = false;
+              a.motionRefreshLock.release(videoCloseToken);
             }
-            ImageView still = new ImageView(a);
-            Matrix transform = new Matrix();
-            transform.setRectToRect(new RectF(0, 0, width, height), bounds, Matrix.ScaleToFit.FILL);
-            still.setScaleType(ImageView.ScaleType.MATRIX);
-            still.setImageBitmap(frame);
-            still.setImageMatrix(transform);
-            still.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-            stage.addView(still, -1, -1);
-            closeVideoFrame(
-                tile, still, bounds, duration, background, chrome, velocityX, velocityY, finished);
           },
           main);
     } catch (IllegalArgumentException | OutOfMemoryError ignored) {
-      main.removeCallbacks(fallback);
-      fallback.run();
+      if (timeoutFallback != null) main.removeCallbacks(timeoutFallback);
+      try {
+        fallback.run();
+      } finally {
+        closingVideoPixelCopy = false;
+        a.motionRefreshLock.release(videoCloseToken);
+      }
     }
   }
 
@@ -1595,7 +1671,6 @@ final class Viewer {
     if (closed) return;
     int duration = a.settings.duration(230);
     if (duration == 0) {
-      setSwipeHardwareLayer(false);
       finished.run();
       return;
     }
@@ -1604,10 +1679,13 @@ final class Viewer {
             && video.getVisibility() == View.VISIBLE
             && video.getVideoSurfaceView() instanceof SurfaceView;
     boolean fromDismiss = swipe.dismissFraction() > 0f;
+    boolean postTouch = fromDismiss || background < .999f || velocityX != 0f || velocityY != 0f;
     float travelX = fromDismiss ? Math.max(-dp46, Math.min(dp46, velocityX * .020f)) : 0f;
     float travelY = fromDismiss ? dp54 + Math.min(dp46, Math.max(0f, velocityY) * .024f) : dp18;
     float dragX = stage.getTranslationX(), dragY = stage.getTranslationY();
-    if (!videoSurface) setSwipeHardwareLayer(true);
+    updateVideoSurfaceBoost();
+    a.motionRefreshLock.acquire(exitAnimToken, view);
+    if (postTouch) a.motionRefreshLock.startFling(exitAnimToken, view);
     exit = ValueAnimator.ofFloat(0f, 1f);
     exit.setDuration(duration);
     exit.setInterpolator(Motion.EMPHASIZED);
@@ -1624,6 +1702,7 @@ final class Viewer {
           if (!videoSurface) swipe.setAlpha(remaining);
           backdrop.setAlpha(Math.round(255 * background * remaining));
           transitionChrome(chrome * remaining);
+          a.motionRefreshLock.pulse(exitAnimToken, view);
         });
     exit.addListener(
         new AnimatorListenerAdapter() {
@@ -1632,13 +1711,13 @@ final class Viewer {
           @Override
           public void onAnimationCancel(Animator animation) {
             canceled = true;
-            setSwipeHardwareLayer(false);
+            a.motionRefreshLock.release(exitAnimToken);
           }
 
           @Override
           public void onAnimationEnd(Animator animation) {
             exit = null;
-            setSwipeHardwareLayer(false);
+            a.motionRefreshLock.release(exitAnimToken);
             if (!canceled) finished.run();
           }
         });
@@ -2010,6 +2089,10 @@ final class Viewer {
             if (d == null && item.cameraRaw()) {
               Bitmap preview = Images.rawPreview(a, item, edge);
               if (preview != null) {
+                if (dimensions[0] <= 0 || dimensions[1] <= 0) {
+                  dimensions[0] = preview.getWidth();
+                  dimensions[1] = preview.getHeight();
+                }
                 d = new BitmapDrawable(a.getResources(), preview);
                 cameraPreview = true;
               }
@@ -2329,18 +2412,25 @@ final class Viewer {
     video.setShutterBackgroundColor(viewerSurfaceColor);
     video.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
     videoZoom = new ZoomVideo(a, video, this::toggleChrome);
+    videoZoom.setOnMotionChanged(moving -> updateVideoSurfaceBoost());
     stage.addView(video, -1, -1);
-    if (Build.VERSION.SDK_INT >= 35 && video.getVideoSurfaceView() instanceof SurfaceView sv) {
+    if (Build.VERSION.SDK_INT >= 33 && video.getVideoSurfaceView() instanceof SurfaceView sv) {
       surfaceHdrCallback =
           new SurfaceHolder.Callback() {
             @Override
             public void surfaceCreated(SurfaceHolder holder) {
               applyVideoSurfaceHdr();
+              if (videoSurfaceBoosted) {
+                DisplayRefresh.setVideoSurfaceFrameRate(sv, view, true, 0f);
+              }
             }
 
             @Override
             public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
               applyVideoSurfaceHdr();
+              if (videoSurfaceBoosted) {
+                DisplayRefresh.setVideoSurfaceFrameRate(sv, view, true, 0f);
+              }
             }
 
             @Override
@@ -2348,6 +2438,7 @@ final class Viewer {
           };
       sv.getHolder().addCallback(surfaceHdrCallback);
       applyVideoSurfaceHdr();
+      updateVideoSurfaceBoost();
     }
     if (preview != null) showVideoPoster(preview);
     boolean disableVideoHdr = a.settings.hdrDisabled();
@@ -2489,6 +2580,11 @@ final class Viewer {
     view.setKeepScreenOn(false);
     poster = null;
     firstVideoFrame = false;
+    videoSurfaceBoosted = false;
+    scrubbingVideo = false;
+    closingVideoPixelCopy = false;
+    a.motionRefreshLock.release(videoScrubToken);
+    a.motionRefreshLock.release(videoCloseToken);
     if (playback != null) {
       playback.setPlayer(null);
       playback.hide();
@@ -2670,6 +2766,11 @@ final class Viewer {
       exit.cancel();
       exit = null;
     }
+    a.motionRefreshLock.release(exitAnimToken);
+    a.motionRefreshLock.release(backCancelToken);
+    a.motionRefreshLock.release(openFinishToken);
+    a.motionRefreshLock.release(videoCloseToken);
+    a.motionRefreshLock.release(videoScrubToken);
     if (transition != null) {
       transition.cancel(restoreTile);
       transition = null;
@@ -2677,7 +2778,6 @@ final class Viewer {
     transitionTile = null;
     favoriteButton.animate().cancel();
     headerLabels.animate().cancel();
-    setSwipeHardwareLayer(false);
     reset(false, null, null, null);
     releasePlayer();
     releaseRegionDecoderAsync();

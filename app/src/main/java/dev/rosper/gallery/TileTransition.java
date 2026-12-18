@@ -39,7 +39,7 @@ final class TileTransition extends View {
   private final Bitmap bitmap;
   private final GallerySettings settings;
   private final DisplayRefresh.MotionLock refreshLock;
-  private boolean refreshLockHeld;
+  private boolean refreshLockHeld, deferLockRelease;
   private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
   private final Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
   private final BitmapShader shader;
@@ -93,6 +93,7 @@ final class TileTransition extends View {
       dismissDragThreshold,
       flingVelocity;
   private final int shadowSpreadOuter, shadowOffsetOuter, motionPad;
+  private final float motionSpeedPxPerSec;
   private OneShotPreDrawListener pending;
   private boolean finished;
   private float progress;
@@ -137,6 +138,8 @@ final class TileTransition extends View {
     shadowSpreadOuter = Ui.dp(context, 7);
     shadowOffsetOuter = Ui.dp(context, 5);
     motionPad = Ui.dp(context, 100);
+    float density = context.getResources().getDisplayMetrics().density;
+    motionSpeedPxPerSec = Math.max(1300f, 500f * density);
     var config = ViewConfiguration.get(context);
     slop = config.getScaledTouchSlop();
     tapTimeout = ViewConfiguration.getTapTimeout();
@@ -236,7 +239,7 @@ final class TileTransition extends View {
   void start() {
     if (refreshLock != null && !refreshLockHeld) {
       refreshLockHeld = true;
-      refreshLock.acquire(viewer);
+      refreshLock.acquire(this, viewer);
     }
     boolean tileVisible = tile.getLocalVisibleRect(tileClip);
     viewer.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
@@ -398,11 +401,34 @@ final class TileTransition extends View {
     setMeasuredDimension(w + motionPad, h + motionPad);
   }
 
+  /**
+   * Computes a bounded triangle-wave translation offset in {@code [-padPx, 0]} moving at constant
+   * {@code perAxisSpeedPxPerSec} so RenderNode velocity stays above high-refresh-rate thresholds
+   * even at slow animation speeds ({@code 0.5x}/{@code 0.75x}).
+   */
+  static float motionOffsetPx(
+      float elapsedMs, int padPx, float perAxisSpeedPxPerSec, boolean forward) {
+    if (padPx <= 0 || perAxisSpeedPxPerSec <= 0f) return 0f;
+    float dist = Math.max(0f, elapsedMs) * 0.001f * perAxisSpeedPxPerSec;
+    float period = 2f * padPx;
+    float phase = dist % period;
+    float tri = phase <= padPx ? phase : (period - phase);
+    float linear = forward ? tri : (padPx - tri);
+    return -linear;
+  }
+
   private void syncMotionOffset(float rawFraction) {
     if (motionPad <= 0) return;
     float clamped = Math.max(0f, Math.min(1f, rawFraction));
     float linear = towardViewer ? clamped : 1f - clamped;
     float offset = -motionPad * linear;
+    if (getTranslationX() != offset) setTranslationX(offset);
+    if (getTranslationY() != offset) setTranslationY(offset);
+  }
+
+  private void syncMotionOffsetElapsed(float elapsedMs) {
+    if (motionPad <= 0) return;
+    float offset = motionOffsetPx(elapsedMs, motionPad, motionSpeedPxPerSec, towardViewer);
     if (getTranslationX() != offset) setTranslationX(offset);
     if (getTranslationY() != offset) setTranslationY(offset);
   }
@@ -420,7 +446,7 @@ final class TileTransition extends View {
     lastDrawnCorner = corner;
     applyChromeAndBackdrop(backdropFactor, chromeFactor);
     syncMotionOffset(progress);
-    if (refreshLock != null && refreshLockHeld) refreshLock.pulse(viewer);
+    if (refreshLock != null && refreshLockHeld) refreshLock.pulse(this, viewer);
     invalidate();
   }
 
@@ -668,8 +694,14 @@ final class TileTransition extends View {
     float bg = currentBackdropFactor;
     float ch = currentChromeFactor;
     stopAnimator();
-    cleanup(false);
-    onDoubleTapZoom.onDoubleTap(currentBounds, corner, bg, ch, tapX, tapY);
+    deferLockRelease = true;
+    try {
+      cleanup(false, false);
+      onDoubleTapZoom.onDoubleTap(currentBounds, corner, bg, ch, tapX, tapY);
+    } finally {
+      deferLockRelease = false;
+      releaseRefreshLock();
+    }
   }
 
   boolean touch(MotionEvent event) {
@@ -900,8 +932,10 @@ final class TileTransition extends View {
   private void startAnimator(int millis) {
     animStartNanos = System.nanoTime();
     animRunning = true;
-    syncMotionOffset(0f);
-    if (postTouchFling && refreshLock != null && refreshLockHeld) refreshLock.startFling(viewer);
+    syncMotionOffsetElapsed(0f);
+    if (postTouchFling && refreshLock != null && refreshLockHeld) {
+      refreshLock.startFling(this, viewer);
+    }
     ValueAnimator a = ValueAnimator.ofFloat(0f, 1f);
     a.setDuration(millis);
     a.setInterpolator(null);
@@ -940,8 +974,8 @@ final class TileTransition extends View {
       finish();
       return;
     }
-    syncMotionOffset(rawFrac);
-    if (refreshLock != null && refreshLockHeld) refreshLock.pulse(viewer);
+    syncMotionOffsetElapsed(elapsedMs);
+    if (refreshLock != null && refreshLockHeld) refreshLock.pulse(this, viewer);
     float durationSec = animDurationMs / 1000f;
     driftX = Motion.momentumDrift(rawFrac, animVx, durationSec, animMaxDriftX);
     driftY = Motion.momentumDrift(rawFrac, animVy, durationSec, animMaxDriftY);
@@ -982,6 +1016,7 @@ final class TileTransition extends View {
       return;
     }
     if (customPath || dragging) {
+      if (dragging) postTouchFling = true;
       dragging = false;
       tracking = false;
       captureCurrentFrameInto(fromBounds, fromClip);
@@ -1016,12 +1051,20 @@ final class TileTransition extends View {
     complete.accept(towardViewer);
   }
 
-  private void cleanup(boolean restoreTile) {
-    stopAnimator();
+  private void releaseRefreshLock() {
     if (refreshLock != null && refreshLockHeld) {
       refreshLockHeld = false;
-      refreshLock.release();
+      refreshLock.release(this);
     }
+  }
+
+  private void cleanup(boolean restoreTile) {
+    cleanup(restoreTile, true);
+  }
+
+  private void cleanup(boolean restoreTile, boolean releaseLock) {
+    stopAnimator();
+    if (releaseLock) releaseRefreshLock();
     finished = true;
     releaseVelocity();
     if (pending != null) {
@@ -1032,5 +1075,11 @@ final class TileTransition extends View {
     if (restoreTile && isTileBound()) tile.setVisibility(VISIBLE);
     media.setVisibility(VISIBLE);
     viewer.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+  }
+
+  @Override
+  protected void onDetachedFromWindow() {
+    if (!deferLockRelease) releaseRefreshLock();
+    super.onDetachedFromWindow();
   }
 }

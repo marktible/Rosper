@@ -1,5 +1,7 @@
 package dev.rosper.gallery;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
 import android.annotation.SuppressLint;
 import android.graphics.*;
@@ -26,15 +28,15 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
   private int sourceWidth, sourceHeight;
   private final MediaGestures gestures;
   private final GallerySettings settings;
+  private final DisplayRefresh.MotionLock refreshLock;
+  private boolean refreshLockHeld;
   private final Paint previewPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
   private final RectF previewBounds = new RectF();
   private Bitmap fadingPreview;
   private boolean fading;
+  private ValueAnimator fadeAnim, zoomTransAnim;
   private long fadeStartNanos;
   private int fadeDurationMs;
-  private final Choreographer choreographer = Choreographer.getInstance();
-  private final Choreographer.FrameCallback fadeFrame = this::stepFade;
-  private final Choreographer.FrameCallback zoomTransitionFrame = this::stepZoomTransition;
   private boolean zoomTransitioning;
   private long zoomTransStartNanos;
   private int zoomTransDurationMs;
@@ -54,9 +56,22 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     super(c);
     DisplayRefresh.requestHighFrameRate(this);
     settings = c.settings;
+    refreshLock = c.motionRefreshLock;
     setScaleType(ScaleType.MATRIX);
     setContentDescription("Photo");
     gestures = new MediaGestures(c, this, this);
+  }
+
+  private void updateRefreshLock() {
+    if (refreshLock == null) return;
+    boolean active = zoomTransitioning || rotator != null || fading;
+    if (active && (!refreshLockHeld || !refreshLock.hasHolder(this))) {
+      refreshLockHeld = true;
+      refreshLock.acquire(this, this);
+    } else if (!active && refreshLockHeld) {
+      refreshLockHeld = false;
+      refreshLock.release(this);
+    }
   }
 
   @SuppressLint("ClickableViewAccessibility")
@@ -147,18 +162,21 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
         animation -> {
           float f = (float) animation.getAnimatedValue();
           applyRotation(from + 90f * f, fromScale + (toScale - fromScale) * f);
+          if (refreshLock != null && refreshLockHeld) refreshLock.pulse(this, this);
         });
     animator.addListener(
-        new android.animation.AnimatorListenerAdapter() {
+        new AnimatorListenerAdapter() {
           @Override
-          public void onAnimationEnd(android.animation.Animator animation) {
+          public void onAnimationEnd(Animator animation) {
             if (rotator != animator) return;
             rotator = null;
+            updateRefreshLock();
             fit();
             if (onViewportChanged != null) onViewportChanged.run();
           }
         });
     rotator = animator;
+    updateRefreshLock();
     animator.start();
   }
 
@@ -168,6 +186,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     rotator = null;
     animator.removeAllListeners();
     animator.cancel();
+    updateRefreshLock();
     if (settle) fit();
   }
 
@@ -282,8 +301,33 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     fadeDurationMs = duration;
     fadeStartNanos = System.nanoTime();
     fading = true;
+    updateRefreshLock();
     invalidate();
-    choreographer.postFrameCallback(fadeFrame);
+    ValueAnimator a = ValueAnimator.ofFloat(0f, 1f);
+    a.setDuration(duration);
+    a.setInterpolator(null);
+    a.addUpdateListener(
+        v -> {
+          if (fadeAnim == a && fading) stepFade(System.nanoTime());
+        });
+    a.addListener(
+        new AnimatorListenerAdapter() {
+          private boolean canceled;
+
+          @Override
+          public void onAnimationCancel(Animator animation) {
+            canceled = true;
+          }
+
+          @Override
+          public void onAnimationEnd(Animator animation) {
+            if (fadeAnim != a) return;
+            fadeAnim = null;
+            if (!canceled && fading) endPreviewFade();
+          }
+        });
+    fadeAnim = a;
+    a.start();
   }
 
   private void stepFade(long frameTimeNanos) {
@@ -300,15 +344,21 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
       return;
     }
     previewPaint.setAlpha(alpha);
+    if (refreshLock != null && refreshLockHeld) refreshLock.pulse(this, this);
     invalidate();
-    choreographer.postFrameCallback(fadeFrame);
   }
 
   private void endPreviewFade() {
-    if (!fading && fadingPreview == null) return;
+    if (!fading && fadingPreview == null && fadeAnim == null) return;
     fading = false;
-    choreographer.removeFrameCallback(fadeFrame);
+    if (fadeAnim != null) {
+      ValueAnimator a = fadeAnim;
+      fadeAnim = null;
+      a.removeAllListeners();
+      a.cancel();
+    }
     fadingPreview = null;
+    updateRefreshLock();
     invalidate();
   }
 
@@ -358,8 +408,35 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     zoomTransDurationMs = dur;
     zoomTransStartNanos = System.nanoTime();
     zoomTransitioning = true;
+    updateRefreshLock();
     applyZoomTransitionTransform(dw, dh, fit, startZoom, zoomTransStartCx, zoomTransStartCy);
-    choreographer.postFrameCallback(zoomTransitionFrame);
+    ValueAnimator a = ValueAnimator.ofFloat(0f, 1f);
+    a.setDuration(dur);
+    a.setInterpolator(null);
+    a.addUpdateListener(
+        v -> {
+          if (zoomTransAnim == a && zoomTransitioning) stepZoomTransition(System.nanoTime());
+        });
+    a.addListener(
+        new AnimatorListenerAdapter() {
+          private boolean canceled;
+
+          @Override
+          public void onAnimationCancel(Animator animation) {
+            canceled = true;
+          }
+
+          @Override
+          public void onAnimationEnd(Animator animation) {
+            if (zoomTransAnim != a) return;
+            zoomTransAnim = null;
+            if (!canceled && zoomTransitioning) {
+              finishZoomTransition();
+            }
+          }
+        });
+    zoomTransAnim = a;
+    a.start();
   }
 
   private void computeTargetCenter(
@@ -382,6 +459,36 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     setImageMatrix(transform);
   }
 
+  private void finishZoomTransition() {
+    Drawable d = getDrawable();
+    stopZoomTransitionAnim();
+    if (d != null
+        && d.getIntrinsicWidth() > 0
+        && d.getIntrinsicHeight() > 0
+        && getWidth() > 0
+        && getHeight() > 0) {
+      int dw = d.getIntrinsicWidth(), dh = d.getIntrinsicHeight();
+      float fit = fitScale(dw, dh);
+      zoomTransCurrentZoom = zoomTransTargetZoom;
+      zoomTransCurrentCx = zoomTransEndCx;
+      zoomTransCurrentCy = zoomTransEndCy;
+      applyZoomTransitionTransform(
+          dw, dh, fit, zoomTransTargetZoom, zoomTransEndCx, zoomTransEndCy);
+      constrain();
+    }
+    updateRefreshLock();
+  }
+
+  private void stopZoomTransitionAnim() {
+    zoomTransitioning = false;
+    if (zoomTransAnim != null) {
+      ValueAnimator a = zoomTransAnim;
+      zoomTransAnim = null;
+      a.removeAllListeners();
+      a.cancel();
+    }
+  }
+
   private void stepZoomTransition(long frameTimeNanos) {
     if (!zoomTransitioning) return;
     Drawable d = getDrawable();
@@ -390,20 +497,15 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
         || d.getIntrinsicHeight() <= 0
         || getWidth() <= 0
         || getHeight() <= 0) {
-      zoomTransitioning = false;
+      stopZoomTransitionAnim();
+      updateRefreshLock();
       return;
     }
     int dw = d.getIntrinsicWidth(), dh = d.getIntrinsicHeight();
     float fit = fitScale(dw, dh);
     float elapsedMs = Math.max(0f, (frameTimeNanos - zoomTransStartNanos) * 1e-6f);
     if (elapsedMs >= zoomTransDurationMs) {
-      zoomTransitioning = false;
-      zoomTransCurrentZoom = zoomTransTargetZoom;
-      zoomTransCurrentCx = zoomTransEndCx;
-      zoomTransCurrentCy = zoomTransEndCy;
-      applyZoomTransitionTransform(
-          dw, dh, fit, zoomTransTargetZoom, zoomTransEndCx, zoomTransEndCy);
-      constrain();
+      finishZoomTransition();
       return;
     }
     float fraction = Math.max(0f, elapsedMs / zoomTransDurationMs);
@@ -416,13 +518,13 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     zoomTransCurrentCx = cx;
     zoomTransCurrentCy = cy;
     applyZoomTransitionTransform(dw, dh, fit, z, cx, cy);
-    choreographer.postFrameCallback(zoomTransitionFrame);
+    if (refreshLock != null && refreshLockHeld) refreshLock.pulse(this, this);
   }
 
   private void cancelZoomTransition(boolean settleToValid) {
-    if (!zoomTransitioning) return;
-    zoomTransitioning = false;
-    choreographer.removeFrameCallback(zoomTransitionFrame);
+    if (!zoomTransitioning && zoomTransAnim == null) return;
+    stopZoomTransitionAnim();
+    updateRefreshLock();
     if (settleToValid) {
       if (zoomTransCurrentZoom <= 1.001f) fit();
       else constrain();
@@ -562,6 +664,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     stopRotation(true);
     gestures.cancel();
     endPreviewFade();
+    updateRefreshLock();
     super.onDetachedFromWindow();
   }
 

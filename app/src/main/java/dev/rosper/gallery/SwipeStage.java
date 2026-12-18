@@ -39,6 +39,7 @@ final class SwipeStage extends FrameLayout {
 
   NeighborPreview neighborPreview;
   Consumer<Float> dismissProgress;
+  Consumer<Boolean> onMotionChanged;
   Runnable onSwipeUp;
   private final PreviewView behind;
   private final BooleanSupplier zoomed;
@@ -56,7 +57,7 @@ final class SwipeStage extends FrameLayout {
       dismissCornerMax;
   private final GallerySettings settings;
   private final DisplayRefresh.MotionLock refreshLock;
-  private boolean refreshLockHeld;
+  private boolean refreshLockHeld, handoffLock, lastMotionActive;
   private ValueAnimator settleAnim;
   private final RectF dismissOutlineBounds = new RectF();
   private final Rect cachedDismissOutline = new Rect();
@@ -105,9 +106,16 @@ final class SwipeStage extends FrameLayout {
     pageGap = Ui.dp(c, 16);
     dismissCornerMax = Ui.dp(c, 16);
     behind = new PreviewView(c);
+    DisplayRefresh.requestHighFrameRate(behind);
     behind.setVisibility(INVISIBLE);
     addView(behind, -1, -1);
-    content = new FrameLayout(c);
+    content =
+        new FrameLayout(c) {
+          @Override
+          public boolean hasOverlappingRendering() {
+            return contentHasOverlappingRendering();
+          }
+        };
     DisplayRefresh.requestHighFrameRate(content);
     content.setOutlineProvider(
         new ViewOutlineProvider() {
@@ -149,19 +157,37 @@ final class SwipeStage extends FrameLayout {
     return true;
   }
 
+  private boolean contentHasOverlappingRendering() {
+    if (content.getChildCount() > 1) return true;
+    if (content.getChildCount() == 1 && content.getChildAt(0) instanceof ZoomImage zi) {
+      return zi.hasDetail() || zi.hasFadingPreview();
+    }
+    return false;
+  }
+
+  @Override
+  public boolean hasOverlappingRendering() {
+    return contentHasOverlappingRendering();
+  }
+
   boolean moving() {
     return axis != 0 || settling;
   }
 
   private void updateRefreshLock() {
-    if (refreshLock == null) return;
     boolean active = axis != 0 || settling;
-    if (active && !refreshLockHeld) {
+    if (onMotionChanged != null && active != lastMotionActive) {
+      lastMotionActive = active;
+      onMotionChanged.accept(active);
+    }
+    if (refreshLock == null) return;
+    boolean wantLock = active || handoffLock;
+    if (wantLock && (!refreshLockHeld || !refreshLock.hasHolder(this))) {
       refreshLockHeld = true;
-      refreshLock.acquire(this);
-    } else if (!active && refreshLockHeld) {
+      refreshLock.acquire(this, this);
+    } else if (!wantLock && refreshLockHeld) {
       refreshLockHeld = false;
-      refreshLock.release();
+      refreshLock.release(this);
     }
   }
 
@@ -278,9 +304,6 @@ final class SwipeStage extends FrameLayout {
       content.setScaleY(scale);
       updateDismissOutline(progress);
       if (dismissProgress != null) dismissProgress.accept(progress);
-    }
-    if (moved && refreshLockHeld && refreshLock != null) {
-      refreshLock.pulse(this);
     } else if (y == 0f) {
       if (content.getScaleX() != 1f || content.getScaleY() != 1f) {
         content.setScaleX(1f);
@@ -289,6 +312,9 @@ final class SwipeStage extends FrameLayout {
       if (dismissCornerRadius != 0f || content.getClipToOutline()) {
         updateDismissOutline(0f);
       }
+    }
+    if (moved && refreshLockHeld && refreshLock != null) {
+      refreshLock.pulse(this, this);
     }
     int direction = direction(x);
     boolean show = !dismissDrag && x != 0f && canPage(direction) && neighborPreview != null;
@@ -361,7 +387,7 @@ final class SwipeStage extends FrameLayout {
       blocked = true;
       if (axis != 0) {
         swallowUntilUp = true;
-        settle(0, 0f, 0f);
+        settle(0, 0f, 0f, false);
         return true;
       }
     }
@@ -408,8 +434,9 @@ final class SwipeStage extends FrameLayout {
       if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
         caughtSettle = false;
         activePointerId = MotionEvent.INVALID_POINTER_ID;
-        if (content.getTranslationX() != 0 || content.getTranslationY() != 0) settle(0, 0f, 0f);
-        else releaseVelocity();
+        if (content.getTranslationX() != 0 || content.getTranslationY() != 0) {
+          settle(0, 0f, 0f, true);
+        } else releaseVelocity();
       }
       return true;
     }
@@ -473,14 +500,20 @@ final class SwipeStage extends FrameLayout {
       caughtSettle = false;
       activePointerId = MotionEvent.INVALID_POINTER_ID;
       if (close) {
-        stopMotion();
-        dismiss.onDismiss(speedX, Math.max(0f, speedY));
-      } else settle(next, axis == 3 ? 0f : speedX, axis == 2 ? speedY : 0f);
+        handoffLock = true;
+        try {
+          stopMotion();
+          dismiss.onDismiss(speedX, Math.max(0f, speedY));
+        } finally {
+          handoffLock = false;
+          updateRefreshLock();
+        }
+      } else settle(next, axis == 3 ? 0f : speedX, axis == 2 ? speedY : 0f, true);
     }
     return true;
   }
 
-  private void settle(int next, float velocityX, float velocityY) {
+  private void settle(int next, float velocityX, float velocityY, boolean postTouchRelease) {
     stopSettle();
     releaseVelocity();
     int settledAxis = axis;
@@ -504,7 +537,9 @@ final class SwipeStage extends FrameLayout {
     settleStartNanos = System.nanoTime();
     settling = true;
     updateRefreshLock();
-    if (refreshLock != null && refreshLockHeld) refreshLock.startFling(this);
+    if (postTouchRelease && refreshLock != null && refreshLockHeld) {
+      refreshLock.startFling(this, this);
+    }
     ValueAnimator a = ValueAnimator.ofFloat(0f, 1f);
     a.setDuration(1000L);
     a.setInterpolator(null);
@@ -588,6 +623,7 @@ final class SwipeStage extends FrameLayout {
     float x = Math.max(-stride, Math.min(stride, settleToX + dx));
     float y = Math.max(-swipeUpPullLimit, Math.min(getHeight(), dy));
     move(x, y);
+    if (refreshLockHeld && refreshLock != null) refreshLock.pulse(this, this);
   }
 
   private void finish(int next) {
@@ -599,6 +635,7 @@ final class SwipeStage extends FrameLayout {
 
   @Override
   protected void onDetachedFromWindow() {
+    handoffLock = false;
     reset();
     super.onDetachedFromWindow();
   }
