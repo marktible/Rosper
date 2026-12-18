@@ -403,4 +403,166 @@ public class LibraryTest {
     assertEquals("", Library.parentFolderName("Downloads"));
     assertEquals("", Library.parentFolderName(""));
   }
+
+  @Test
+  public void resolveMediaStoreDocumentMetadataReadsDateTakenModifiedAndRelativePath() {
+    Library.MediaDocumentMetadata full =
+        Library.resolveMediaStoreDocumentMetadata(
+            "media",
+            "external_primary",
+            "Pictures/Rosper/",
+            1_720_000_000_000L,
+            1_720_000_005L,
+            999L);
+    assertEquals(1_720_000_000_000L, full.time());
+    assertEquals(1_720_000_005L, full.modified());
+    assertEquals("external_primary/Pictures/Rosper/", full.folder());
+    assertEquals("Rosper", Library.albumName(full.folder()));
+
+    // Missing datetaken falls back to date_modified * 1000; missing volume defaults to
+    // external_primary; missing trailing slash is normalized.
+    Library.MediaDocumentMetadata noTaken =
+        Library.resolveMediaStoreDocumentMetadata(
+            "media", null, "DCIM/Camera", 0L, 1_720_000_005L, 999L);
+    assertEquals(1_720_000_005_000L, noTaken.time());
+    assertEquals(1_720_000_005L, noTaken.modified());
+    assertEquals("external_primary/DCIM/Camera/", noTaken.folder());
+
+    // Missing relative_path and MediaStore timestamps fall back gracefully.
+    Library.MediaDocumentMetadata fallback =
+        Library.resolveMediaStoreDocumentMetadata("media", "external_primary", "", 0L, 0L, 12345L);
+    assertEquals(12345L, fallback.time());
+    assertEquals(12345L, fallback.modified());
+    assertEquals("media/Opened files/", fallback.folder());
+  }
+
+  @Test
+  public void originalContentUriGatesByAuthorityPermissionAndFallsBackOnErrors() {
+    assertNull(Library.originalContentUri(null, null));
+
+    int[] invocations = {0};
+    String mediaUri = "content://media/external_primary/images/media/42";
+    String origUri = mediaUri + "?requireOriginal=1";
+
+    // Granted + MediaStore -> transforms URI.
+    assertEquals(
+        origUri,
+        Library.resolveOriginalUri(
+            mediaUri,
+            "media",
+            true,
+            u -> {
+              invocations[0]++;
+              return origUri;
+            }));
+    assertEquals(1, invocations[0]);
+
+    // Permission denied -> returns original without calling setRequireOriginal.
+    assertEquals(
+        mediaUri,
+        Library.resolveOriginalUri(
+            mediaUri,
+            "media",
+            false,
+            u -> {
+              invocations[0]++;
+              return origUri;
+            }));
+    assertEquals(1, invocations[0]);
+
+    // Non-MediaStore authority (SAF) -> returns original without calling setRequireOriginal.
+    String safUri = "content://com.android.externalstorage.documents/document/primary:DCIM/a.jpg";
+    assertEquals(
+        safUri,
+        Library.resolveOriginalUri(
+            safUri,
+            "com.android.externalstorage.documents",
+            true,
+            u -> {
+              invocations[0]++;
+              return origUri;
+            }));
+    assertEquals(1, invocations[0]);
+
+    // Graceful fallback on SecurityException, UnsupportedOperationException, or null return.
+    assertEquals(
+        mediaUri,
+        Library.resolveOriginalUri(
+            mediaUri,
+            "media",
+            true,
+            u -> {
+              throw new SecurityException("denied");
+            }));
+    assertEquals(
+        mediaUri,
+        Library.resolveOriginalUri(
+            mediaUri,
+            "media",
+            true,
+            u -> {
+              throw new UnsupportedOperationException("unsupported");
+            }));
+    assertEquals(mediaUri, Library.resolveOriginalUri(mediaUri, "media", true, u -> null));
+  }
+
+  @Test
+  public void matchesDateTokenEarlyExitsForNonDateTokensAndMatchesValidDates() {
+    // Non-date words and malformed numeric tokens must be rejected by fast early-exit.
+    String[] nonDateTokens = {
+      null,
+      "",
+      "ma",
+      "sunset",
+      "vacation",
+      "camera",
+      "marshmallow",
+      "jxl",
+      "123",
+      "0042",
+      "1234",
+      "4096",
+      "20245",
+      "2024-",
+      "2024-7",
+      "2024-00",
+      "2024-13",
+      "2024/07",
+      "2024-07-",
+      "2024-07-00",
+      "2024-07-32",
+      "2024-07-151",
+      "20a4"
+    };
+    for (String token : nonDateTokens) {
+      assertFalse("Expected non-date token: " + token, Library.isPossibleDateToken(token));
+    }
+
+    // Plausible year, ISO-date, and month-name prefixes pass the fast prefilter.
+    String[] plausibleTokens = {
+      "1970", "2024", "2024-07", "2024-07-15", "jan", "january", "may", "jul", "july", "sept",
+      "september", "dec", "december"
+    };
+    for (String token : plausibleTokens) {
+      assertTrue("Expected plausible date token: " + token, Library.isPossibleDateToken(token));
+    }
+
+    long july2024 =
+        java.time.LocalDate.of(2024, 7, 15)
+            .atStartOfDay(java.time.ZoneId.systemDefault())
+            .toInstant()
+            .toEpochMilli();
+    assertTrue(Library.matchesDateToken(july2024, "2024"));
+    assertTrue(Library.matchesDateToken(july2024, "2024-07"));
+    assertTrue(Library.matchesDateToken(july2024, "2024-07-15"));
+    assertTrue(Library.matchesDateToken(july2024, "jul"));
+    assertTrue(Library.matchesDateToken(july2024, "july"));
+    assertFalse(Library.matchesDateToken(july2024, "2023"));
+    assertFalse(Library.matchesDateToken(july2024, "2024-08"));
+    assertFalse(Library.matchesDateToken(july2024, "2024-07-16"));
+    assertFalse(Library.matchesDateToken(july2024, "jun"));
+    assertFalse(Library.matchesDateToken(july2024, "sunset"));
+    assertFalse(Library.matchesDateToken(0L, "2024"));
+    assertFalse(Library.matchesDateToken(-100L, "july"));
+  }
 }

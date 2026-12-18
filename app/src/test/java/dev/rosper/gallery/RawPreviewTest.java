@@ -183,6 +183,150 @@ public class RawPreviewTest {
   }
 
   @Test
+  public void locatesCanonCr3PortraitOrientationFromSiblingCmt1Box() throws Exception {
+    byte[] canonUuid = {
+      (byte) 0x85, (byte) 0xc0, (byte) 0xb6, (byte) 0x87,
+      (byte) 0x82, (byte) 0x0f, (byte) 0x11, (byte) 0xe0,
+      (byte) 0x81, (byte) 0x11, (byte) 0xf4, (byte) 0xce,
+      (byte) 0x46, (byte) 0x2b, (byte) 0x6a, (byte) 0x48
+    };
+
+    // Case 1: Little-endian CMT1 (Orientation = 6 / ROTATE_90) BEFORE PRVW.
+    byte[] cmt1Le = buildCmt1Box(ByteOrder.LITTLE_ENDIAN, 6);
+    File leFile = tmp.newFile("portrait_le.cr3");
+    int leExpectedOff = writeCr3WithCmt1(leFile, canonUuid, cmt1Le, 2500, true);
+    try (FileChannel ch = FileChannel.open(leFile.toPath(), StandardOpenOption.READ)) {
+      RawPreview.Location loc = RawPreview.locate(ch);
+      assertNotNull(loc);
+      assertEquals(leExpectedOff, loc.offset());
+      assertEquals(2500, loc.length());
+      assertEquals(6, loc.orientation());
+    }
+
+    // Case 2: Big-endian CMT1 (Orientation = 8 / ROTATE_270) AFTER PRVW.
+    byte[] cmt1Be = buildCmt1Box(ByteOrder.BIG_ENDIAN, 8);
+    File beFile = tmp.newFile("portrait_be.cr3");
+    int beExpectedOff = writeCr3WithCmt1(beFile, canonUuid, cmt1Be, 3200, false);
+    try (FileChannel ch = FileChannel.open(beFile.toPath(), StandardOpenOption.READ)) {
+      RawPreview.Location loc = RawPreview.locate(ch);
+      assertNotNull(loc);
+      assertEquals(beExpectedOff, loc.offset());
+      assertEquals(3200, loc.length());
+      assertEquals(8, loc.orientation());
+    }
+  }
+
+  @Test
+  public void locatesChainedIfd1AfterIfd0Exceeding256Entries() throws Exception {
+    File f = tmp.newFile("many_entries.dng");
+    int rawCount = 300;
+    int ifd0Offset = 8;
+    int ifd1Offset = ifd0Offset + 2 + rawCount * 12 + 4 + 16;
+    int smallOff = ifd1Offset + 64;
+    int smallLen = 1536;
+    int largeOff = smallOff + smallLen + 64;
+    int largeLen = 6144;
+
+    byte[] data = new byte[largeOff + largeLen];
+    ByteBuffer bb = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+    bb.put((byte) 'I').put((byte) 'I');
+    bb.putShort((short) 0x002A);
+    bb.putInt(ifd0Offset);
+
+    // IFD0: 300 entries (> MAX_IFD_ENTRIES = 256). Entry 0 has Orientation=6, entries 1..2 have a
+    // small thumbnail, entry 256 has a decoy value that would misdirect a buggy clamped nextIfd,
+    // and the real nextIfd after entry 299 points to IFD1.
+    bb.position(ifd0Offset);
+    bb.putShort((short) rawCount);
+    putIfdEntry(bb, 0x0112, 3, 1, 6);
+    putIfdEntry(bb, 0x0201, 4, 1, smallOff);
+    putIfdEntry(bb, 0x0202, 4, 1, smallLen);
+    for (int i = 3; i < rawCount; i++) {
+      putIfdEntry(bb, 0x9000 + i, 4, 1, i);
+    }
+    bb.putInt(ifd1Offset);
+
+    // IFD1: points to the full-size preview JPEG.
+    bb.position(ifd1Offset);
+    bb.putShort((short) 2);
+    putIfdEntry(bb, 0x0201, 4, 1, largeOff);
+    putIfdEntry(bb, 0x0202, 4, 1, largeLen);
+    bb.putInt(0);
+
+    System.arraycopy(fakeJpeg(smallLen), 0, data, smallOff, smallLen);
+    System.arraycopy(fakeJpeg(largeLen), 0, data, largeOff, largeLen);
+    try (RandomAccessFile raf = new RandomAccessFile(f, "rw")) {
+      raf.write(data);
+    }
+    try (FileChannel ch = FileChannel.open(f.toPath(), StandardOpenOption.READ)) {
+      RawPreview.Location loc = RawPreview.locate(ch);
+      assertNotNull(loc);
+      assertEquals(largeOff, loc.offset());
+      assertEquals(largeLen, loc.length());
+      assertEquals(6, loc.orientation());
+    }
+  }
+
+  private static byte[] buildCmt1Box(ByteOrder tiffOrder, int orientation) {
+    // 8-byte box header + 8-byte TIFF header + 2-byte count + 2x12-byte IFD entries + 4-byte nextIFD
+    int tiffLen = 8 + 2 + 24 + 4;
+    int boxSize = 8 + tiffLen;
+    byte[] box = new byte[boxSize];
+    ByteBuffer header = ByteBuffer.wrap(box, 0, 8).order(ByteOrder.BIG_ENDIAN);
+    header.putInt(boxSize);
+    header.put("CMT1".getBytes(StandardCharsets.US_ASCII));
+
+    ByteBuffer tiff = ByteBuffer.wrap(box, 8, tiffLen).order(tiffOrder);
+    if (tiffOrder == ByteOrder.LITTLE_ENDIAN) {
+      tiff.put((byte) 'I').put((byte) 'I');
+    } else {
+      tiff.put((byte) 'M').put((byte) 'M');
+    }
+    tiff.putShort((short) 0x002A);
+    tiff.putInt(8);
+    tiff.putShort((short) 2);
+    putIfdEntry(tiff, 0x0100, 4, 1, 6000); // ImageWidth
+    putIfdEntry(tiff, 0x0112, 3, 1, orientation); // Orientation (SHORT, left-justified in value field)
+    tiff.putInt(0);
+    return box;
+  }
+
+  private static int writeCr3WithCmt1(
+      File out, byte[] canonUuid, byte[] cmt1Box, int jpegLen, boolean cmt1First) throws Exception {
+    byte[] jpeg = fakeJpeg(jpegLen);
+    int prvwSize = 8 + 16 + jpegLen;
+    int uuidSize = 8 + 16 + cmt1Box.length + prvwSize;
+    int moovSize = 8 + uuidSize;
+    int ftypSize = 16;
+
+    byte[] data = new byte[ftypSize + moovSize];
+    ByteBuffer bb = ByteBuffer.wrap(data).order(ByteOrder.BIG_ENDIAN);
+    bb.putInt(ftypSize);
+    bb.put("ftypcrx \0\0\0\0".getBytes(StandardCharsets.US_ASCII));
+    bb.putInt(moovSize);
+    bb.put("moov".getBytes(StandardCharsets.US_ASCII));
+    bb.putInt(uuidSize);
+    bb.put("uuid".getBytes(StandardCharsets.US_ASCII));
+    bb.put(canonUuid);
+    if (cmt1First) bb.put(cmt1Box);
+    bb.putInt(prvwSize);
+    bb.put("PRVW".getBytes(StandardCharsets.US_ASCII));
+    bb.putInt(0);
+    bb.putShort((short) 1620);
+    bb.putShort((short) 1080);
+    bb.putInt(0);
+    bb.putInt(jpegLen);
+    int expectedOffset = bb.position();
+    bb.put(jpeg);
+    if (!cmt1First) bb.put(cmt1Box);
+
+    try (RandomAccessFile raf = new RandomAccessFile(out, "rw")) {
+      raf.write(data);
+    }
+    return expectedOffset;
+  }
+
+  @Test
   public void rejectsTruncatedAndUnknownInputsSafely() throws Exception {
     File f = tmp.newFile("bad.raw");
     try (RandomAccessFile raf = new RandomAccessFile(f, "rw")) {

@@ -2,10 +2,13 @@ package dev.rosper.gallery;
 
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
+import android.graphics.ColorSpace;
+import android.graphics.ImageDecoder;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.media.MediaMetadataRetriever;
@@ -24,6 +27,7 @@ import androidx.media3.common.Format;
 import androidx.media3.exoplayer.ExoPlayer;
 import com.google.android.material.bottomsheet.BottomSheetDialog;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import java.io.IOException;
 import java.io.InputStream;
 import java.text.DateFormat;
 import java.util.Date;
@@ -32,6 +36,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.function.IntConsumer;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -39,7 +44,8 @@ import org.json.JSONObject;
 /** File details bottom sheet with EXIF, video stream metadata, GPS Maps link, and RGB histogram. */
 @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
 final class MediaInfoSheet {
-  private static final int HISTOGRAM_BINS = 64;
+  static final int HISTOGRAM_BINS = 64;
+  private static final int HISTOGRAM_SAMPLE_EDGE = 160;
 
   private MediaInfoSheet() {}
 
@@ -89,7 +95,7 @@ final class MediaInfoSheet {
     list.addView(cameraCard, cardParams);
 
     HistogramView histogramView = null;
-    if (!selected.video() && isReadableSoftwareBitmap(displayBitmap)) {
+    if (!selected.video()) {
       histogramView = new HistogramView(a);
       histogramView.setBackground(Ui.shape(a.color(R.color.tile), a.dp(12)));
       histogramView.setVisibility(View.GONE);
@@ -137,11 +143,12 @@ final class MediaInfoSheet {
     Format videoFormat = player != null ? player.getVideoFormat() : null;
     Format audioFormat = player != null ? player.getAudioFormat() : null;
 
-    if (histogramView != null && !metadataExecutor.isShutdown()) {
+    if (histogramView != null) {
       final HistogramView targetHist = histogramView;
-      metadataExecutor.execute(
+      executeSafely(
+          metadataExecutor,
           () -> {
-            int[][] bins = computeHistogram(displayBitmap);
+            int[][] bins = computeHistogramForItem(a, selected, displayBitmap);
             if (bins == null) return;
             main.post(
                 () -> {
@@ -224,8 +231,9 @@ final class MediaInfoSheet {
           addMapsButton(a, list, new double[] {lat, lon});
         }
       }
-    } else if (!metadataExecutor.isShutdown()) {
-      metadataExecutor.execute(
+    } else {
+      executeSafely(
+          metadataExecutor,
           () -> {
             Map<String, String> fields = new LinkedHashMap<>();
             String[] summaryHolder = {""};
@@ -234,7 +242,7 @@ final class MediaInfoSheet {
               if (selected.video()) {
                 readVideoMetadata(a, selected, videoFormat, audioFormat, fields, gpsHolder);
               } else {
-                try (InputStream in = a.getContentResolver().openInputStream(selected.uri())) {
+                try (InputStream in = openExifInputStream(a, selected.uri())) {
                   ExifInterface ex = new ExifInterface(Objects.requireNonNull(in));
                   ExifFormat.Details details = ExifFormat.read(ex, knownWidth, knownHeight);
                   summaryHolder[0] = details.cameraSummary();
@@ -266,6 +274,28 @@ final class MediaInfoSheet {
     return dialog;
   }
 
+  static void executeSafely(ExecutorService executor, Runnable task) {
+    if (executor == null || task == null || executor.isShutdown()) return;
+    try {
+      executor.execute(task);
+    } catch (RejectedExecutionException ignored) {
+    }
+  }
+
+  private static InputStream openExifInputStream(Context ctx, Uri uri) throws IOException {
+    ContentResolver resolver = ctx.getContentResolver();
+    Uri original = Library.originalContentUri(ctx, uri);
+    if (!Objects.equals(original, uri)) {
+      try {
+        InputStream in = resolver.openInputStream(original);
+        if (in != null) return in;
+      } catch (SecurityException | UnsupportedOperationException ignored) {
+        // Fall back to standard URI when provider rejects requireOriginal.
+      }
+    }
+    return resolver.openInputStream(uri);
+  }
+
   private static void readVideoMetadata(
       Context ctx,
       Library.Item selected,
@@ -275,7 +305,16 @@ final class MediaInfoSheet {
       double[][] gpsHolder)
       throws Exception {
     try (MediaMetadataRetriever r = new MediaMetadataRetriever()) {
-      r.setDataSource(ctx, selected.uri());
+      Uri original = Library.originalContentUri(ctx, selected.uri());
+      if (!Objects.equals(original, selected.uri())) {
+        try {
+          r.setDataSource(ctx, original);
+        } catch (RuntimeException ignored) {
+          r.setDataSource(ctx, selected.uri());
+        }
+      } else {
+        r.setDataSource(ctx, selected.uri());
+      }
       int vw = parseInt(r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH));
       int vh = parseInt(r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT));
       int rot = parseInt(r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION));
@@ -404,33 +443,86 @@ final class MediaInfoSheet {
         && b.getHeight() > 0;
   }
 
+  private static int[][] computeHistogramForItem(
+      Context ctx, Library.Item item, Bitmap displayBitmap) {
+    if (isReadableSoftwareBitmap(displayBitmap)) {
+      int[][] bins = computeHistogram(displayBitmap);
+      if (bins != null) return bins;
+    }
+    Bitmap sample = decodeHistogramSample(ctx, item);
+    if (sample == null) return null;
+    try {
+      return computeHistogram(sample);
+    } finally {
+      sample.recycle();
+    }
+  }
+
+  private static Bitmap decodeHistogramSample(Context ctx, Library.Item item) {
+    if (ctx == null || item == null || item.uri() == null) return null;
+    try {
+      Bitmap sample =
+          ImageDecoder.decodeBitmap(
+              Images.source(ctx, item),
+              (decoder, info, src) -> {
+                decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                decoder.setMemorySizePolicy(ImageDecoder.MEMORY_POLICY_LOW_RAM);
+                decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB));
+                Images.scale(decoder, info.getSize(), HISTOGRAM_SAMPLE_EDGE);
+              });
+      Images.stripGainmap(sample);
+      return sample;
+    } catch (Exception | OutOfMemoryError ignored) {
+      return null;
+    }
+  }
+
+  static int[][] computeHistogramFromPixels(int[] pixels) {
+    if (pixels == null || pixels.length == 0) return null;
+    int[][] bins = new int[4][HISTOGRAM_BINS];
+    int counted = accumulateHistogramPixels(pixels, pixels.length, 1, bins);
+    return counted > 0 ? bins : null;
+  }
+
+  static int accumulateHistogramPixels(int[] row, int width, int step, int[][] bins) {
+    if (row == null || bins == null || bins.length < 4 || width <= 0 || step <= 0) return 0;
+    int[] rBins = bins[0];
+    int[] gBins = bins[1];
+    int[] bBins = bins[2];
+    int[] lBins = bins[3];
+    int limit = Math.min(width, row.length);
+    int shift = 8 - 6; // 256 -> 64 bins
+    int counted = 0;
+    for (int x = 0; x < limit; x += step) {
+      int c = row[x];
+      if ((c >>> 24) == 0) continue;
+      int r = (c >> 16) & 0xff;
+      int g = (c >> 8) & 0xff;
+      int bl = c & 0xff;
+      int lum = (54 * r + 183 * g + 19 * bl) >> 8;
+      rBins[r >> shift]++;
+      gBins[g >> shift]++;
+      bBins[bl >> shift]++;
+      lBins[lum >> shift]++;
+      counted++;
+    }
+    return counted;
+  }
+
   private static int[][] computeHistogram(Bitmap b) {
     if (!isReadableSoftwareBitmap(b)) return null;
     try {
       int w = b.getWidth(), h = b.getHeight();
-      int step = Math.max(1, Math.max(w, h) / 160);
-      int[] rBins = new int[HISTOGRAM_BINS];
-      int[] gBins = new int[HISTOGRAM_BINS];
-      int[] bBins = new int[HISTOGRAM_BINS];
-      int[] lBins = new int[HISTOGRAM_BINS];
+      int step = Math.max(1, Math.max(w, h) / HISTOGRAM_SAMPLE_EDGE);
+      int[][] bins = new int[4][HISTOGRAM_BINS];
       int[] row = new int[w];
-      int shift = 8 - 6; // 256 -> 64 bins
+      int counted = 0;
       for (int y = 0; y < h; y += step) {
         if (b.isRecycled()) return null;
         b.getPixels(row, 0, w, 0, y, w, 1);
-        for (int x = 0; x < w; x += step) {
-          int c = row[x];
-          int r = (c >> 16) & 0xff;
-          int g = (c >> 8) & 0xff;
-          int bl = c & 0xff;
-          int lum = (54 * r + 183 * g + 19 * bl) >> 8;
-          rBins[r >> shift]++;
-          gBins[g >> shift]++;
-          bBins[bl >> shift]++;
-          lBins[lum >> shift]++;
-        }
+        counted += accumulateHistogramPixels(row, w, step, bins);
       }
-      return new int[][] {rBins, gBins, bBins, lBins};
+      return counted > 0 ? bins : null;
     } catch (RuntimeException ignored) {
       return null;
     }

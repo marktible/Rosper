@@ -66,7 +66,7 @@ final class GallerySettings {
       hdrBrightnessValue,
       photoSortValue,
       albumSortValue;
-  private AlertDialog scheduleDialog;
+  private AlertDialog activeDialog;
   private final SharedPreferences.OnSharedPreferenceChangeListener listener =
       (sharedPreferences, key) -> syncCache();
 
@@ -109,10 +109,27 @@ final class GallerySettings {
 
   void close() {
     prefs.unregisterOnSharedPreferenceChangeListener(listener);
-    if (scheduleDialog != null) {
-      scheduleDialog.dismiss();
-      scheduleDialog = null;
+    dismissActiveDialog();
+  }
+
+  private void dismissActiveDialog() {
+    AlertDialog dialog = activeDialog;
+    activeDialog = null;
+    if (dialog != null && dialog.isShowing()) {
+      dialog.dismiss();
     }
+  }
+
+  private void showDialog(MaterialAlertDialogBuilder builder) {
+    if (a.isFinishing() || a.isDestroyed()) return;
+    dismissActiveDialog();
+    AlertDialog dialog = builder.create();
+    dialog.setOnDismissListener(
+        d -> {
+          if (activeDialog == dialog) activeDialog = null;
+        });
+    activeDialog = dialog;
+    dialog.show();
   }
 
   private void syncCache() {
@@ -269,20 +286,20 @@ final class GallerySettings {
   }
 
   void showHdrDialog(Runnable onChanged) {
-    new MaterialAlertDialogBuilder(a)
-        .setTitle("HDR brightness")
-        .setSingleChoiceItems(
-            HDR_LABELS,
-            hdrBrightnessChoice,
-            (d, which) -> {
-              prefs.edit().putInt("hdrBrightness", which).apply();
-              syncCache();
-              if (hdrBrightnessValue != null) hdrBrightnessValue.setText(HDR_LABELS[which]);
-              d.dismiss();
-              a.onHdrSettingsChanged();
-              if (onChanged != null) onChanged.run();
-            })
-        .show();
+    showDialog(
+        new MaterialAlertDialogBuilder(a)
+            .setTitle("HDR brightness")
+            .setSingleChoiceItems(
+                HDR_LABELS,
+                hdrBrightnessChoice,
+                (d, which) -> {
+                  prefs.edit().putInt("hdrBrightness", which).apply();
+                  syncCache();
+                  if (hdrBrightnessValue != null) hdrBrightnessValue.setText(HDR_LABELS[which]);
+                  d.dismiss();
+                  a.onHdrSettingsChanged();
+                  if (onChanged != null) onChanged.run();
+                }));
   }
 
   int photoSort() {
@@ -324,25 +341,24 @@ final class GallerySettings {
     String key = albums ? "albumSort" : "photoSort";
     String[] labels = albums ? ALBUM_SORT_LABELS : PHOTO_SORT_LABELS;
     int current = albums ? albumSortChoice : photoSortChoice;
-    new MaterialAlertDialogBuilder(a)
-        .setTitle(title)
-        .setSingleChoiceItems(
-            labels,
-            current,
-            (dialog, index) -> {
-              prefs.edit().putInt(key, index).apply();
-              syncCache();
-              if (albums && albumSortValue != null) albumSortValue.setText(labels[index]);
-              if (!albums && photoSortValue != null) photoSortValue.setText(labels[index]);
-              dialog.dismiss();
-              a.onLibraryPreferencesChanged();
-            })
-        .show();
+    showDialog(
+        new MaterialAlertDialogBuilder(a)
+            .setTitle(title)
+            .setSingleChoiceItems(
+                labels,
+                current,
+                (dialog, index) -> {
+                  prefs.edit().putInt(key, index).apply();
+                  syncCache();
+                  if (albums && albumSortValue != null) albumSortValue.setText(labels[index]);
+                  if (!albums && photoSortValue != null) photoSortValue.setText(labels[index]);
+                  dialog.dismiss();
+                  a.onLibraryPreferencesChanged();
+                }));
   }
 
   void showTrashScheduleDialog() {
-    if (scheduleDialog != null) scheduleDialog.dismiss();
-    scheduleDialog =
+    showDialog(
         new MaterialAlertDialogBuilder(a)
             .setTitle("Auto-delete after")
             .setSingleChoiceItems(
@@ -354,9 +370,7 @@ final class GallerySettings {
                   if (trashScheduleValue != null) trashScheduleValue.setText(TRASH_LABELS[index]);
                   dialog.dismiss();
                   a.trashSettingsChanged();
-                })
-            .setOnDismissListener(d -> scheduleDialog = null)
-            .show();
+                }));
   }
 
   List<Destination> tabs() {
@@ -773,19 +787,19 @@ final class GallerySettings {
     var value = (TextView) row.getChildAt(1);
     row.setOnClickListener(
         v ->
-            new MaterialAlertDialogBuilder(a)
-                .setTitle(name)
-                .setSingleChoiceItems(
-                    labels,
-                    choice(key, labels.length, fallback),
-                    (dialog, index) -> {
-                      prefs.edit().putInt(key, index).apply();
-                      syncCache();
-                      value.setText(labels[index]);
-                      dialog.dismiss();
-                      changed.accept(index);
-                    })
-                .show());
+            showDialog(
+                new MaterialAlertDialogBuilder(a)
+                    .setTitle(name)
+                    .setSingleChoiceItems(
+                        labels,
+                        choice(key, labels.length, fallback),
+                        (dialog, index) -> {
+                          prefs.edit().putInt(key, index).apply();
+                          syncCache();
+                          value.setText(labels[index]);
+                          dialog.dismiss();
+                          changed.accept(index);
+                        })));
     return value;
   }
 

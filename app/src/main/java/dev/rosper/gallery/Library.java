@@ -75,11 +75,39 @@ final class Library {
 
   static boolean isPhotoOrVideoUri(Uri uri) {
     if (uri == null) return false;
-    List<String> path = uri.getPathSegments();
-    return MediaStore.AUTHORITY.equals(uri.getAuthority())
+    return isPhotoOrVideoUri(uri.getAuthority(), uri.getPathSegments());
+  }
+
+  static boolean isPhotoOrVideoUri(String authority, List<String> path) {
+    return MediaStore.AUTHORITY.equals(authority)
+        && path != null
         && path.size() == 4
         && ("images".equals(path.get(1)) || "video".equals(path.get(1)))
         && "media".equals(path.get(2));
+  }
+
+  static <T> T resolveOriginalUri(
+      T uri,
+      String authority,
+      boolean hasMediaLocationPermission,
+      java.util.function.UnaryOperator<T> requireOriginal) {
+    if (uri == null || !hasMediaLocationPermission || !MediaStore.AUTHORITY.equals(authority)) {
+      return uri;
+    }
+    try {
+      T original = requireOriginal.apply(uri);
+      return original != null ? original : uri;
+    } catch (SecurityException | UnsupportedOperationException ignored) {
+      return uri;
+    }
+  }
+
+  static Uri originalContentUri(Context ctx, Uri uri) {
+    if (ctx == null || uri == null) return uri;
+    boolean granted =
+        ctx.checkSelfPermission(android.Manifest.permission.ACCESS_MEDIA_LOCATION)
+            == android.content.pm.PackageManager.PERMISSION_GRANTED;
+    return resolveOriginalUri(uri, uri.getAuthority(), granted, MediaStore::setRequireOriginal);
   }
 
   private static final long DAY_MILLIS = 24L * 60 * 60 * 1000;
@@ -630,32 +658,90 @@ final class Library {
     return folder;
   }
 
-  private static boolean matchesDateToken(long timeMs, String token) {
-    if (timeMs <= 0L || token.length() < 3 || token.length() > 10) return false;
+  private static int parseDigits(String s, int start, int end) {
+    int value = 0;
+    for (int i = start; i < end; i++) {
+      char c = s.charAt(i);
+      if (c < '0' || c > '9') return -1;
+      value = value * 10 + (c - '0');
+    }
+    return value;
+  }
+
+  static boolean isPossibleDateToken(String token) {
+    if (token == null) return false;
+    int len = token.length();
+    if (len < 3 || len > 10) return false;
+    char first = token.charAt(0);
+    if (first >= '0' && first <= '9') {
+      if (len != 4 && len != 7 && len != 10) return false;
+      int year = parseDigits(token, 0, 4);
+      if (year < 1969 || year > 2999) return false;
+      if (len >= 7) {
+        if (token.charAt(4) != '-') return false;
+        int month = parseDigits(token, 5, 7);
+        if (month < 1 || month > 12) return false;
+      }
+      if (len == 10) {
+        if (token.charAt(7) != '-') return false;
+        int day = parseDigits(token, 8, 10);
+        if (day < 1 || day > 31) return false;
+      }
+      return true;
+    }
+    if (len > 9) return false;
+    for (int i = 0; i < MONTH_NAMES_LOWER.length; i++) {
+      if (MONTH_NAMES_LOWER[i].startsWith(token)) return true;
+    }
+    return false;
+  }
+
+  static boolean matchesDateToken(long timeMs, String token) {
+    if (timeMs <= 0L || !isPossibleDateToken(token)) return false;
     java.time.LocalDate date =
         java.time.Instant.ofEpochMilli(timeMs).atZone(java.time.ZoneId.systemDefault()).toLocalDate();
     char first = token.charAt(0);
     if (first >= '0' && first <= '9') {
-      String year = Integer.toString(date.getYear());
-      if (token.equals(year)) return true;
-      if (token.length() >= 6 && token.startsWith(year) && token.charAt(4) == '-') {
-        int m = date.getMonthValue();
-        String ym = m < 10 ? year + "-0" + m : year + "-" + m;
-        if (token.equals(ym)) return true;
-        int d = date.getDayOfMonth();
-        String ymd = d < 10 ? ym + "-0" + d : ym + "-" + d;
-        return token.equals(ymd);
-      }
-      return false;
+      if (date.getYear() != parseDigits(token, 0, 4)) return false;
+      if (token.length() == 4) return true;
+      if (date.getMonthValue() != parseDigits(token, 5, 7)) return false;
+      if (token.length() == 7) return true;
+      return date.getDayOfMonth() == parseDigits(token, 8, 10);
     }
     String month = MONTH_NAMES_LOWER[date.getMonthValue() - 1];
     return month.startsWith(token);
   }
 
+  record MediaDocumentMetadata(long time, long modified, String folder) {}
+
+  static MediaDocumentMetadata resolveMediaStoreDocumentMetadata(
+      String authority,
+      String volumeName,
+      String relativePath,
+      long dateTakenMs,
+      long dateModifiedSec,
+      long fallbackLastModifiedMs) {
+    long modified = dateModifiedSec > 0L ? dateModifiedSec : fallbackLastModifiedMs;
+    long time =
+        dateTakenMs > 0L
+            ? dateTakenMs
+            : (dateModifiedSec > 0L ? dateModifiedSec * 1000L : fallbackLastModifiedMs);
+    String folder;
+    if (relativePath != null && !relativePath.isEmpty()) {
+      String volume = or(volumeName, "external_primary");
+      folder = withTrailingSlash(volume, relativePath);
+    } else {
+      folder = authority + "/Opened files/";
+    }
+    return new MediaDocumentMetadata(time, modified, folder);
+  }
+
   static Item document(Context c, Uri uri) throws IOException {
     String name = or(uri.getLastPathSegment(), "Untitled");
     String mime = or(c.getContentResolver().getType(uri), "");
-    long size = 0, modified = 0;
+    boolean mediaStore = isMediaStoreUri(uri);
+    long size = 0, modified = 0, time = 0, duration = 0;
+    String folder = uri.getAuthority() + "/Opened files/";
     try (Cursor cur = c.getContentResolver().query(uri, null, null, null, null)) {
       if (cur == null || !cur.moveToFirst()) throw new IOException("This file is unavailable.");
       int n = cur.getColumnIndex(OpenableColumns.DISPLAY_NAME);
@@ -664,16 +750,41 @@ final class Library {
       if (n >= 0) name = or(cur.getString(n), name);
       if (s >= 0) size = cur.getLong(s);
       if (m >= 0) modified = cur.getLong(m);
+      time = modified;
+      if (mediaStore) {
+        int mimeCol = cur.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE);
+        if (mime.isEmpty() && mimeCol >= 0) mime = or(cur.getString(mimeCol), mime);
+        int takenCol = cur.getColumnIndex("datetaken");
+        int modCol = cur.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED);
+        int relCol = cur.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH);
+        int volCol = cur.getColumnIndex(MediaStore.MediaColumns.VOLUME_NAME);
+        int durCol = cur.getColumnIndex("duration");
+        long dateTaken = takenCol >= 0 ? cur.getLong(takenCol) : 0L;
+        long dateModified = modCol >= 0 ? cur.getLong(modCol) : 0L;
+        String relPath = relCol >= 0 ? cur.getString(relCol) : null;
+        String volume = volCol >= 0 ? cur.getString(volCol) : null;
+        MediaDocumentMetadata meta =
+            resolveMediaStoreDocumentMetadata(
+                String.valueOf(uri.getAuthority()),
+                volume,
+                relPath,
+                dateTaken,
+                dateModified,
+                modified);
+        time = meta.time();
+        modified = meta.modified();
+        folder = meta.folder();
+        if (durCol >= 0) duration = Math.max(0L, cur.getLong(durCol));
+      }
     }
     if (isTrashedDocument(uri, name)) throw new IOException("This file is in Trash.");
-    String folder = uri.getAuthority() + "/Opened files/";
-    if (DocumentsContract.isDocumentUri(c, uri)) {
+    if (!mediaStore && DocumentsContract.isDocumentUri(c, uri)) {
       String path = DocumentsContract.getDocumentId(uri);
       int split = path.lastIndexOf('/');
       if (split >= 0) folder = folder(uri, path.substring(0, split));
     }
     boolean video = mime.startsWith("video/") || hasVideoExtension(name);
-    return new Item(uri, name, mime, folder, modified, size, modified, video);
+    return new Item(uri, name, mime, folder, time, size, modified, video, 0L, video ? duration : 0L);
   }
 
   private static String folder(Uri uri, String parent) {

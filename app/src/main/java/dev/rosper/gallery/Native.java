@@ -42,6 +42,8 @@ final class Native {
 
   static native byte[] thumbnailJpeg(long id) throws IOException;
 
+  static native byte[] exifBytes(long id) throws IOException;
+
   static native void close(long id);
 
   static native void exportJpeg(long id, int fd) throws IOException;

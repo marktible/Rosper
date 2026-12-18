@@ -734,6 +734,21 @@ impl Photo {
         })
     }
 
+    pub fn exif_bytes(&self) -> Option<Vec<u8>> {
+        let Source::Jxl(image, _) = &self.source else {
+            return None;
+        };
+        let image = image.lock().unwrap_or_else(|e| e.into_inner());
+        let AuxBoxData::Data(raw) = image.aux_boxes().first_exif().ok()? else {
+            return None;
+        };
+        let tiff = raw.payload().get(raw.tiff_header_offset() as usize..)?;
+        if tiff.is_empty() || tiff.len() > 2 * MIB {
+            return None;
+        }
+        Some(tiff.to_vec())
+    }
+
     pub fn export(&self, writer: impl Write) -> Result<()> {
         match &self.source {
             Source::Jxl(img, _) => img
@@ -2220,5 +2235,64 @@ mod tests {
         photo.render(0, -1, &mut out, 6 * 4).unwrap();
         assert_eq!(&out[0..4], &[40, 40, 40, 255]);
         assert_eq!(&out[5 * 4..6 * 4], &[200, 200, 200, 255]);
+    }
+
+    #[test]
+    fn exif_bytes_returns_raw_tiff_payload_for_jxl_only() {
+        let exif_raw = build_exif_raw(&[
+            ascii_field(exif::Tag::Make, b"RosperCam"),
+            ascii_field(exif::Tag::Model, b"RC-1"),
+            ascii_field(exif::Tag::GPSLatitudeRef, b"N"),
+            rational_field(exif::Tag::GPSLatitude, &[(37, 1), (46, 1), (2964, 100)]),
+            ascii_field(exif::Tag::GPSLongitudeRef, b"W"),
+            rational_field(exif::Tag::GPSLongitude, &[(122, 1), (25, 1), (984, 100)]),
+        ]);
+        let jxl_bytes = wrap_jxl_with_exif(include_bytes!("../tests/fixtures/alpha.jxl"), &exif_raw);
+        let jxl_file = TempTestFile::new("jxl", &jxl_bytes);
+        let photo = Photo::open(jxl_file.open_file(), "with_exif.jxl", 64, 0).unwrap();
+        let extracted = photo.exif_bytes().expect("expected raw TIFF EXIF bytes");
+        assert_eq!(extracted, exif_raw);
+        let parsed = exif::Reader::new().read_raw(extracted).unwrap();
+        assert_eq!(
+            exif_ascii(&parsed, exif::Tag::Make).as_deref(),
+            Some("RosperCam")
+        );
+        assert!(extract_gps(&parsed).is_some());
+
+        // Non-zero tiff_header_offset inside the JXL Exif box (e.g. "Exif\0\0" preamble).
+        let push_box = |out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]| {
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+        };
+        let mut offset_jxl = Vec::new();
+        push_box(&mut offset_jxl, b"JXL ", b"\r\n\x87\n");
+        push_box(&mut offset_jxl, b"ftyp", b"jxl \0\0\0\0jxl ");
+        push_box(
+            &mut offset_jxl,
+            b"jxlc",
+            include_bytes!("../tests/fixtures/alpha.jxl"),
+        );
+        let mut offset_exif = Vec::with_capacity(4 + 6 + exif_raw.len());
+        offset_exif.extend_from_slice(&6u32.to_be_bytes());
+        offset_exif.extend_from_slice(b"Exif\0\0");
+        offset_exif.extend_from_slice(&exif_raw);
+        push_box(&mut offset_jxl, b"Exif", &offset_exif);
+        let offset_file = TempTestFile::new("jxl", &offset_jxl);
+        let offset_photo = Photo::open(offset_file.open_file(), "offset_exif.jxl", 64, 0).unwrap();
+        assert_eq!(offset_photo.exif_bytes().as_deref(), Some(exif_raw.as_slice()));
+
+        // Existing metadata.jxl fixture exposes valid EXIF TIFF bytes.
+        let meta = open("metadata.jxl", 128, 0);
+        let meta_exif = meta.exif_bytes().expect("metadata.jxl should expose EXIF");
+        let parsed_meta = exif::Reader::new().read_raw(meta_exif).unwrap();
+        assert_eq!(
+            exif_ascii(&parsed_meta, exif::Tag::Make).as_deref(),
+            Some("Rosper test camera")
+        );
+
+        // JXL without EXIF box and non-JXL images return None.
+        assert!(open("alpha.jxl", 64, 0).exif_bytes().is_none());
+        assert!(open("lossless.jp2", 64, 0).exif_bytes().is_none());
     }
 }

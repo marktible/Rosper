@@ -2,6 +2,8 @@ package dev.rosper.gallery;
 
 import static org.junit.Assert.*;
 
+import android.graphics.Bitmap;
+import android.graphics.ImageDecoder;
 import org.junit.Test;
 
 public class ImagesTest {
@@ -19,20 +21,44 @@ public class ImagesTest {
   }
 
   @Test
-  public void shouldDiskCacheCoversJxlRawAndSlowFallbackFormats() {
+  public void shouldDiskCacheCoversJxlRawSlowFormatsAndSafUris() {
     var jxl = new Library.Item(null, "photo.jxl", "image/jxl", "DCIM/", 0, 100, 0, false);
     var raw = new Library.Item(null, "shot.cr3", "image/x-canon-cr3", "DCIM/", 0, 100, 0, false);
+    var dng = new Library.Item(null, "shot.dng", "image/x-adobe-dng", "DCIM/", 0, 100, 0, false);
     var jp2 = new Library.Item(null, "scan.jp2", "image/jp2", "DCIM/", 0, 100, 0, false);
     var exr = new Library.Item(null, "hdr.exr", "", "DCIM/", 0, 100, 0, false);
     var tiff = new Library.Item(null, "print.TIFF", "image/tiff", "DCIM/", 0, 100, 0, false);
     var jpg = new Library.Item(null, "pic.jpg", "image/jpeg", "DCIM/", 0, 100, 0, false);
+    var heic = new Library.Item(null, "pic.heic", "image/heic", "DCIM/", 0, 100, 0, false);
 
     assertTrue(Images.shouldDiskCache(jxl));
     assertTrue(Images.shouldDiskCache(raw));
+    assertTrue(Images.shouldDiskCache(dng));
     assertTrue(Images.shouldDiskCache(jp2));
     assertTrue(Images.shouldDiskCache(exr));
     assertTrue(Images.shouldDiskCache(tiff));
     assertFalse(Images.shouldDiskCache(jpg));
+    assertFalse(Images.shouldDiskCache(heic));
+
+    // SAF / non-MediaStore URIs must be disk-cached even for JPEG/HEIC; MediaStore JPEG/HEIC stay
+    // hardware-only without disk caching.
+    assertTrue(Images.shouldDiskCache(jpg, true));
+    assertTrue(Images.shouldDiskCache(heic, true));
+    assertFalse(Images.shouldDiskCache(jpg, false));
+    assertFalse(Images.shouldDiskCache(heic, false));
+    assertTrue(Images.shouldDiskCache(dng, false));
+    assertTrue(Images.shouldDiskCache(tiff, false));
+  }
+
+  @Test
+  public void tileAllocatorUsesSoftwareOnlyWhenPersistingToDisk() {
+    assertEquals(ImageDecoder.ALLOCATOR_SOFTWARE, Images.tileAllocator(true));
+    assertEquals(ImageDecoder.ALLOCATOR_DEFAULT, Images.tileAllocator(false));
+
+    assertTrue(Images.shouldPersistDiskTile(true, false, Bitmap.Config.ARGB_8888));
+    assertFalse(Images.shouldPersistDiskTile(true, false, Bitmap.Config.HARDWARE));
+    assertFalse(Images.shouldPersistDiskTile(true, true, Bitmap.Config.ARGB_8888));
+    assertFalse(Images.shouldPersistDiskTile(false, false, Bitmap.Config.ARGB_8888));
   }
 
   @Test

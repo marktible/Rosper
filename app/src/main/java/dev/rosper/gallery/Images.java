@@ -267,6 +267,10 @@ final class Images {
   }
 
   static boolean shouldDiskCache(Library.Item item) {
+    return shouldDiskCache(item, item.uri() != null && !Library.isPhotoOrVideoUri(item.uri()));
+  }
+
+  static boolean shouldDiskCache(Library.Item item, boolean nonPhotoOrVideoUri) {
     if (item.jxl() || item.cameraRaw()) return true;
     String name = item.name();
     int dot = name.lastIndexOf('.');
@@ -274,7 +278,18 @@ final class Images {
       String ext = name.substring(dot + 1).toLowerCase(java.util.Locale.ROOT);
       if (SLOW_FALLBACK_EXTS.contains(ext)) return true;
     }
-    return item.uri() != null && !Library.isPhotoOrVideoUri(item.uri());
+    return nonPhotoOrVideoUri;
+  }
+
+  static int tileAllocator(boolean softwareForDisk) {
+    return softwareForDisk
+        ? ImageDecoder.ALLOCATOR_SOFTWARE
+        : ImageDecoder.ALLOCATOR_DEFAULT;
+  }
+
+  static boolean shouldPersistDiskTile(
+      boolean hasDiskPath, boolean fromDisk, Bitmap.Config config) {
+    return hasDiskPath && !fromDisk && config != Bitmap.Config.HARDWARE;
   }
 
   private static CacheKey key(Library.Item item, int edge) {
@@ -462,6 +477,7 @@ final class Images {
     boolean isJxl = i.jxl();
     boolean diskCached = shouldDiskCache(i);
     File path = diskCached ? diskFile(key) : null;
+    boolean softwareForDisk = path != null;
     File existing = null;
     if (path != null) {
       if (path.isFile()) {
@@ -513,7 +529,7 @@ final class Images {
         && Math.min(b.getWidth(), b.getHeight()) < Math.min(240, Math.round(edge * 0.65f))) {
       if (closed || job.cancelled) return null;
       try {
-        Bitmap sharper = tileBitmap(i, edge);
+        Bitmap sharper = tileBitmap(i, edge, softwareForDisk);
         if (sharper != null) {
           if (b.getConfig() != Bitmap.Config.HARDWARE) b.recycle();
           b = sharper;
@@ -531,7 +547,7 @@ final class Images {
           }
         } else {
           try {
-            b = tileBitmap(i, edge);
+            b = tileBitmap(i, edge, softwareForDisk);
           } catch (Exception e) {
             if (closed || job.cancelled) return null;
             if (i.cameraRaw()) b = rawPreview(ctx, i, edge);
@@ -553,7 +569,7 @@ final class Images {
         cache.evictAll();
         return null;
       }
-      if (path != null && !fromDisk && b.getConfig() != Bitmap.Config.HARDWARE) {
+      if (shouldPersistDiskTile(path != null, fromDisk, b.getConfig())) {
         Bitmap toSave = b;
         submitDiskTask(() -> saveTile(path, toSave), false);
       }
@@ -725,11 +741,12 @@ final class Images {
     }
   }
 
-  private Bitmap tileBitmap(Library.Item i, int edge) throws IOException {
+  private Bitmap tileBitmap(Library.Item i, int edge, boolean softwareForDisk) throws IOException {
     Bitmap b =
         ImageDecoder.decodeBitmap(
             source(ctx, i),
             (dec, im, src) -> {
+              if (softwareForDisk) dec.setAllocator(tileAllocator(true));
               dec.setMemorySizePolicy(ImageDecoder.MEMORY_POLICY_LOW_RAM);
               dec.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB));
               Size size = im.getSize();
@@ -852,9 +869,23 @@ final class Images {
     private float gmDisplayMin, gmDisplayMax;
     private boolean gmParsed;
 
+    private static ParcelFileDescriptor openSessionFd(Context ctx, Uri uri) throws IOException {
+      ContentResolver resolver = ctx.getContentResolver();
+      Uri original = Library.originalContentUri(ctx, uri);
+      if (!Objects.equals(original, uri)) {
+        try {
+          ParcelFileDescriptor fd = resolver.openFileDescriptor(original, "r");
+          if (fd != null) return fd;
+        } catch (SecurityException | UnsupportedOperationException ignored) {
+          // Fall back to standard URI when provider rejects requireOriginal.
+        }
+      }
+      return resolver.openFileDescriptor(uri, "r");
+    }
+
     Session(Context ctx, Library.Item i, int edge, int display) throws Exception {
       Native.configureJxlBudget(ctx);
-      try (ParcelFileDescriptor fd = ctx.getContentResolver().openFileDescriptor(i.uri(), "r")) {
+      try (ParcelFileDescriptor fd = openSessionFd(ctx, i.uri())) {
         if (fd == null) throw new IOException("Cannot open file");
         handle = Native.open(fd.detachFd(), i.name(), edge, display);
       }
@@ -988,6 +1019,11 @@ final class Images {
       JSONArray a = config == null ? null : config.optJSONArray(name);
       if (a == null) return new float[] {0f, 0f, 0f};
       return new float[] {(float) a.optDouble(0), (float) a.optDouble(1), (float) a.optDouble(2)};
+    }
+
+    synchronized byte[] exifBytes() throws IOException {
+      requireOpen();
+      return Native.exifBytes(handle);
     }
 
     synchronized void export(Context ctx, android.net.Uri uri) throws IOException {

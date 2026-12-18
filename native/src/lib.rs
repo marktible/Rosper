@@ -165,6 +165,18 @@ pub extern "system" fn Java_dev_rosper_gallery_Native_thumbnailJpeg(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rosper_gallery_Native_exifBytes(
+    env: JNIEnv,
+    _: JClass,
+    id: jlong,
+) -> jni::sys::jbyteArray {
+    call(env, |env| match photo(id)?.exif_bytes() {
+        Some(bytes) => Ok(env.byte_array_from_slice(&bytes)?.into_raw()),
+        None => Ok(std::ptr::null_mut()),
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_rosper_gallery_Native_exportJpeg(
     env: JNIEnv,
     _: JClass,

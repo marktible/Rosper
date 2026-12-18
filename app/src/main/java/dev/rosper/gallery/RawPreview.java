@@ -171,6 +171,7 @@ final class RawPreview {
     ArrayDeque<long[]> stack = new ArrayDeque<>();
     stack.push(new long[] {0L, fileSize, 0L});
     Location best = null;
+    int orientation = 0;
     int boxesSeen = 0;
     byte[] header = new byte[8];
     byte[] extSize = new byte[8];
@@ -200,6 +201,8 @@ final class RawPreview {
           if (found != null && (best == null || found.length() > best.length())) {
             best = found;
           }
+        } else if (matchesAscii(header, 4, "CMT1") && orientation == 0) {
+          orientation = readTiffOrientation(ch, payloadStart, payloadEnd);
         } else if (depth < MAX_BOX_DEPTH) {
           if (matchesAscii(header, 4, "moov")
               || matchesAscii(header, 4, "trak")
@@ -217,7 +220,47 @@ final class RawPreview {
         pos = payloadEnd;
       }
     }
+    if (best != null && best.orientation() == 0 && orientation != 0) {
+      return new Location(best.offset(), best.length(), orientation);
+    }
     return best;
+  }
+
+  private static int readTiffOrientation(FileChannel ch, long tiffStart, long tiffEnd)
+      throws IOException {
+    long tiffLen = tiffEnd - tiffStart;
+    if (tiffLen < 16) return 0;
+    byte[] head = readRange(ch, tiffStart, 8);
+    if (head == null) return 0;
+    boolean le;
+    if (head[0] == 'I' && head[1] == 'I') le = true;
+    else if (head[0] == 'M' && head[1] == 'M') le = false;
+    else return 0;
+    if (u16(head, 2, le) != 0x002A) return 0;
+    long ifdRel = u32(head, 4, le);
+    if (ifdRel < 8 || ifdRel + 2 > tiffLen) return 0;
+    long ifdOffset = tiffStart + ifdRel;
+    byte[] countBuf = readRange(ch, ifdOffset, 2);
+    if (countBuf == null) return 0;
+    int rawCount = u16(countBuf, 0, le);
+    int maxEntries = (int) Math.min(MAX_IFD_ENTRIES, (tiffEnd - ifdOffset - 2) / 12L);
+    int entryCount = Math.min(rawCount, Math.max(0, maxEntries));
+    if (entryCount == 0) return 0;
+    byte[] table = readRange(ch, ifdOffset + 2, entryCount * 12);
+    if (table == null) return 0;
+    for (int i = 0; i < entryCount; i++) {
+      int base = i * 12;
+      int tag = u16(table, base, le);
+      if (tag != 0x0112) continue;
+      int type = u16(table, base + 2, le);
+      long count = u32(table, base + 4, le);
+      if (count == 1) {
+        int val = readScalar(table, base + 8, type, le);
+        if (val >= 1 && val <= 8) return val;
+      }
+      return 0;
+    }
+    return 0;
   }
 
   private static Location extractCr3Jpeg(
@@ -260,84 +303,98 @@ final class RawPreview {
       ifdsVisited++;
       byte[] countBuf = readRange(ch, ifdOffset, 2);
       if (countBuf == null) continue;
-      int entryCount = Math.min(u16(countBuf, 0, le), MAX_IFD_ENTRIES);
-      long tableBytes = (long) entryCount * 12L + 4L;
+      int rawCount = u16(countBuf, 0, le);
+      int entryCount = Math.min(rawCount, MAX_IFD_ENTRIES);
+      boolean readNextInline = rawCount == entryCount && entryCount > 0;
+      long tableBytes = (long) entryCount * 12L + (readNextInline ? 4L : 0L);
       if (ifdOffset + 2 + tableBytes > fileSize) {
         entryCount = (int) Math.max(0L, (fileSize - ifdOffset - 2) / 12L);
+        readNextInline = false;
         tableBytes = (long) entryCount * 12L;
       }
-      if (entryCount == 0) continue;
-      byte[] table = readRange(ch, ifdOffset + 2, (int) tableBytes);
-      if (table == null) continue;
-      long jpegOff = -1L;
-      long jpegLen = -1L;
-      long stripOff = -1L;
-      long stripLen = -1L;
-      int compression = 0;
-      for (int i = 0; i < entryCount; i++) {
-        int base = i * 12;
-        int tag = u16(table, base, le);
-        int type = u16(table, base + 2, le);
-        long count = u32(table, base + 4, le);
-        long valOrOff = u32(table, base + 8, le);
-        switch (tag) {
-          case 0x0112 -> { // Orientation
-            if (orientation == 0 && count == 1) {
-              orientation = readScalar(table, base + 8, type, le);
-            }
-          }
-          case 0x0103 -> { // Compression
-            if (count == 1) compression = readScalar(table, base + 8, type, le);
-          }
-          case 0x0201 -> { // JPEGInterchangeFormat
-            if (count == 1) jpegOff = readScalarLong(table, base + 8, type, le);
-          }
-          case 0x0202 -> { // JPEGInterchangeFormatLength
-            if (count == 1) jpegLen = readScalarLong(table, base + 8, type, le);
-          }
-          case 0x0111 -> { // StripOffsets
-            if (count == 1) stripOff = readScalarLong(table, base + 8, type, le);
-          }
-          case 0x0117 -> { // StripByteCounts
-            if (count == 1) stripLen = readScalarLong(table, base + 8, type, le);
-          }
-          case 0x002E -> { // Panasonic RW2 JpgFromRaw (UNDEFINED byte array)
-            if (count >= MIN_PREVIEW_BYTES && count <= MAX_PREVIEW_BYTES) {
-              if (validJpeg(ch, fileSize, valOrOff, count)
-                  && (best == null || count > best.length())) {
-                best = new Location(valOrOff, (int) count, orientation);
+      if (entryCount > 0) {
+        byte[] table = readRange(ch, ifdOffset + 2, (int) tableBytes);
+        if (table == null) continue;
+        long jpegOff = -1L;
+        long jpegLen = -1L;
+        long stripOff = -1L;
+        long stripLen = -1L;
+        int compression = 0;
+        for (int i = 0; i < entryCount; i++) {
+          int base = i * 12;
+          int tag = u16(table, base, le);
+          int type = u16(table, base + 2, le);
+          long count = u32(table, base + 4, le);
+          long valOrOff = u32(table, base + 8, le);
+          switch (tag) {
+            case 0x0112 -> { // Orientation
+              if (orientation == 0 && count == 1) {
+                orientation = readScalar(table, base + 8, type, le);
               }
             }
-          }
-          case 0x014A -> { // SubIFDs
-            if (count == 1) {
-              queue.add(valOrOff);
-            } else if (count > 1 && count <= 16 && valOrOff + count * 4L <= fileSize) {
-              byte[] sub = readRange(ch, valOrOff, (int) (count * 4L));
-              if (sub != null) {
-                for (int s = 0; s < count; s++) queue.add(u32(sub, s * 4, le));
+            case 0x0103 -> { // Compression
+              if (count == 1) compression = readScalar(table, base + 8, type, le);
+            }
+            case 0x0201 -> { // JPEGInterchangeFormat
+              if (count == 1) jpegOff = readScalarLong(table, base + 8, type, le);
+            }
+            case 0x0202 -> { // JPEGInterchangeFormatLength
+              if (count == 1) jpegLen = readScalarLong(table, base + 8, type, le);
+            }
+            case 0x0111 -> { // StripOffsets
+              if (count == 1) stripOff = readScalarLong(table, base + 8, type, le);
+            }
+            case 0x0117 -> { // StripByteCounts
+              if (count == 1) stripLen = readScalarLong(table, base + 8, type, le);
+            }
+            case 0x002E -> { // Panasonic RW2 JpgFromRaw (UNDEFINED byte array)
+              if (count >= MIN_PREVIEW_BYTES && count <= MAX_PREVIEW_BYTES) {
+                if (validJpeg(ch, fileSize, valOrOff, count)
+                    && (best == null || count > best.length())) {
+                  best = new Location(valOrOff, (int) count, orientation);
+                }
               }
             }
+            case 0x014A -> { // SubIFDs
+              if (count == 1) {
+                queue.add(valOrOff);
+              } else if (count > 1 && count <= 16 && valOrOff + count * 4L <= fileSize) {
+                byte[] sub = readRange(ch, valOrOff, (int) (count * 4L));
+                if (sub != null) {
+                  for (int s = 0; s < count; s++) queue.add(u32(sub, s * 4, le));
+                }
+              }
+            }
+            default -> {}
           }
-          default -> {}
+        }
+        if (jpegOff > 0 && jpegLen > 0 && validJpeg(ch, fileSize, jpegOff, jpegLen)) {
+          if (best == null || jpegLen > best.length()) {
+            best = new Location(jpegOff, (int) jpegLen, orientation);
+          }
+        }
+        if (stripOff > 0
+            && stripLen >= 4096
+            && (compression == 6 || compression == 7 || compression == 0)
+            && validJpeg(ch, fileSize, stripOff, stripLen)) {
+          if (best == null || stripLen > best.length()) {
+            best = new Location(stripOff, (int) stripLen, orientation);
+          }
+        }
+        if (readNextInline && table.length >= entryCount * 12 + 4) {
+          long nextIfd = u32(table, entryCount * 12, le);
+          if (nextIfd >= 8 && nextIfd < fileSize) queue.add(nextIfd);
         }
       }
-      if (jpegOff > 0 && jpegLen > 0 && validJpeg(ch, fileSize, jpegOff, jpegLen)) {
-        if (best == null || jpegLen > best.length()) {
-          best = new Location(jpegOff, (int) jpegLen, orientation);
+      if (!readNextInline) {
+        long nextIfdPos = ifdOffset + 2L + (long) rawCount * 12L;
+        if (nextIfdPos >= 8L && nextIfdPos <= fileSize - 4L) {
+          byte[] nextBuf = readRange(ch, nextIfdPos, 4);
+          if (nextBuf != null) {
+            long nextIfd = u32(nextBuf, 0, le);
+            if (nextIfd >= 8 && nextIfd < fileSize) queue.add(nextIfd);
+          }
         }
-      }
-      if (stripOff > 0
-          && stripLen >= 4096
-          && (compression == 6 || compression == 7 || compression == 0)
-          && validJpeg(ch, fileSize, stripOff, stripLen)) {
-        if (best == null || stripLen > best.length()) {
-          best = new Location(stripOff, (int) stripLen, orientation);
-        }
-      }
-      if (table.length >= entryCount * 12 + 4) {
-        long nextIfd = u32(table, entryCount * 12, le);
-        if (nextIfd >= 8 && nextIfd < fileSize) queue.add(nextIfd);
       }
     }
     if (best != null && best.orientation() == 0 && orientation != 0) {
