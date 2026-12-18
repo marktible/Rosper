@@ -37,6 +37,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.function.IntConsumer;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -67,6 +69,21 @@ final class MediaInfoSheet {
     Ui.pad(list, 24, 20, 24, 28);
     scroll.addView(list);
     dialog.setContentView(scroll);
+    // Track detachment on the content view rather than dialog.setOnDismissListener, which
+    // Viewer.trackDialog() overwrites after create() returns.
+    AtomicBoolean cancelled = new AtomicBoolean();
+    scroll.addOnAttachStateChangeListener(
+        new View.OnAttachStateChangeListener() {
+          @Override
+          public void onViewAttachedToWindow(View v) {}
+
+          @Override
+          public void onViewDetachedFromWindow(View v) {
+            cancelled.set(true);
+          }
+        });
+    Context appCtx = a.getApplicationContext();
+    BooleanSupplier isCancelled = () -> cancelled.get() || a.isFinishing() || a.isDestroyed();
 
     var headerRow = Ui.row(a);
     TextView title = Ui.label(a, "File details", 26, a.color(R.color.ink));
@@ -148,11 +165,15 @@ final class MediaInfoSheet {
       executeSafely(
           metadataExecutor,
           () -> {
-            int[][] bins = computeHistogramForItem(a, selected, displayBitmap);
-            if (bins == null) return;
+            if (isCancelled.getAsBoolean()) return;
+            int[][] bins = computeHistogramForItem(appCtx, selected, displayBitmap, isCancelled);
+            if (bins == null || isCancelled.getAsBoolean()) return;
             main.post(
                 () -> {
-                  if (dialog.isShowing()) {
+                  if (!cancelled.get()
+                      && dialog.isShowing()
+                      && !a.isFinishing()
+                      && !a.isDestroyed()) {
                     targetHist.setData(bins[0], bins[1], bins[2], bins[3]);
                     targetHist.setVisibility(View.VISIBLE);
                   }
@@ -235,14 +256,15 @@ final class MediaInfoSheet {
       executeSafely(
           metadataExecutor,
           () -> {
+            if (isCancelled.getAsBoolean()) return;
             Map<String, String> fields = new LinkedHashMap<>();
             String[] summaryHolder = {""};
             double[][] gpsHolder = {null};
             try {
               if (selected.video()) {
-                readVideoMetadata(a, selected, videoFormat, audioFormat, fields, gpsHolder);
+                readVideoMetadata(appCtx, selected, videoFormat, audioFormat, fields, gpsHolder);
               } else {
-                try (InputStream in = openExifInputStream(a, selected.uri())) {
+                try (InputStream in = openExifInputStream(appCtx, selected.uri())) {
                   ExifInterface ex = new ExifInterface(Objects.requireNonNull(in));
                   ExifFormat.Details details = ExifFormat.read(ex, knownWidth, knownHeight);
                   summaryHolder[0] = details.cameraSummary();
@@ -255,9 +277,15 @@ final class MediaInfoSheet {
                 fields.put("Dimensions", formatDimensions(knownWidth, knownHeight));
               }
             }
+            if (isCancelled.getAsBoolean()) return;
             main.post(
                 () -> {
-                  if (!dialog.isShowing()) return;
+                  if (cancelled.get()
+                      || !dialog.isShowing()
+                      || a.isFinishing()
+                      || a.isDestroyed()) {
+                    return;
+                  }
                   if (!summaryHolder[0].isEmpty()) {
                     cameraCard.setText(summaryHolder[0]);
                     cameraCard.setVisibility(View.VISIBLE);
@@ -289,7 +317,9 @@ final class MediaInfoSheet {
       try {
         InputStream in = resolver.openInputStream(original);
         if (in != null) return in;
-      } catch (SecurityException | UnsupportedOperationException ignored) {
+      } catch (SecurityException
+          | UnsupportedOperationException
+          | IllegalArgumentException ignored) {
         // Fall back to standard URI when provider rejects requireOriginal.
       }
     }
@@ -444,15 +474,22 @@ final class MediaInfoSheet {
   }
 
   private static int[][] computeHistogramForItem(
-      Context ctx, Library.Item item, Bitmap displayBitmap) {
+      Context ctx, Library.Item item, Bitmap displayBitmap, BooleanSupplier isCancelled) {
+    if (isCancelled != null && isCancelled.getAsBoolean()) return null;
     if (isReadableSoftwareBitmap(displayBitmap)) {
-      int[][] bins = computeHistogram(displayBitmap);
+      int[][] bins = computeHistogram(displayBitmap, isCancelled);
       if (bins != null) return bins;
+      if (isCancelled != null && isCancelled.getAsBoolean()) return null;
+      // Avoid re-decoding from disk when a still-valid software bitmap produced no visible pixels
+      // (e.g., an all-transparent PNG). Fall through only if displayBitmap was recycled mid-scan.
+      if (!displayBitmap.isRecycled()) return null;
     }
+    if (isCancelled != null && isCancelled.getAsBoolean()) return null;
     Bitmap sample = decodeHistogramSample(ctx, item);
     if (sample == null) return null;
     try {
-      return computeHistogram(sample);
+      if (isCancelled != null && isCancelled.getAsBoolean()) return null;
+      return computeHistogram(sample, isCancelled);
     } finally {
       sample.recycle();
     }
@@ -509,7 +546,7 @@ final class MediaInfoSheet {
     return counted;
   }
 
-  private static int[][] computeHistogram(Bitmap b) {
+  private static int[][] computeHistogram(Bitmap b, BooleanSupplier isCancelled) {
     if (!isReadableSoftwareBitmap(b)) return null;
     try {
       int w = b.getWidth(), h = b.getHeight();
@@ -518,7 +555,7 @@ final class MediaInfoSheet {
       int[] row = new int[w];
       int counted = 0;
       for (int y = 0; y < h; y += step) {
-        if (b.isRecycled()) return null;
+        if (b.isRecycled() || (isCancelled != null && isCancelled.getAsBoolean())) return null;
         b.getPixels(row, 0, w, 0, y, w, 1);
         counted += accumulateHistogramPixels(row, w, step, bins);
       }

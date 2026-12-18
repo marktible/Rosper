@@ -437,12 +437,13 @@ public class LibraryTest {
   }
 
   @Test
-  public void originalContentUriGatesByAuthorityPermissionAndFallsBackOnErrors() {
+  public void originalContentUriGatesByAuthorityPermissionPickerAndFallsBackOnErrors() {
     assertNull(Library.originalContentUri(null, null));
 
     int[] invocations = {0};
     String mediaUri = "content://media/external_primary/images/media/42";
     String origUri = mediaUri + "?requireOriginal=1";
+    List<String> mediaPath = List.of("external_primary", "images", "media", "42");
 
     // Granted + MediaStore -> transforms URI.
     assertEquals(
@@ -450,6 +451,58 @@ public class LibraryTest {
         Library.resolveOriginalUri(
             mediaUri,
             "media",
+            mediaPath,
+            false,
+            true,
+            u -> {
+              invocations[0]++;
+              return origUri;
+            }));
+    assertEquals(1, invocations[0]);
+
+    // Already wrapped with requireOriginal -> returns as-is without re-wrapping.
+    assertEquals(
+        origUri,
+        Library.resolveOriginalUri(
+            origUri,
+            "media",
+            mediaPath,
+            true,
+            true,
+            u -> {
+              invocations[0]++;
+              return origUri;
+            }));
+    assertEquals(1, invocations[0]);
+
+    // Android 13-17 Photo Picker URIs share "media" authority -> skip setRequireOriginal.
+    String pickerUri = "content://media/picker/0/com.android.providers.media.photopicker/media/42";
+    assertEquals(
+        pickerUri,
+        Library.resolveOriginalUri(
+            pickerUri,
+            "media",
+            List.of("picker", "0", "com.android.providers.media.photopicker", "media", "42"),
+            false,
+            true,
+            u -> {
+              invocations[0]++;
+              return origUri;
+            }));
+    String pickerGetContentUri =
+        "content://media/picker_get_content/0/com.android.providers.media.photopicker/media/42";
+    assertEquals(
+        pickerGetContentUri,
+        Library.resolveOriginalUri(
+            pickerGetContentUri,
+            "media",
+            List.of(
+                "picker_get_content",
+                "0",
+                "com.android.providers.media.photopicker",
+                "media",
+                "42"),
+            false,
             true,
             u -> {
               invocations[0]++;
@@ -463,6 +516,8 @@ public class LibraryTest {
         Library.resolveOriginalUri(
             mediaUri,
             "media",
+            mediaPath,
+            false,
             false,
             u -> {
               invocations[0]++;
@@ -477,6 +532,8 @@ public class LibraryTest {
         Library.resolveOriginalUri(
             safUri,
             "com.android.externalstorage.documents",
+            List.of("document", "primary:DCIM/a.jpg"),
+            false,
             true,
             u -> {
               invocations[0]++;
@@ -484,12 +541,15 @@ public class LibraryTest {
             }));
     assertEquals(1, invocations[0]);
 
-    // Graceful fallback on SecurityException, UnsupportedOperationException, or null return.
+    // Graceful fallback on SecurityException, UnsupportedOperationException,
+    // IllegalArgumentException, or null return.
     assertEquals(
         mediaUri,
         Library.resolveOriginalUri(
             mediaUri,
             "media",
+            mediaPath,
+            false,
             true,
             u -> {
               throw new SecurityException("denied");
@@ -499,11 +559,25 @@ public class LibraryTest {
         Library.resolveOriginalUri(
             mediaUri,
             "media",
+            mediaPath,
+            false,
             true,
             u -> {
               throw new UnsupportedOperationException("unsupported");
             }));
-    assertEquals(mediaUri, Library.resolveOriginalUri(mediaUri, "media", true, u -> null));
+    assertEquals(
+        mediaUri,
+        Library.resolveOriginalUri(
+            mediaUri,
+            "media",
+            mediaPath,
+            false,
+            true,
+            u -> {
+              throw new IllegalArgumentException("unsupported media uri");
+            }));
+    assertEquals(
+        mediaUri, Library.resolveOriginalUri(mediaUri, "media", mediaPath, false, true, u -> null));
   }
 
   @Test

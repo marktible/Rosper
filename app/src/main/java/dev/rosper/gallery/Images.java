@@ -876,7 +876,9 @@ final class Images {
         try {
           ParcelFileDescriptor fd = resolver.openFileDescriptor(original, "r");
           if (fd != null) return fd;
-        } catch (SecurityException | UnsupportedOperationException ignored) {
+        } catch (SecurityException
+            | UnsupportedOperationException
+            | IllegalArgumentException ignored) {
           // Fall back to standard URI when provider rejects requireOriginal.
         }
       }

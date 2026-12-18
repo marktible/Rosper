@@ -86,18 +86,32 @@ final class Library {
         && "media".equals(path.get(2));
   }
 
+  static boolean isPickerUriPath(List<String> path) {
+    if (path == null || path.isEmpty()) return false;
+    String first = path.get(0);
+    return "picker".equals(first) || "picker_get_content".equals(first);
+  }
+
   static <T> T resolveOriginalUri(
       T uri,
       String authority,
+      List<String> path,
+      boolean alreadyOriginal,
       boolean hasMediaLocationPermission,
       java.util.function.UnaryOperator<T> requireOriginal) {
-    if (uri == null || !hasMediaLocationPermission || !MediaStore.AUTHORITY.equals(authority)) {
+    if (uri == null
+        || alreadyOriginal
+        || !hasMediaLocationPermission
+        || !MediaStore.AUTHORITY.equals(authority)
+        || isPickerUriPath(path)) {
       return uri;
     }
     try {
       T original = requireOriginal.apply(uri);
       return original != null ? original : uri;
-    } catch (SecurityException | UnsupportedOperationException ignored) {
+    } catch (SecurityException
+        | UnsupportedOperationException
+        | IllegalArgumentException ignored) {
       return uri;
     }
   }
@@ -107,7 +121,23 @@ final class Library {
     boolean granted =
         ctx.checkSelfPermission(android.Manifest.permission.ACCESS_MEDIA_LOCATION)
             == android.content.pm.PackageManager.PERMISSION_GRANTED;
-    return resolveOriginalUri(uri, uri.getAuthority(), granted, MediaStore::setRequireOriginal);
+    String authority = uri.getAuthority();
+    if (!granted || !MediaStore.AUTHORITY.equals(authority)) return uri;
+    boolean alreadyOriginal = false;
+    try {
+      alreadyOriginal =
+          Build.VERSION.SDK_INT >= 30
+              ? MediaStore.getRequireOriginal(uri)
+              : uri.getBooleanQueryParameter("requireOriginal", false);
+    } catch (RuntimeException ignored) {
+    }
+    return resolveOriginalUri(
+        uri,
+        authority,
+        uri.getPathSegments(),
+        alreadyOriginal,
+        granted,
+        MediaStore::setRequireOriginal);
   }
 
   private static final long DAY_MILLIS = 24L * 60 * 60 * 1000;
