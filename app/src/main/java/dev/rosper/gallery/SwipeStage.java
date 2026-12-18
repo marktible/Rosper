@@ -167,7 +167,7 @@ final class SwipeStage extends FrameLayout {
 
   @Override
   public boolean hasOverlappingRendering() {
-    return contentHasOverlappingRendering();
+    return behind.getVisibility() == VISIBLE || contentHasOverlappingRendering();
   }
 
   boolean moving() {

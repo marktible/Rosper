@@ -236,11 +236,15 @@ final class TileTransition extends View {
     start();
   }
 
-  void start() {
-    if (refreshLock != null && !refreshLockHeld) {
+  private void ensureRefreshLock() {
+    if (refreshLock != null && (!refreshLockHeld || !refreshLock.hasHolder(this))) {
       refreshLockHeld = true;
       refreshLock.acquire(this, viewer);
     }
+  }
+
+  void start() {
+    ensureRefreshLock();
     boolean tileVisible = tile.getLocalVisibleRect(tileClip);
     viewer.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
     if (towardViewer) media.setVisibility(INVISIBLE);
@@ -414,14 +418,16 @@ final class TileTransition extends View {
     float phase = dist % period;
     float tri = phase <= padPx ? phase : (period - phase);
     float linear = forward ? tri : (padPx - tri);
-    return -linear;
+    int rounded = Math.round(linear);
+    return rounded == 0 ? 0f : -rounded;
   }
 
   private void syncMotionOffset(float rawFraction) {
     if (motionPad <= 0) return;
     float clamped = Math.max(0f, Math.min(1f, rawFraction));
     float linear = towardViewer ? clamped : 1f - clamped;
-    float offset = -motionPad * linear;
+    int rounded = Math.round(motionPad * linear);
+    float offset = rounded == 0 ? 0f : -rounded;
     if (getTranslationX() != offset) setTranslationX(offset);
     if (getTranslationY() != offset) setTranslationY(offset);
   }
@@ -446,6 +452,7 @@ final class TileTransition extends View {
     lastDrawnCorner = corner;
     applyChromeAndBackdrop(backdropFactor, chromeFactor);
     syncMotionOffset(progress);
+    ensureRefreshLock();
     if (refreshLock != null && refreshLockHeld) refreshLock.pulse(this, viewer);
     invalidate();
   }
@@ -933,6 +940,7 @@ final class TileTransition extends View {
     animStartNanos = System.nanoTime();
     animRunning = true;
     syncMotionOffsetElapsed(0f);
+    ensureRefreshLock();
     if (postTouchFling && refreshLock != null && refreshLockHeld) {
       refreshLock.startFling(this, viewer);
     }
@@ -975,6 +983,7 @@ final class TileTransition extends View {
       return;
     }
     syncMotionOffsetElapsed(elapsedMs);
+    ensureRefreshLock();
     if (refreshLock != null && refreshLockHeld) refreshLock.pulse(this, viewer);
     float durationSec = animDurationMs / 1000f;
     driftX = Motion.momentumDrift(rawFrac, animVx, durationSec, animMaxDriftX);

@@ -354,6 +354,7 @@ public final class MainActivity extends AppCompatActivity {
       standaloneHost.setVisibility(View.VISIBLE);
     } else if (!selecting() && tab == Destination.ALBUMS && folder != null) {
       predictiveBackMode = 3;
+      cancelAlbumMotion();
       pages.get(Destination.ALBUMS).content.setVisibility(View.VISIBLE);
       albumFolder.view.setVisibility(View.VISIBLE);
     }
@@ -639,6 +640,16 @@ public final class MainActivity extends AppCompatActivity {
             }
             if (!syncingTabs && state == ViewPager2.SCROLL_STATE_IDLE && tab != headerTab)
               updateHeader();
+          }
+        });
+    pager.addOnAttachStateChangeListener(
+        new View.OnAttachStateChangeListener() {
+          @Override
+          public void onViewAttachedToWindow(View v) {}
+
+          @Override
+          public void onViewDetachedFromWindow(View v) {
+            stopPagerMotion();
           }
         });
     homeContainer.addView(nav);
@@ -937,8 +948,21 @@ public final class MainActivity extends AppCompatActivity {
     standaloneScrim.setAlpha(.16f * standaloneProgress);
   }
 
+  private void stopPagerMotion() {
+    if (pager != null
+        && pager.getChildCount() > 0
+        && pager.getChildAt(0) instanceof RecyclerView rv) {
+      rv.stopScroll();
+    }
+    if (pagerLockHeld) {
+      pagerLockHeld = false;
+      motionRefreshLock.release(pagerLockToken);
+    }
+  }
+
   private void finishStandalone(boolean inStandalone) {
     cancelStandaloneMotion();
+    if (inStandalone) stopPagerMotion();
     standaloneProgress = inStandalone ? 1f : 0f;
     homeContainer.setTranslationX(0f);
     homeContainer.setVisibility(inStandalone ? View.INVISIBLE : View.VISIBLE);
@@ -1090,11 +1114,7 @@ public final class MainActivity extends AppCompatActivity {
     }
   }
 
-  private void animateAlbum(boolean entering) {
-    animateAlbum(entering, false);
-  }
-
-  private void animateAlbum(boolean entering, boolean fromPredictiveBackCancel) {
+  private void cancelAlbumMotion() {
     cancelAlbumPreDraw();
     if (albumMotion != null) {
       albumMotion.removeAllListeners();
@@ -1102,6 +1122,14 @@ public final class MainActivity extends AppCompatActivity {
       albumMotion = null;
     }
     motionRefreshLock.release(albumLockToken);
+  }
+
+  private void animateAlbum(boolean entering) {
+    animateAlbum(entering, false);
+  }
+
+  private void animateAlbum(boolean entering, boolean fromPredictiveBackCancel) {
+    cancelAlbumMotion();
     var albums = pages.get(Destination.ALBUMS);
     albums.timeline.view.stopScroll();
     albumFolder.timeline.view.stopScroll();
@@ -1160,12 +1188,10 @@ public final class MainActivity extends AppCompatActivity {
   }
 
   private void finishAlbum(boolean inside) {
-    cancelAlbumPreDraw();
-    motionRefreshLock.release(albumLockToken);
+    cancelAlbumMotion();
     setAlbumProgress(inside ? 1f : 0f);
     pages.get(Destination.ALBUMS).content.setVisibility(inside ? View.INVISIBLE : View.VISIBLE);
     albumFolder.view.setVisibility(inside ? View.VISIBLE : View.INVISIBLE);
-    albumMotion = null;
     if (tab == Destination.ALBUMS) attachScrollHandle(activePage().timeline);
   }
 
@@ -3322,14 +3348,16 @@ public final class MainActivity extends AppCompatActivity {
     target.beginPassThrough();
     library.setVisibility(View.VISIBLE);
     library.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
-    // Defer WM color-mode/system-bar IPCs and background Favorites re-renders off Frame 0 of
-    // ACTION_UP so SwipeStage -> TileTransition runs without relayout stalls.
+    if (refreshFavorites && tab == Destination.FAVORITES) {
+      flushPendingFavoritesRefresh();
+    }
+    // Defer WM color-mode/system-bar IPCs off Frame 0 of ACTION_UP so SwipeStage -> TileTransition
+    // runs without relayout stalls; non-Favorites refreshes flush in finishClosingViewer().
     main.post(
         () -> {
           if (isDestroyed() || viewer != null) return;
           applyLibraryWindowHdr();
           bars(false);
-          flushPendingFavoritesRefresh();
         });
   }
 
@@ -3556,12 +3584,7 @@ public final class MainActivity extends AppCompatActivity {
     }
     closingViewers.clear();
     cancelStandaloneMotion();
-    cancelAlbumPreDraw();
-    if (albumMotion != null) {
-      albumMotion.removeAllListeners();
-      albumMotion.cancel();
-      albumMotion = null;
-    }
+    cancelAlbumMotion();
     if (selectionBar != null) {
       selectionBar.animate().cancel();
       setSelectionBarHardwareLayer(false);

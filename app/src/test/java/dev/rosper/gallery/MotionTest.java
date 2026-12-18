@@ -153,8 +153,9 @@ public class MotionTest {
       for (int frame = 1; frame <= totalSteps; frame++) {
         float tMs = frame * dtMs;
         float cur = TileTransition.motionOffsetPx(tMs, padPx, perAxisSpeed, forward);
-        assertTrue("Offset >= -padPx at t=" + tMs, cur >= -padPx - 1e-4f);
-        assertTrue("Offset <= 0 at t=" + tMs, cur <= 1e-4f);
+        assertEquals("Integer pixel offset at t=" + tMs, cur, Math.rint(cur), 0f);
+        assertTrue("Offset >= -padPx at t=" + tMs, cur >= -padPx);
+        assertTrue("Offset <= 0 at t=" + tMs, cur <= 0f);
         float delta = Math.abs(cur - prev);
         float diagVelocity = (float) (Math.hypot(delta, delta) / (dtMs * 0.001f));
         if (diagVelocity >= 1800f) fastFrames++;

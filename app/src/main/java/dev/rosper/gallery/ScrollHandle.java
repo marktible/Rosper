@@ -31,6 +31,7 @@ final class ScrollHandle extends View {
   private final int dp1, dp3, dp4, dp6, dp8, dp12, dp18, dp24, dp56;
   private final int primaryColor, onPrimaryColor;
   private boolean dragging, revealed, fadingOut, hasExclusion, refreshLockHeld, postDragFading;
+  private int bubbleAnimGen;
   private float grab, dragTop, fraction, dragVisual;
   private long lastExclusionUpdateMs;
   private ValueAnimator widthAnimator;
@@ -121,12 +122,24 @@ final class ScrollHandle extends View {
     return isRtl() ? -dp6 : dp6;
   }
 
+  private void resetBubbleImmediately() {
+    bubbleAnimGen++;
+    lastBubbleText = "";
+    postDragFading = false;
+    if (bubble != null) {
+      bubble.animate().setListener(null).setUpdateListener(null).cancel();
+      bubble.setAlpha(0f);
+      bubble.setVisibility(INVISIBLE);
+    }
+  }
+
   private void updateBubble(boolean visible) {
     if (bubble == null) return;
     if (!visible || timeline == null || !usable()) {
       lastBubbleText = "";
       if (bubble.getVisibility() == VISIBLE) {
-        bubble.animate().cancel();
+        int gen = ++bubbleAnimGen;
+        bubble.animate().setListener(null).setUpdateListener(null).cancel();
         int dur = a.settings.duration(170);
         if (dur == 0) {
           postDragFading = false;
@@ -143,11 +156,34 @@ final class ScrollHandle extends View {
               .scaleY(.92f)
               .setDuration(dur)
               .setInterpolator(Motion.DECELERATE)
-              .withEndAction(
-                  () -> {
-                    postDragFading = false;
-                    if (!dragging) bubble.setVisibility(INVISIBLE);
-                    updateRefreshLock();
+              .setUpdateListener(
+                  v -> {
+                    if (bubbleAnimGen == gen && refreshLockHeld) {
+                      a.motionRefreshLock.pulse(ScrollHandle.this, ScrollHandle.this);
+                    }
+                  })
+              .setListener(
+                  new AnimatorListenerAdapter() {
+                    private boolean handled;
+
+                    private void done(boolean canceled) {
+                      if (handled || bubbleAnimGen != gen) return;
+                      handled = true;
+                      bubble.animate().setListener(null).setUpdateListener(null);
+                      postDragFading = false;
+                      if (!canceled && !dragging) bubble.setVisibility(INVISIBLE);
+                      updateRefreshLock();
+                    }
+
+                    @Override
+                    public void onAnimationCancel(Animator animation) {
+                      done(true);
+                    }
+
+                    @Override
+                    public void onAnimationEnd(Animator animation) {
+                      done(false);
+                    }
                   })
               .start();
         }
@@ -157,8 +193,16 @@ final class ScrollHandle extends View {
       }
       return;
     }
+    if (postDragFading) {
+      bubbleAnimGen++;
+      bubble.animate().setListener(null).setUpdateListener(null).cancel();
+      postDragFading = false;
+      updateRefreshLock();
+    }
     String label = timeline.sectionLabelAt(fraction);
     if (label.isEmpty()) {
+      bubbleAnimGen++;
+      bubble.animate().setListener(null).setUpdateListener(null).cancel();
       if (bubble.getVisibility() == VISIBLE) bubble.setVisibility(INVISIBLE);
       return;
     }
@@ -177,11 +221,8 @@ final class ScrollHandle extends View {
             topTrack, Math.min(getHeight() - dp4 - bubbleHeight, thumbMid - bubbleHeight * .5f));
     bubble.setTranslationY(y);
     if (bubble.getVisibility() != VISIBLE || bubble.getAlpha() < .99f) {
-      bubble.animate().cancel();
-      if (postDragFading) {
-        postDragFading = false;
-        updateRefreshLock();
-      }
+      bubbleAnimGen++;
+      bubble.animate().setListener(null).setUpdateListener(null).cancel();
       bubble.setVisibility(VISIBLE);
       int dur = a.settings.duration(150);
       if (dur == 0) {
@@ -359,8 +400,8 @@ final class ScrollHandle extends View {
       widthAnimator.cancel();
       widthAnimator = null;
     }
-    postDragFading = false;
     dragVisual = 0f;
+    resetBubbleImmediately();
     updateRefreshLock();
     removeCallbacks(fade);
     boolean pinned = enabled && a.settings.pinnedScrollbar();
@@ -369,7 +410,6 @@ final class ScrollHandle extends View {
     setAlpha(pinned ? 1f : 0f);
     setTranslationX(0f);
     syncA11yFocusability();
-    updateBubble(false);
     invalidateThumb(true);
   }
 
@@ -388,12 +428,8 @@ final class ScrollHandle extends View {
       widthAnimator.cancel();
       widthAnimator = null;
     }
-    if (bubble != null) {
-      bubble.animate().cancel();
-      bubble.setVisibility(INVISIBLE);
-    }
+    resetBubbleImmediately();
     dragging = false;
-    postDragFading = false;
     updateRefreshLock();
     super.onDetachedFromWindow();
   }

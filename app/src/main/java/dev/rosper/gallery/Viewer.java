@@ -625,6 +625,7 @@ final class Viewer {
       backPreviewing = true;
       bar.animate().cancel();
       bottom.animate().cancel();
+      updateVideoSurfaceBoost();
     }
     float scale = 1f - .12f * clamped;
     stage.setScaleX(scale);
@@ -636,18 +637,20 @@ final class Viewer {
   private void cancelBackRestoreAnim() {
     if (backCancelAnim == null) {
       a.motionRefreshLock.release(backCancelToken);
+      updateVideoSurfaceBoost();
       return;
     }
     backCancelAnim.removeAllListeners();
     backCancelAnim.cancel();
     backCancelAnim = null;
     a.motionRefreshLock.release(backCancelToken);
+    updateVideoSurfaceBoost();
   }
 
   void cancelBackPreview() {
     if (!backPreviewing) return;
-    backPreviewing = false;
     cancelBackRestoreAnim();
+    backPreviewing = false;
     int dur = a.settings.duration(180);
     float startScale = stage.getScaleX();
     float startBg = backdrop.getAlpha() / 255f;
@@ -658,6 +661,7 @@ final class Viewer {
       stage.setScaleY(1f);
       backdrop.setAlpha(255);
       transitionChrome(endChrome);
+      updateVideoSurfaceBoost();
       return;
     }
     a.motionRefreshLock.acquire(backCancelToken, view);
@@ -682,9 +686,11 @@ final class Viewer {
             if (backCancelAnim != anim) return;
             backCancelAnim = null;
             a.motionRefreshLock.release(backCancelToken);
+            updateVideoSurfaceBoost();
           }
         });
     backCancelAnim = anim;
+    updateVideoSurfaceBoost();
     anim.start();
   }
 
@@ -764,16 +770,22 @@ final class Viewer {
             || (videoZoom != null && videoZoom.isMoving())
             || scrubbingVideo
             || closingVideoPixelCopy
+            || backPreviewing
+            || backCancelAnim != null
             || closing;
     if (shouldBoost == videoSurfaceBoosted) return;
     videoSurfaceBoosted = shouldBoost;
-    float nativeFps = 0f;
-    if (!shouldBoost && player != null) {
-      Format format = player.getVideoFormat();
-      if (format != null && format.frameRate > 0f) nativeFps = format.frameRate;
+    if (player != null) {
+      player.setVideoChangeFrameRateStrategy(
+          shouldBoost
+              ? C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF
+              : C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS);
     }
-    DisplayRefresh.setVideoSurfaceFrameRate(
-        video.getVideoSurfaceView(), view, shouldBoost, nativeFps);
+    if (shouldBoost) {
+      DisplayRefresh.setVideoSurfaceFrameRate(video.getVideoSurfaceView(), view, true, 0f);
+    } else if (player == null) {
+      DisplayRefresh.setVideoSurfaceFrameRate(video.getVideoSurfaceView(), view, false, 0f);
+    }
   }
 
   void onHdrModeChanged() {
@@ -2508,6 +2520,10 @@ final class Viewer {
     } else {
       player.setAudioAttributes(AudioAttributes.DEFAULT, !videoMuted);
     }
+    player.setVideoChangeFrameRateStrategy(
+        videoSurfaceBoosted
+            ? C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF
+            : C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS);
     player.setPlaybackSpeed(pendingPlaybackSpeed);
     pendingPlaybackSpeed = 1f;
     player.setVolume(videoMuted ? 0f : 1f);
@@ -2599,6 +2615,7 @@ final class Viewer {
     }
     videoZoom = null;
     if (player != null) {
+      player.setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS);
       player.stop();
       player.clearMediaItems();
     }

@@ -15,6 +15,7 @@ final class MediaGestures {
   private static final float BOUNCE_OMEGA = 28f;
   private static final float FLING_DECAY = 3.2f;
   private static final float FLING_MIN_SPEED = 18f;
+  private static final float FLING_MIN_STEP = 0.06f;
 
   interface Viewport {
     float zoom();
@@ -113,7 +114,7 @@ final class MediaGestures {
               @Override
               public void onScaleEnd(ScaleGestureDetector d) {
                 rawPinchZoom = viewport.zoom();
-                if (Math.abs(overscale - 1f) > .001f) startBounce();
+                if (Math.abs(overscale - 1f) > .001f) startBounce(false);
                 pinchActive = false;
                 updateRefreshLock();
               }
@@ -260,7 +261,9 @@ final class MediaGestures {
     gestures.onTouchEvent(e);
     if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
       if (!bouncing && Math.abs(overscale - 1f) > .001f) {
-        startBounce();
+        startBounce(true);
+      } else if (bouncing && refreshLock != null && refreshLockHeld) {
+        refreshLock.startFling(this, view);
       }
       if (draggingPan || pinchActive) {
         draggingPan = false;
@@ -318,7 +321,7 @@ final class MediaGestures {
     }
   }
 
-  private void startBounce() {
+  private void startBounce(boolean postTouchRelease) {
     cancelBounce(false);
     if (settings.duration(1) == 0 || Math.abs(overscale - 1f) <= .001f) {
       overscale = 1f;
@@ -330,7 +333,9 @@ final class MediaGestures {
     bounceStartNanos = System.nanoTime();
     bouncing = true;
     updateRefreshLock();
-    if (refreshLock != null && refreshLockHeld) refreshLock.startFling(this, view);
+    if (postTouchRelease && refreshLock != null && refreshLockHeld) {
+      refreshLock.startFling(this, view);
+    }
     long maxMs = Math.max(100L, Math.round(450f / Math.max(0.25f, settings.animationSpeed())));
     ValueAnimator a = ValueAnimator.ofFloat(0f, 1f);
     a.setDuration(maxMs);
@@ -430,12 +435,14 @@ final class MediaGestures {
     float factor = (1f - decay) / FLING_DECAY;
     float curX = flingVx * factor, curY = flingVy * factor;
     float dx = curX - flingLastX, dy = curY - flingLastY;
-    flingLastX = curX;
-    flingLastY = curY;
-    if ((Math.abs(dx) >= .01f || Math.abs(dy) >= .01f) && !viewport.pan(dx, dy)) {
-      stopFling();
-      updateRefreshLock();
-      return;
+    if (Math.abs(dx) >= FLING_MIN_STEP || Math.abs(dy) >= FLING_MIN_STEP) {
+      flingLastX = curX;
+      flingLastY = curY;
+      if (!viewport.pan(dx, dy)) {
+        stopFling();
+        updateRefreshLock();
+        return;
+      }
     }
     float speedSq = (flingVx * flingVx + flingVy * flingVy) * decay * decay;
     if (t >= 3f || speedSq < FLING_MIN_SPEED * FLING_MIN_SPEED) {

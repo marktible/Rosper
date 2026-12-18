@@ -191,6 +191,16 @@ public class DisplayRefreshTest {
   }
 
   @Test
+  public void shouldKeepWarmFlingPreservesActiveHighVelocityScroller() {
+    assertTrue(DisplayRefresh.shouldKeepWarmFling(false, true, 36_000f));
+    assertTrue(DisplayRefresh.shouldKeepWarmFling(false, true, 12_000f));
+    assertFalse(DisplayRefresh.shouldKeepWarmFling(false, true, 11_999f));
+    assertFalse(DisplayRefresh.shouldKeepWarmFling(false, true, Float.NaN));
+    assertFalse(DisplayRefresh.shouldKeepWarmFling(true, true, 36_000f));
+    assertFalse(DisplayRefresh.shouldKeepWarmFling(false, false, 36_000f));
+  }
+
+  @Test
   public void staticHelpersHandleNullInputsSafely() {
     DisplayRefresh.syncTargetRate(null);
     DisplayRefresh.applyWindow(null);

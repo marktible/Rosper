@@ -324,6 +324,13 @@ final class DisplayRefresh {
             Math.round(MotionLock.FLING_HINT_VELOCITY_DP * safeDensity)));
   }
 
+  static boolean shouldKeepWarmFling(boolean finished, boolean running, float currVelocity) {
+    return !finished
+        && running
+        && Float.isFinite(currVelocity)
+        && currVelocity >= MotionLock.FLING_HINT_REFRESH_MIN_PX;
+  }
+
   /**
    * Holds a lightweight 1x1 {@link SurfaceControl} reparented to the activity window on API 33+
    * that votes for exact peak seamless refresh rate ({@code FRAME_RATE_COMPATIBILITY_FIXED_SOURCE})
@@ -343,7 +350,7 @@ final class DisplayRefresh {
     static final float FLING_HINT_VELOCITY_DP = 12_000f;
     static final int FLING_HINT_MIN_PX = 16_000;
     static final int FLING_HINT_MAX_PX = 48_000;
-    private static final float FLING_HINT_REFRESH_MIN_PX = 12_000f;
+    static final float FLING_HINT_REFRESH_MIN_PX = 12_000f;
     private static final int BUFFER_COUNT = 3;
     static final float MOTION_LAYER_ALPHA = 1f / 512f;
 
@@ -368,7 +375,7 @@ final class DisplayRefresh {
       if (Build.VERSION.SDK_INT >= 33) {
         AttachedSurfaceControl parent = anchor.getRootSurfaceControl();
         if (parent != null && (wasEmpty || !voting || attachedParent != parent)) {
-          applyVote(anchor, attachedParent == parent);
+          applyVote(anchor, attachedParent == parent && voting);
         }
       }
     }
@@ -385,11 +392,19 @@ final class DisplayRefresh {
       }
       main.removeCallbacks(clearVote);
       flingHolders.add(token);
-      if (flingHint == null && anchor.getContext() != null) {
-        flingHint = new OverScroller(anchor.getContext());
-        flingHint.setFriction(FLING_HINT_FRICTION);
+      boolean keepWarm =
+          flingHint != null
+              && shouldKeepWarmFling(
+                  flingHint.isFinished(),
+                  !flingHint.isFinished() && flingHint.computeScrollOffset(),
+                  flingHint.getCurrVelocity());
+      if (!keepWarm) {
+        if (flingHint == null && anchor.getContext() != null) {
+          flingHint = new OverScroller(anchor.getContext());
+          flingHint.setFriction(FLING_HINT_FRICTION);
+        }
+        startOverScrollerFling(anchor);
       }
-      startOverScrollerFling(anchor);
       if (Build.VERSION.SDK_INT >= 33) {
         applyVote(anchor, true);
       }
