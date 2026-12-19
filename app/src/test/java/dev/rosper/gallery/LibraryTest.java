@@ -639,4 +639,43 @@ public class LibraryTest {
     assertFalse(Library.matchesDateToken(0L, "2024"));
     assertFalse(Library.matchesDateToken(-100L, "july"));
   }
+
+  @Test
+  public void mediaPermissionsIncludeAccessMediaLocationAcrossApiLevels() {
+    assertArrayEquals(
+        new String[] {
+          android.Manifest.permission.READ_EXTERNAL_STORAGE,
+          android.Manifest.permission.ACCESS_MEDIA_LOCATION
+        },
+        MainActivity.mediaPermissions(29));
+    assertArrayEquals(
+        new String[] {
+          android.Manifest.permission.READ_EXTERNAL_STORAGE,
+          android.Manifest.permission.ACCESS_MEDIA_LOCATION
+        },
+        MainActivity.mediaPermissions(32));
+    assertArrayEquals(
+        new String[] {
+          android.Manifest.permission.READ_MEDIA_IMAGES,
+          android.Manifest.permission.READ_MEDIA_VIDEO,
+          android.Manifest.permission.ACCESS_MEDIA_LOCATION
+        },
+        MainActivity.mediaPermissions(33));
+    assertArrayEquals(
+        new String[] {
+          android.Manifest.permission.READ_MEDIA_IMAGES,
+          android.Manifest.permission.READ_MEDIA_VIDEO,
+          android.Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+          android.Manifest.permission.ACCESS_MEDIA_LOCATION
+        },
+        MainActivity.mediaPermissions(34));
+    assertArrayEquals(
+        new String[] {
+          android.Manifest.permission.READ_MEDIA_IMAGES,
+          android.Manifest.permission.READ_MEDIA_VIDEO,
+          android.Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+          android.Manifest.permission.ACCESS_MEDIA_LOCATION
+        },
+        MainActivity.mediaPermissions(35));
+  }
 }

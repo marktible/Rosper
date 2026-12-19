@@ -391,6 +391,7 @@ final class GallerySettings {
     // AppBarLayout instead of leaving the last rows clipped below the screen.
     var scroll = new NestedScrollView(a);
     scroll.setId(R.id.settings_scroll);
+    DisplayRefresh.requestHighFrameRate(scroll);
     var list = Ui.column(a);
     int widthDp = a.getResources().getConfiguration().screenWidthDp;
     int sidePad = widthDp >= 680 ? Math.max(16, (widthDp - 640) / 2) : 16;

@@ -65,17 +65,21 @@ final class MediaInfoSheet {
       IntConsumer onSelectChannel) {
     BottomSheetDialog dialog = new BottomSheetDialog(a);
     ScrollView scroll = new ScrollView(a);
+    DisplayRefresh.requestHighFrameRate(scroll);
     LinearLayout list = Ui.column(a);
     Ui.pad(list, 24, 20, 24, 28);
     scroll.addView(list);
     dialog.setContentView(scroll);
+    DisplayRefresh.applyWindow(dialog.getWindow(), a);
     // Track detachment on the content view rather than dialog.setOnDismissListener, which
     // Viewer.trackDialog() overwrites after create() returns.
     AtomicBoolean cancelled = new AtomicBoolean();
     scroll.addOnAttachStateChangeListener(
         new View.OnAttachStateChangeListener() {
           @Override
-          public void onViewAttachedToWindow(View v) {}
+          public void onViewAttachedToWindow(View v) {
+            DisplayRefresh.applyWindow(dialog.getWindow(), a);
+          }
 
           @Override
           public void onViewDetachedFromWindow(View v) {

@@ -3,7 +3,9 @@ package dev.rosper.gallery;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.net.Uri;
+import android.provider.MediaStore;
 import java.util.*;
+import java.util.function.Predicate;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -12,6 +14,52 @@ final class TrashRetention {
   static final long DAY_MILLIS = 24L * 60L * 60L * 1000L;
   static final long SNOOZE_MILLIS = DAY_MILLIS;
   private static final String PREFS = "trash", KEY_SEEN = "seen", KEY_SNOOZED = "snoozed";
+
+  record UriPartition<T>(List<T> mediaUris, List<T> fileUris) {
+    boolean isEmpty() {
+      return mediaUris.isEmpty() && fileUris.isEmpty();
+    }
+  }
+
+  static boolean isMediaStoreFileUri(Uri uri) {
+    if (uri == null) return false;
+    return isMediaStoreFileUri(uri.getAuthority(), uri.getPathSegments());
+  }
+
+  static boolean isMediaStoreFileUri(String authority, List<String> path) {
+    return MediaStore.AUTHORITY.equals(authority)
+        && path != null
+        && path.size() == 3
+        && !path.get(0).isEmpty()
+        && "file".equals(path.get(1))
+        && !path.get(2).isEmpty();
+  }
+
+  static boolean isTrashManagedUri(Uri uri) {
+    return Library.isPhotoOrVideoUri(uri) || isMediaStoreFileUri(uri);
+  }
+
+  static boolean isTrashManagedUri(String authority, List<String> path) {
+    return Library.isPhotoOrVideoUri(authority, path) || isMediaStoreFileUri(authority, path);
+  }
+
+  static UriPartition<Uri> partitionUris(Collection<Uri> uris) {
+    return partitionUris(uris, Library::isPhotoOrVideoUri);
+  }
+
+  static <T> UriPartition<T> partitionUris(Collection<T> uris, Predicate<T> isMediaUri) {
+    if (uris == null || uris.isEmpty()) return new UriPartition<>(List.of(), List.of());
+    var media = new LinkedHashSet<T>();
+    var files = new LinkedHashSet<T>();
+    for (T uri : uris) {
+      if (uri == null) continue;
+      if (isMediaUri != null && isMediaUri.test(uri)) media.add(uri);
+      else files.add(uri);
+    }
+    return new UriPartition<>(
+        media.isEmpty() ? List.of() : List.copyOf(media),
+        files.isEmpty() ? List.of() : List.copyOf(files));
+  }
 
   record Summary(
       int totalStacks,
@@ -347,7 +395,7 @@ final class TrashRetention {
         boolean snoozed = false;
         for (int i = 0; i < all.size(); i++) {
           Uri uri = all.get(i).uri();
-          if (!Library.isPhotoOrVideoUri(uri)) continue;
+          if (!isTrashManagedUri(uri)) continue;
           String key = uri.toString();
           stackDeletable.add(uri);
           stackKeys.add(key);

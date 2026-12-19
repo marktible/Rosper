@@ -64,4 +64,128 @@ public class TrashRetentionTest {
     assertEquals("Expired", snap.shortExpiry(expiredItem));
     assertTrue(snap.isUrgent(expiredItem));
   }
+
+  private static java.util.List<String> pathSegments(java.net.URI uri) {
+    String path = uri.getPath();
+    if (path == null || path.isEmpty() || "/".equals(path)) return java.util.List.of();
+    String trimmed = path.startsWith("/") ? path.substring(1) : path;
+    return java.util.Arrays.asList(trimmed.split("/"));
+  }
+
+  @Test
+  public void isMediaStoreFileUriAndTrashManagedUriClassifyPathsAccurately() {
+    assertTrue(
+        TrashRetention.isMediaStoreFileUri(
+            "media", java.util.List.of("external_primary", "file", "42")));
+    assertTrue(
+        TrashRetention.isMediaStoreFileUri("media", java.util.List.of("sd01", "file", "99")));
+    assertFalse(
+        TrashRetention.isMediaStoreFileUri(
+            "media", java.util.List.of("external_primary", "images", "media", "42")));
+    assertFalse(
+        TrashRetention.isMediaStoreFileUri(
+            "media", java.util.List.of("external_primary", "video", "media", "43")));
+    assertFalse(
+        TrashRetention.isMediaStoreFileUri("media", java.util.List.of("external_primary", "file")));
+    assertFalse(
+        TrashRetention.isMediaStoreFileUri(
+            "media", java.util.List.of("external_primary", "file", "")));
+    assertFalse(
+        TrashRetention.isMediaStoreFileUri("media", java.util.List.of("", "file", "42")));
+    assertFalse(
+        TrashRetention.isMediaStoreFileUri(
+            "com.android.externalstorage.documents",
+            java.util.List.of("document", "primary:DCIM/a.jxl")));
+    assertFalse(TrashRetention.isMediaStoreFileUri(null, java.util.List.of("external", "file", "1")));
+    assertFalse(TrashRetention.isMediaStoreFileUri("media", null));
+    assertFalse(TrashRetention.isMediaStoreFileUri(null));
+
+    assertTrue(
+        TrashRetention.isTrashManagedUri(
+            "media", java.util.List.of("external_primary", "images", "media", "1")));
+    assertTrue(
+        TrashRetention.isTrashManagedUri(
+            "media", java.util.List.of("external_primary", "video", "media", "2")));
+    assertTrue(
+        TrashRetention.isTrashManagedUri(
+            "media", java.util.List.of("external_primary", "file", "3")));
+    assertFalse(
+        TrashRetention.isTrashManagedUri(
+            "media", java.util.List.of("picker", "0", "com.android.providers.media", "media", "4")));
+    assertFalse(
+        TrashRetention.isTrashManagedUri(
+            "com.android.externalstorage.documents",
+            java.util.List.of("document", "primary:DCIM/a.jxl")));
+    assertFalse(TrashRetention.isTrashManagedUri(null));
+  }
+
+  @Test
+  public void partitionUrisSeparatesPhotoVideoFromFilesAndSafDeduplicatingAndSkippingNulls() {
+    String imgPrimary = "content://media/external_primary/images/media/10";
+    String vidPrimary = "content://media/external_primary/video/media/11";
+    String imgSd = "content://media/0123-4567/images/media/12";
+    String jxlFilePrimary = "content://media/external_primary/file/20";
+    String jpxlFileSd = "content://media/0123-4567/file/21";
+    String safDoc = "content://com.android.externalstorage.documents/document/primary:DCIM/a.jxl";
+    String pickerUri =
+        "content://media/picker/0/com.android.providers.media.photopicker/media/30";
+
+    var input =
+        new java.util.ArrayList<String>(
+            java.util.Arrays.asList(
+                null,
+                imgPrimary,
+                jxlFilePrimary,
+                vidPrimary,
+                imgPrimary,
+                safDoc,
+                null,
+                jpxlFileSd,
+                jxlFilePrimary,
+                imgSd,
+                pickerUri));
+
+    TrashRetention.UriPartition<String> part =
+        TrashRetention.partitionUris(
+            input,
+            raw -> {
+              java.net.URI u = java.net.URI.create(raw);
+              return Library.isPhotoOrVideoUri(u.getAuthority(), pathSegments(u));
+            });
+
+    assertFalse(part.isEmpty());
+    assertEquals(java.util.List.of(imgPrimary, vidPrimary, imgSd), part.mediaUris());
+    assertEquals(
+        java.util.List.of(jxlFilePrimary, safDoc, jpxlFileSd, pickerUri), part.fileUris());
+
+    TrashRetention.UriPartition<String> empty =
+        TrashRetention.partitionUris(null, s -> true);
+    assertTrue(empty.isEmpty());
+    assertTrue(empty.mediaUris().isEmpty());
+    assertTrue(empty.fileUris().isEmpty());
+
+    TrashRetention.UriPartition<String> onlyNulls =
+        TrashRetention.partitionUris(java.util.Arrays.asList(null, null), s -> true);
+    assertTrue(onlyNulls.isEmpty());
+
+    TrashRetention.UriPartition<String> mediaOnly =
+        TrashRetention.partitionUris(
+            java.util.List.of(imgPrimary, vidPrimary),
+            raw -> {
+              java.net.URI u = java.net.URI.create(raw);
+              return Library.isPhotoOrVideoUri(u.getAuthority(), pathSegments(u));
+            });
+    assertEquals(java.util.List.of(imgPrimary, vidPrimary), mediaOnly.mediaUris());
+    assertTrue(mediaOnly.fileUris().isEmpty());
+
+    TrashRetention.UriPartition<String> filesOnly =
+        TrashRetention.partitionUris(
+            java.util.List.of(jxlFilePrimary, jpxlFileSd),
+            raw -> {
+              java.net.URI u = java.net.URI.create(raw);
+              return Library.isPhotoOrVideoUri(u.getAuthority(), pathSegments(u));
+            });
+    assertTrue(filesOnly.mediaUris().isEmpty());
+    assertEquals(java.util.List.of(jxlFilePrimary, jpxlFileSd), filesOnly.fileUris());
+  }
 }
