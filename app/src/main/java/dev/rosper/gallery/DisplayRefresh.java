@@ -424,7 +424,6 @@ final class DisplayRefresh {
   static final class MotionLock {
     private static final long RELEASE_GRACE_MS = 180L;
     private static final long PULSE_COALESCE_NANOS = 2_000_000L;
-    private static final float FLING_HINT_FRICTION = 0.002f;
     static final float FLING_HINT_VELOCITY_DP = 12_000f;
     static final int FLING_HINT_MIN_PX = 16_000;
     static final int FLING_HINT_MAX_PX = 48_000;
@@ -479,7 +478,6 @@ final class DisplayRefresh {
       if (!keepWarm) {
         if (flingHint == null && anchor.getContext() != null) {
           flingHint = new OverScroller(anchor.getContext());
-          flingHint.setFriction(FLING_HINT_FRICTION);
         }
         startOverScrollerFling(anchor);
       }
@@ -583,6 +581,7 @@ final class DisplayRefresh {
           Integer.MAX_VALUE,
           Integer.MIN_VALUE,
           Integer.MAX_VALUE);
+      flingHint.computeScrollOffset();
     }
 
     private void stepFlingHint(View anchor) {

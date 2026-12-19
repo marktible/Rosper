@@ -65,9 +65,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
   private final ScaleGestureDetector gridPinch;
   private float pinchAccum = 1f;
   private boolean pinchingGrid;
-  private boolean dragSelecting, dragSelectTarget, scrollLockHeld, autoScrollLockHeld;
-  private final Object scrollLockToken = new Object();
-  private final Object autoScrollLockToken = new Object();
+  private boolean dragSelecting, dragSelectTarget;
   private int dragSelectAnchor = RecyclerView.NO_POSITION;
   private int dragSelectLast = RecyclerView.NO_POSITION;
   private HashSet<android.net.Uri> dragSelectBase;
@@ -191,32 +189,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
         new RecyclerView.OnScrollListener() {
           @Override
           public void onScrollStateChanged(RecyclerView recycler, int state) {
-            boolean active = state != RecyclerView.SCROLL_STATE_IDLE;
-            if (active && (!scrollLockHeld || !a.motionRefreshLock.hasHolder(scrollLockToken))) {
-              scrollLockHeld = true;
-              a.motionRefreshLock.acquire(scrollLockToken, view);
-            } else if (!active && scrollLockHeld) {
-              scrollLockHeld = false;
-              a.motionRefreshLock.release(scrollLockToken);
-            }
             if (state == RecyclerView.SCROLL_STATE_IDLE) a.prefetchTiles(Timeline.this);
-          }
-
-          @Override
-          public void onScrolled(RecyclerView recycler, int dx, int dy) {
-            if ((dx != 0 || dy != 0) && scrollLockHeld) {
-              a.motionRefreshLock.pulse(scrollLockToken, view);
-            }
-          }
-        });
-    view.addOnAttachStateChangeListener(
-        new View.OnAttachStateChangeListener() {
-          @Override
-          public void onViewAttachedToWindow(View v) {}
-
-          @Override
-          public void onViewDetachedFromWindow(View v) {
-            releaseScrollLocks();
           }
         });
     view.addOnItemTouchListener(
@@ -261,20 +234,8 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
         });
   }
 
-  private void releaseScrollLocks() {
-    if (scrollLockHeld) {
-      scrollLockHeld = false;
-      a.motionRefreshLock.release(scrollLockToken);
-    }
-    if (autoScrollLockHeld) {
-      autoScrollLockHeld = false;
-      a.motionRefreshLock.release(autoScrollLockToken);
-    }
-  }
-
   void clearAnimations() {
     endDragSelect();
-    releaseScrollLocks();
     view.removeCallbacks(detachAnimator);
     if (removalAnimator != null) {
       removalAnimator.endAnimations();
@@ -312,10 +273,6 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     dragSelectLast = RecyclerView.NO_POSITION;
     dragSelectBase = null;
     view.removeCallbacks(dragAutoScroll);
-    if (autoScrollLockHeld) {
-      autoScrollLockHeld = false;
-      a.motionRefreshLock.release(autoScrollLockToken);
-    }
     if (view.getParent() != null) view.getParent().requestDisallowInterceptTouchEvent(false);
   }
 
@@ -362,10 +319,6 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
         view.postOnAnimation(dragAutoScroll);
       } else {
         view.removeCallbacks(dragAutoScroll);
-        if (autoScrollLockHeld) {
-          autoScrollLockHeld = false;
-          a.motionRefreshLock.release(autoScrollLockToken);
-        }
       }
     }
   }
@@ -383,17 +336,9 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
       dy = Math.max(4, Math.round(ratio * a.dp(14)));
     }
     if (dy != 0 && view.canScrollVertically(dy)) {
-      if (!autoScrollLockHeld || !a.motionRefreshLock.hasHolder(autoScrollLockToken)) {
-        autoScrollLockHeld = true;
-        a.motionRefreshLock.acquire(autoScrollLockToken, view);
-      }
       view.scrollBy(0, dy);
-      a.motionRefreshLock.pulse(autoScrollLockToken, view);
       handleDragSelectMove(dragSelectX, dragSelectY, false);
       view.postOnAnimation(dragAutoScroll);
-    } else if (autoScrollLockHeld) {
-      autoScrollLockHeld = false;
-      a.motionRefreshLock.release(autoScrollLockToken);
     }
   }
 

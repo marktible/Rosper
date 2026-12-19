@@ -120,11 +120,9 @@ public final class MainActivity extends AppCompatActivity {
   Images images;
   GallerySettings settings;
   final DisplayRefresh.MotionLock motionRefreshLock = new DisplayRefresh.MotionLock();
-  private final Object pagerLockToken = new Object();
   private final Object albumLockToken = new Object();
   private final Object standaloneLockToken = new Object();
   private final Object predictiveBackLockToken = new Object();
-  private boolean pagerLockHeld;
   private ScrollHandle scrollHandle, trashScrollHandle;
   private View openButton, optionsButton, standaloneScrim;
   private final LinkedHashMap<Uri, Library.Item> selection = new LinkedHashMap<>();
@@ -640,11 +638,6 @@ public final class MainActivity extends AppCompatActivity {
     pager.registerOnPageChangeCallback(
         new ViewPager2.OnPageChangeCallback() {
           @Override
-          public void onPageScrolled(int position, float positionOffset, int positionOffsetPixels) {
-            if (pagerLockHeld) motionRefreshLock.pulse(pagerLockToken, pager);
-          }
-
-          @Override
           public void onPageSelected(int position) {
             if (!syncingTabs && tab.isHome() && position < homeTabs.size())
               selectTab(homeTabs.get(position));
@@ -652,26 +645,8 @@ public final class MainActivity extends AppCompatActivity {
 
           @Override
           public void onPageScrollStateChanged(int state) {
-            boolean active = state != ViewPager2.SCROLL_STATE_IDLE;
-            if (active && (!pagerLockHeld || !motionRefreshLock.hasHolder(pagerLockToken))) {
-              pagerLockHeld = true;
-              motionRefreshLock.acquire(pagerLockToken, pager);
-            } else if (!active && pagerLockHeld) {
-              pagerLockHeld = false;
-              motionRefreshLock.release(pagerLockToken);
-            }
             if (!syncingTabs && state == ViewPager2.SCROLL_STATE_IDLE && tab != headerTab)
               updateHeader();
-          }
-        });
-    pager.addOnAttachStateChangeListener(
-        new View.OnAttachStateChangeListener() {
-          @Override
-          public void onViewAttachedToWindow(View v) {}
-
-          @Override
-          public void onViewDetachedFromWindow(View v) {
-            stopPagerMotion();
           }
         });
     homeContainer.addView(nav);
@@ -970,21 +945,14 @@ public final class MainActivity extends AppCompatActivity {
     standaloneScrim.setAlpha(.16f * standaloneProgress);
   }
 
-  private void stopPagerMotion() {
-    if (pager != null
+  private void finishStandalone(boolean inStandalone) {
+    cancelStandaloneMotion();
+    if (inStandalone
+        && pager != null
         && pager.getChildCount() > 0
         && pager.getChildAt(0) instanceof RecyclerView rv) {
       rv.stopScroll();
     }
-    if (pagerLockHeld) {
-      pagerLockHeld = false;
-      motionRefreshLock.release(pagerLockToken);
-    }
-  }
-
-  private void finishStandalone(boolean inStandalone) {
-    cancelStandaloneMotion();
-    if (inStandalone) stopPagerMotion();
     standaloneProgress = inStandalone ? 1f : 0f;
     homeContainer.setTranslationX(0f);
     homeContainer.setVisibility(inStandalone ? View.INVISIBLE : View.VISIBLE);
