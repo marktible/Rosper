@@ -2,7 +2,6 @@ package dev.rosper.gallery;
 
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
-import android.animation.ObjectAnimator;
 import android.animation.ValueAnimator;
 import android.content.Context;
 import android.content.pm.ActivityInfo;
@@ -103,10 +102,6 @@ final class Viewer {
 
   private final FrameLayout stage;
   private final SwipeStage swipe;
-  private final View videoHighFpsKeepalive;
-  private ObjectAnimator videoHighFpsAnimator;
-  private boolean videoHighFpsFlip;
-  private final Runnable renewVideoHighFpsKeepalive = this::renewVideoHighFpsKeepalive;
   private final LinearLayout bar, headerLabels, bottom, actions;
   private MaterialButton restoreButton, trashDeleteButton, motionButton;
   private final ImageButton favoriteButton, editButton, shareButton, deleteButton, moreButton;
@@ -342,13 +337,6 @@ final class Viewer {
           }
         };
     view.addView(swipe, -1, -1);
-    videoHighFpsKeepalive = new View(a);
-    videoHighFpsKeepalive.setClickable(false);
-    videoHighFpsKeepalive.setFocusable(false);
-    videoHighFpsKeepalive.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-    videoHighFpsKeepalive.setVisibility(View.INVISIBLE);
-    DisplayRefresh.requestHighFrameRate(videoHighFpsKeepalive);
-    view.addView(videoHighFpsKeepalive, -1, -1);
     view.addView(bar, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
 
     bottom =
@@ -904,62 +892,6 @@ final class Viewer {
         player.isPlaying(), videoNativeFps, player.getPlaybackParameters().speed);
   }
 
-  private static final long HIGH_FPS_KEEPALIVE_DURATION_MS = 2200L;
-  private static final long HIGH_FPS_KEEPALIVE_RENEW_MS = 1800L;
-
-  private void startVideoHighFpsKeepalive() {
-    if (videoHighFpsAnimator != null && videoHighFpsAnimator.isRunning()) return;
-    videoHighFpsKeepalive.setVisibility(View.VISIBLE);
-    if (videoHighFpsKeepalive.getWidth() <= 0 || videoHighFpsKeepalive.getHeight() <= 0) {
-      main.removeCallbacks(renewVideoHighFpsKeepalive);
-      videoHighFpsKeepalive.post(renewVideoHighFpsKeepalive);
-      return;
-    }
-    renewVideoHighFpsKeepalive();
-  }
-
-  private void renewVideoHighFpsKeepalive() {
-    main.removeCallbacks(renewVideoHighFpsKeepalive);
-    if (closed || !videoHighFpsHeld) {
-      stopVideoHighFpsKeepalive();
-      return;
-    }
-    videoHighFpsKeepalive.setVisibility(View.VISIBLE);
-    ObjectAnimator prev = videoHighFpsAnimator;
-    videoHighFpsFlip = !videoHighFpsFlip;
-    ObjectAnimator next =
-        ObjectAnimator.ofFloat(
-            videoHighFpsKeepalive,
-            View.TRANSLATION_X,
-            videoHighFpsFlip ? 0f : 1f,
-            videoHighFpsFlip ? 1f : 0f);
-    next.setDuration(HIGH_FPS_KEEPALIVE_DURATION_MS);
-    next.setInterpolator(null);
-    next.addUpdateListener(
-        va -> {
-          if (!closed && videoHighFpsHeld) {
-            a.motionRefreshLock.pulse(videoHighFpsToken, view);
-          }
-        });
-    videoHighFpsAnimator = next;
-    // Start the replacement ObjectAnimator before cancelling the previous one so OEM frame-rate
-    // governors with finite per-animator leases (e.g. 3 s timeout) never drop between renewals.
-    next.start();
-    if (prev != null) prev.cancel();
-    main.postDelayed(renewVideoHighFpsKeepalive, HIGH_FPS_KEEPALIVE_RENEW_MS);
-  }
-
-  private void stopVideoHighFpsKeepalive() {
-    main.removeCallbacks(renewVideoHighFpsKeepalive);
-    videoHighFpsKeepalive.removeCallbacks(renewVideoHighFpsKeepalive);
-    if (videoHighFpsAnimator != null) {
-      videoHighFpsAnimator.cancel();
-      videoHighFpsAnimator = null;
-    }
-    videoHighFpsKeepalive.setTranslationX(0f);
-    videoHighFpsKeepalive.setVisibility(View.INVISIBLE);
-  }
-
   private void updateVideoSurfaceBoost() {
     if (video == null) return;
     boolean highFpsPlaying = isHighFpsVideoPlaying();
@@ -967,13 +899,9 @@ final class Viewer {
         && (!videoHighFpsHeld || !a.motionRefreshLock.hasHolder(videoHighFpsToken))) {
       videoHighFpsHeld = true;
       a.motionRefreshLock.acquire(videoHighFpsToken, view);
-      startVideoHighFpsKeepalive();
     } else if (!highFpsPlaying && videoHighFpsHeld) {
       videoHighFpsHeld = false;
-      stopVideoHighFpsKeepalive();
       a.motionRefreshLock.release(videoHighFpsToken);
-    } else if (highFpsPlaying) {
-      startVideoHighFpsKeepalive();
     }
     boolean shouldBoost =
         highFpsPlaying
@@ -2815,7 +2743,6 @@ final class Viewer {
     firstVideoFrame = false;
     videoSurfaceBoosted = false;
     videoHighFpsHeld = false;
-    stopVideoHighFpsKeepalive();
     videoMetadataProbed = false;
     videoNativeFps = 0f;
     scrubbingVideo = false;
@@ -3012,7 +2939,6 @@ final class Viewer {
     a.motionRefreshLock.release(videoCloseToken);
     a.motionRefreshLock.release(videoScrubToken);
     videoHighFpsHeld = false;
-    stopVideoHighFpsKeepalive();
     a.motionRefreshLock.release(videoHighFpsToken);
     if (transition != null) {
       transition.cancel(restoreTile);

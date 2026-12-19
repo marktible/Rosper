@@ -1,5 +1,6 @@
 package dev.rosper.gallery;
 
+import android.animation.ObjectAnimator;
 import android.app.Activity;
 import android.content.res.Resources;
 import android.hardware.HardwareBuffer;
@@ -424,6 +425,8 @@ final class DisplayRefresh {
   static final class MotionLock {
     private static final long RELEASE_GRACE_MS = 180L;
     private static final long PULSE_COALESCE_NANOS = 2_000_000L;
+    private static final long KEEPALIVE_DURATION_MS = 2200L;
+    private static final long KEEPALIVE_RENEW_MS = 1800L;
     static final float FLING_HINT_VELOCITY_DP = 12_000f;
     static final int FLING_HINT_MIN_PX = 16_000;
     static final int FLING_HINT_MAX_PX = 48_000;
@@ -433,8 +436,12 @@ final class DisplayRefresh {
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable clearVote = this::clearNow;
+    private final Runnable renewKeepalive = this::renewKeepaliveAnimator;
     private final Set<Object> holders = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<Object> flingHolders = Collections.newSetFromMap(new IdentityHashMap<>());
+    private View keepaliveView;
+    private ObjectAnimator keepaliveAnimator;
+    private boolean keepaliveFlip;
     private SurfaceControl control;
     private final HardwareBuffer[] buffers = new HardwareBuffer[BUFFER_COUNT];
     private int bufferIndex;
@@ -444,11 +451,84 @@ final class DisplayRefresh {
     private long lastPulseNanos;
     private long lastVoteNanos;
 
+    void attachKeepalive(View view) {
+      if (keepaliveView == view) return;
+      stopKeepalive();
+      keepaliveView = view;
+      if (keepaliveView != null) {
+        keepaliveView.setTranslationX(0f);
+        keepaliveView.setVisibility(View.INVISIBLE);
+      }
+      if (!holders.isEmpty()) {
+        startKeepalive();
+      }
+    }
+
+    private void startKeepalive() {
+      View v = keepaliveView;
+      if (v == null) return;
+      if (keepaliveAnimator != null && keepaliveAnimator.isRunning()) return;
+      v.setVisibility(View.VISIBLE);
+      if (v.getWidth() <= 0 || v.getHeight() <= 0) {
+        main.removeCallbacks(renewKeepalive);
+        v.removeCallbacks(renewKeepalive);
+        v.post(renewKeepalive);
+        return;
+      }
+      renewKeepaliveAnimator();
+    }
+
+    private void renewKeepaliveAnimator() {
+      main.removeCallbacks(renewKeepalive);
+      View v = keepaliveView;
+      if (v == null || holders.isEmpty()) {
+        stopKeepalive();
+        return;
+      }
+      v.setVisibility(View.VISIBLE);
+      ObjectAnimator prev = keepaliveAnimator;
+      keepaliveFlip = !keepaliveFlip;
+      ObjectAnimator next =
+          ObjectAnimator.ofFloat(
+              v,
+              View.TRANSLATION_X,
+              keepaliveFlip ? 0f : 1f,
+              keepaliveFlip ? 1f : 0f);
+      next.setDuration(KEEPALIVE_DURATION_MS);
+      next.setInterpolator(null);
+      next.addUpdateListener(
+          va -> {
+            if (Build.VERSION.SDK_INT >= 33 && !holders.isEmpty() && keepaliveView != null) {
+              applyVote(keepaliveView, true);
+            }
+          });
+      keepaliveAnimator = next;
+      // Start replacement before cancelling previous so OEM per-animator leases never drop.
+      next.start();
+      if (prev != null) prev.cancel();
+      main.postDelayed(renewKeepalive, KEEPALIVE_RENEW_MS);
+    }
+
+    private void stopKeepalive() {
+      main.removeCallbacks(renewKeepalive);
+      View v = keepaliveView;
+      if (v != null) v.removeCallbacks(renewKeepalive);
+      if (keepaliveAnimator != null) {
+        keepaliveAnimator.cancel();
+        keepaliveAnimator = null;
+      }
+      if (v != null) {
+        v.setTranslationX(0f);
+        v.setVisibility(View.INVISIBLE);
+      }
+    }
+
     void acquire(Object token, View anchor) {
       if (token == null || anchor == null) return;
       boolean wasEmpty = holders.isEmpty();
       holders.add(token);
       main.removeCallbacks(clearVote);
+      startKeepalive();
       if (Build.VERSION.SDK_INT >= 33) {
         AttachedSurfaceControl parent = anchor.getRootSurfaceControl();
         if (parent != null && (wasEmpty || !voting || attachedParent != parent)) {
@@ -458,9 +538,10 @@ final class DisplayRefresh {
     }
 
     /**
-     * Signals an active high-velocity post-touch animation via {@link OverScroller#fling} so OEM
-     * VSync governors (e.g. OriginOS post-touch fling throttling) keep full peak refresh rate after
-     * {@code ACTION_UP} instead of stepping down to 60/72/90 Hz.
+     * Signals an active high-velocity post-touch animation. When {@link #keepaliveView} is
+     * attached, the shared {@link ObjectAnimator} keeps OEM VSync governors (e.g. OriginOS 7) in
+     * {@code 0x30c} (100% locked 120 Hz) without triggering {@code OverScroller} {@code 0x30b}
+     * 90 Hz throttling.
      */
     void startFling(Object token, View anchor) {
       if (token == null || anchor == null) return;
@@ -469,6 +550,14 @@ final class DisplayRefresh {
       }
       main.removeCallbacks(clearVote);
       flingHolders.add(token);
+      if (keepaliveView != null) {
+        abortFlingHint();
+        startKeepalive();
+        if (Build.VERSION.SDK_INT >= 33) {
+          applyVote(anchor, true);
+        }
+        return;
+      }
       boolean keepWarm =
           flingHint != null
               && shouldKeepWarmFling(
@@ -493,7 +582,11 @@ final class DisplayRefresh {
       boolean coalesced = lastPulseNanos != 0L && (now - lastPulseNanos) < PULSE_COALESCE_NANOS;
       if (!coalesced) {
         lastPulseNanos = now;
-        stepFlingHint(anchor);
+        if (keepaliveView == null) {
+          stepFlingHint(anchor);
+        } else {
+          startKeepalive();
+        }
       }
       if (Build.VERSION.SDK_INT >= 33) {
         applyVote(anchor, true);
@@ -513,6 +606,8 @@ final class DisplayRefresh {
         if (Build.VERSION.SDK_INT >= 33 && voting) {
           main.removeCallbacks(clearVote);
           main.postDelayed(clearVote, RELEASE_GRACE_MS);
+        } else {
+          stopKeepalive();
         }
       }
     }
@@ -524,6 +619,7 @@ final class DisplayRefresh {
       lastPulseNanos = 0L;
       lastVoteNanos = 0L;
       abortFlingHint();
+      stopKeepalive();
       clearNow();
     }
 
@@ -541,6 +637,7 @@ final class DisplayRefresh {
 
     void destroy() {
       detach();
+      keepaliveView = null;
       flingHint = null;
       if (Build.VERSION.SDK_INT >= 33) {
         for (int i = 0; i < buffers.length; i++) {
@@ -702,17 +799,19 @@ final class DisplayRefresh {
           }
           attachedParent = parent;
         } else {
+          // Only update the buffer/vote on draw; avoid setVisibility(true) here so a late queued
+          // onDraw transaction can never re-show the layer after clearNow() hides it.
           try (SurfaceControl.Transaction tx = new SurfaceControl.Transaction()) {
             tx.setBuffer(control, nextBuffer)
-                .setAlpha(control, MOTION_LAYER_ALPHA)
-                .setVisibility(control, true)
-                .setFrameRate(
-                    control,
-                    targetHz,
-                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                    Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+                .setAlpha(control, MOTION_LAYER_ALPHA);
             if (!onDraw || !parent.applyTransactionOnDraw(tx)) {
-              tx.apply();
+              tx.setVisibility(control, true)
+                  .setFrameRate(
+                      control,
+                      targetHz,
+                      Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                      Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
+                  .apply();
             }
           }
         }
@@ -723,6 +822,7 @@ final class DisplayRefresh {
     }
 
     private void clearNow() {
+      stopKeepalive();
       if (Build.VERSION.SDK_INT < 33 || !voting) return;
       voting = false;
       lastVoteNanos = 0L;

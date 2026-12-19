@@ -1,5 +1,8 @@
 package dev.rosper.gallery;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.annotation.SuppressLint;
 import android.content.*;
 import android.graphics.*;
@@ -65,7 +68,11 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
   private final ScaleGestureDetector gridPinch;
   private float pinchAccum = 1f;
   private boolean pinchingGrid;
-  private boolean dragSelecting, dragSelectTarget;
+  private boolean dragSelecting, dragSelectTarget, flingLockHeld;
+  private final Object flingLockToken = new Object();
+  private ValueAnimator flingAnimator;
+  private long flingLastNanos;
+  private float flingVelocityY, flingRemainderY;
   private int dragSelectAnchor = RecyclerView.NO_POSITION;
   private int dragSelectLast = RecyclerView.NO_POSITION;
   private HashSet<android.net.Uri> dragSelectBase;
@@ -189,7 +196,37 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
         new RecyclerView.OnScrollListener() {
           @Override
           public void onScrollStateChanged(RecyclerView recycler, int state) {
-            if (state == RecyclerView.SCROLL_STATE_IDLE) a.prefetchTiles(Timeline.this);
+            boolean active = state != RecyclerView.SCROLL_STATE_IDLE || flingAnimator != null;
+            if (active && (!flingLockHeld || !a.motionRefreshLock.hasHolder(flingLockToken))) {
+              flingLockHeld = true;
+              a.motionRefreshLock.acquire(flingLockToken, view);
+            } else if (!active && flingLockHeld) {
+              flingLockHeld = false;
+              a.motionRefreshLock.release(flingLockToken);
+            }
+        if (state == RecyclerView.SCROLL_STATE_IDLE && flingAnimator == null) {
+          a.prefetchTiles(Timeline.this);
+        }
+          }
+        });
+    // Intercept vertical flings with a custom ValueAnimator flinger so OEM OverScroller hooks
+    // (e.g. OriginOS 7 fling_curvelocity=7000) never throttle fast grid flings down to 90 Hz.
+    view.setOnFlingListener(
+        new RecyclerView.OnFlingListener() {
+          @Override
+          public boolean onFling(int velocityX, int velocityY) {
+            return startSmoothFling(velocityY);
+          }
+        });
+    view.addOnAttachStateChangeListener(
+        new View.OnAttachStateChangeListener() {
+          @Override
+          public void onViewAttachedToWindow(View v) {}
+
+          @Override
+          public void onViewDetachedFromWindow(View v) {
+            stopSmoothFling(false);
+            releaseFlingLock();
           }
         });
     view.addOnItemTouchListener(
@@ -197,6 +234,9 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
           @Override
           public boolean onInterceptTouchEvent(RecyclerView rv, MotionEvent e) {
             int action = e.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN && flingAnimator != null) {
+              stopSmoothFling(false);
+            }
             if (dragSelecting) {
               if (action == MotionEvent.ACTION_MOVE) {
                 handleDragSelectMove(e.getX(), e.getY());
@@ -234,8 +274,103 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
         });
   }
 
+  private static final float FLING_DECAY_TAU_SEC = 0.42f;
+  private static final float FLING_STOP_VEL_PX = 40f;
+  private static final float FLING_MAX_DT_SEC = 0.05f;
+
+  private boolean startSmoothFling(int velocityY) {
+    int minVel = view.getMinFlingVelocity();
+    if (Math.abs(velocityY) < minVel) return false;
+    int maxVel = view.getMaxFlingVelocity();
+    float clamped = Math.max(-maxVel, Math.min(maxVel, velocityY));
+    if (!view.canScrollVertically(clamped > 0f ? 1 : -1)) return false;
+    stopSmoothFling(false);
+    flingVelocityY = clamped;
+    flingRemainderY = 0f;
+    flingLastNanos = System.nanoTime();
+    if (!flingLockHeld || !a.motionRefreshLock.hasHolder(flingLockToken)) {
+      flingLockHeld = true;
+      a.motionRefreshLock.acquire(flingLockToken, view);
+    }
+    ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
+    anim.setDuration(4000L);
+    anim.setInterpolator(null);
+    anim.addUpdateListener(
+        v -> {
+          if (flingAnimator != anim) return;
+          long now = System.nanoTime();
+          float dt = (now - flingLastNanos) * 1e-9f;
+          flingLastNanos = now;
+          if (dt <= 0f) return;
+          if (dt > FLING_MAX_DT_SEC) dt = FLING_MAX_DT_SEC;
+          float factor = (float) Math.exp(-dt / FLING_DECAY_TAU_SEC);
+          float nextVel = flingVelocityY * factor;
+          float dist =
+              (flingVelocityY * FLING_DECAY_TAU_SEC * (1f - factor)) + flingRemainderY;
+          int dy = Math.round(dist);
+          flingRemainderY = dist - dy;
+          flingVelocityY = nextVel;
+          if (dy != 0) {
+            if (!view.canScrollVertically(dy)) {
+              stopSmoothFling(true);
+              return;
+            }
+            view.scrollBy(0, dy);
+          }
+          if (Math.abs(flingVelocityY) < FLING_STOP_VEL_PX) {
+            stopSmoothFling(true);
+          }
+        });
+    anim.addListener(
+        new AnimatorListenerAdapter() {
+          private boolean canceled;
+
+          @Override
+          public void onAnimationCancel(Animator animation) {
+            canceled = true;
+          }
+
+          @Override
+          public void onAnimationEnd(Animator animation) {
+            if (flingAnimator != anim) return;
+            flingAnimator = null;
+            if (!canceled) {
+              releaseFlingLock();
+              a.prefetchTiles(Timeline.this);
+            }
+          }
+        });
+    flingAnimator = anim;
+    anim.start();
+    return true;
+  }
+
+  private void stopSmoothFling(boolean prefetch) {
+    ValueAnimator anim = flingAnimator;
+    if (anim != null) {
+      flingAnimator = null;
+      anim.cancel();
+    }
+    flingVelocityY = 0f;
+    flingRemainderY = 0f;
+    if (prefetch && view.getScrollState() != RecyclerView.SCROLL_STATE_IDLE) {
+      view.stopScroll();
+    }
+    releaseFlingLock();
+    if (prefetch) a.prefetchTiles(this);
+  }
+
+  private void releaseFlingLock() {
+    if (flingLockHeld) {
+      flingLockHeld = false;
+      a.motionRefreshLock.release(flingLockToken);
+    }
+  }
+
   void clearAnimations() {
     endDragSelect();
+    stopSmoothFling(false);
+    releaseFlingLock();
     view.removeCallbacks(detachAnimator);
     if (removalAnimator != null) {
       removalAnimator.endAnimations();
