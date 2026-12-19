@@ -1866,13 +1866,16 @@ public final class MainActivity extends AppCompatActivity {
       var targets = List.copyOf(pendingTrashTargets);
       var directFollowUp = List.copyOf(pendingDirectDeletes);
       var fileFollowUp = List.copyOf(pendingFileActions);
+      var priorUndo = List.copyOf(pendingFileActionUndo);
       int itemCount = pendingActionCount > 0 ? pendingActionCount : batch.size();
+      int priorDone = pendingFileActionDoneCount;
+      int priorFailed = pendingFileActionFailedCount;
+      boolean priorSecurityError = pendingFileActionSecurityError;
       pendingBatch.clear();
       pendingTrashTargets.clear();
       pendingDirectDeletes.clear();
-      pendingFileActions.clear();
       pendingActionCount = 0;
-      pendingFileActionCode = 0;
+      clearPendingFileActions();
       if (result == RESULT_OK && !batch.isEmpty()) {
         if (code == BATCH_DELETE) {
           clearMetadataForDeleted(batch);
@@ -1881,36 +1884,46 @@ public final class MainActivity extends AppCompatActivity {
           images.evict(batch, false);
           removeFromCurrentPage(batch);
         }
+        int totalDone = priorDone + itemCount;
+        var combinedUndo = new ArrayList<Uri>(priorUndo.size() + targets.size());
+        if (code == MOVE_TO_TRASH) {
+          combinedUndo.addAll(priorUndo);
+          combinedUndo.addAll(targets);
+        }
         if (!fileFollowUp.isEmpty() && Build.VERSION.SDK_INT >= 30) {
           startFileTrashActions(
               fileFollowUp,
               code,
-              itemCount,
-              0,
-              code == MOVE_TO_TRASH ? targets : List.of(),
+              totalDone,
+              priorFailed,
+              combinedUndo,
               code == MOVE_TO_TRASH ? directFollowUp : List.of(),
-              false);
+              priorSecurityError);
           return;
         }
-        if (code == BATCH_DELETE) {
-          showTrashResultFeedback(BATCH_DELETE, itemCount, 0, false, List.of());
-        } else if (code == MOVE_TO_TRASH) {
-          if (!directFollowUp.isEmpty()) {
-            remainingDeletes.addAll(directFollowUp);
-            nextDelete();
-          }
-          showTrashResultFeedback(MOVE_TO_TRASH, itemCount, 0, false, targets);
-        } else {
-          showTrashResultFeedback(RESTORE_TRASH, itemCount, 0, false, List.of());
+        if (code == MOVE_TO_TRASH && !directFollowUp.isEmpty()) {
+          remainingDeletes.addAll(directFollowUp);
+          nextDelete();
         }
-      } else if (code == BATCH_DELETE) {
-        var snoozeKeys = new ArrayList<String>(batch.size() + fileFollowUp.size());
-        for (Uri uri : batch) snoozeKeys.add(uri.toString());
-        for (Uri uri : fileFollowUp) snoozeKeys.add(uri.toString());
-        retention.snooze(snoozeKeys, System.currentTimeMillis());
-        refreshTrashSummary();
-        settings.refreshTrashSummary();
-        if (inTrash()) pages.get(Destination.TRASH).render();
+        showTrashResultFeedback(code, totalDone, priorFailed, priorSecurityError, combinedUndo);
+      } else {
+        if (code == BATCH_DELETE) {
+          var snoozeKeys = new ArrayList<String>(batch.size() + fileFollowUp.size());
+          for (Uri uri : batch) snoozeKeys.add(uri.toString());
+          for (Uri uri : fileFollowUp) snoozeKeys.add(uri.toString());
+          retention.snooze(snoozeKeys, System.currentTimeMillis());
+          refreshTrashSummary();
+          settings.refreshTrashSummary();
+          if (inTrash()) pages.get(Destination.TRASH).render();
+        }
+        if (priorDone > 0 || priorFailed > 0) {
+          showTrashResultFeedback(
+              code,
+              priorDone,
+              priorFailed,
+              priorSecurityError,
+              code == MOVE_TO_TRASH ? priorUndo : List.of());
+        }
       }
       return;
     }
@@ -3000,8 +3013,8 @@ public final class MainActivity extends AppCompatActivity {
         partition.fileUris().isEmpty() ? affected : subtractUris(affected, partition.fileUris());
     int mediaCount =
         partition.fileUris().isEmpty() ? count : Math.max(1, count - partition.fileUris().size());
+    clearPendingFileActions();
     if (!partition.fileUris().isEmpty()) {
-      pendingFileActions.clear();
       pendingFileActions.addAll(partition.fileUris());
       pendingFileActionCode = action;
     }
@@ -3022,6 +3035,7 @@ public final class MainActivity extends AppCompatActivity {
         () -> {
           var succeeded = new ArrayList<Uri>(mediaUris.size() + fileUris.size());
           var mediaFallback = new ArrayList<Uri>();
+          var fileRecoverable = new ArrayList<Uri>();
           var fileFailed = new ArrayList<Uri>();
           boolean sawFileSecurityError = false;
           var resolver = getContentResolver();
@@ -3052,6 +3066,8 @@ public final class MainActivity extends AppCompatActivity {
                       : resolver.update(uri, values, extras);
               if (updated > 0) succeeded.add(uri);
               else fileFailed.add(uri);
+            } catch (RecoverableSecurityException ignored) {
+              fileRecoverable.add(uri);
             } catch (SecurityException ignored) {
               sawFileSecurityError = true;
               fileFailed.add(uri);
@@ -3064,15 +3080,21 @@ public final class MainActivity extends AppCompatActivity {
               () -> {
                 deletingSilently = false;
                 if (isDestroyed()) return;
-                boolean allDone = mediaFallback.isEmpty() && fileFailed.isEmpty();
+                boolean allDone =
+                    mediaFallback.isEmpty() && fileRecoverable.isEmpty() && fileFailed.isEmpty();
                 int doneCount = allDone ? count : succeeded.size();
                 if (!succeeded.isEmpty()) {
-                  List<Uri> affectedDone =
-                      allDone
-                          ? affected
-                          : mediaFallback.isEmpty()
-                              ? subtractUris(affected, fileFailed)
-                              : succeeded;
+                  List<Uri> affectedDone;
+                  if (allDone) {
+                    affectedDone = affected;
+                  } else if (mediaFallback.isEmpty()) {
+                    var notDoneFiles = new ArrayList<Uri>(fileRecoverable.size() + fileFailed.size());
+                    notDoneFiles.addAll(fileRecoverable);
+                    notDoneFiles.addAll(fileFailed);
+                    affectedDone = subtractUris(affected, notDoneFiles);
+                  } else {
+                    affectedDone = succeeded;
+                  }
                   if (action == BATCH_DELETE) {
                     clearMetadataForDeleted(affectedDone);
                   } else {
@@ -3089,7 +3111,26 @@ public final class MainActivity extends AppCompatActivity {
                   if (inTrash()) pages.get(Destination.TRASH).render();
                 }
                 if (!mediaFallback.isEmpty()) {
-                  launchSystemTrashRequest(mediaFallback, mediaFallback, mediaFallback.size(), action);
+                  clearPendingFileActions();
+                  pendingFileActions.addAll(fileRecoverable);
+                  if (action == MOVE_TO_TRASH) pendingFileActionUndo.addAll(succeeded);
+                  pendingFileActionCode = action;
+                  pendingFileActionDoneCount = doneCount;
+                  pendingFileActionFailedCount = fileFailed.size();
+                  pendingFileActionSecurityError = fileSecErr;
+                  launchSystemTrashRequest(
+                      mediaFallback, mediaFallback, mediaFallback.size(), action);
+                  return;
+                }
+                if (!fileRecoverable.isEmpty()) {
+                  startFileTrashActions(
+                      fileRecoverable,
+                      action,
+                      doneCount,
+                      fileFailed.size(),
+                      action == MOVE_TO_TRASH ? List.copyOf(succeeded) : List.of(),
+                      action == MOVE_TO_TRASH ? takePendingDirectDeletes() : List.of(),
+                      fileSecErr);
                   return;
                 }
                 if (action == MOVE_TO_TRASH && !pendingDirectDeletes.isEmpty()) {
@@ -3221,7 +3262,7 @@ public final class MainActivity extends AppCompatActivity {
                   pendingFileActions.addAll(remaining);
                   try {
                     startIntentSenderForResult(authSender, AUTHORIZE_FILE_ACTION, null, 0, 0, 0);
-                  } catch (IntentSender.SendIntentException e) {
+                  } catch (RuntimeException | IntentSender.SendIntentException e) {
                     pendingFileActionUri = null;
                     pendingFileActionFailedCount++;
                     pendingFileActionSecurityError = true;
@@ -3347,17 +3388,31 @@ public final class MainActivity extends AppCompatActivity {
       pendingActionCount = count;
       startIntentSenderForResult(request.getIntentSender(), action, null, 0, 0, 0);
     } catch (RuntimeException | IntentSender.SendIntentException e) {
+      int priorDone = pendingFileActionDoneCount;
+      int priorFailed = pendingFileActionFailedCount;
+      boolean priorSecurityError = pendingFileActionSecurityError;
+      var priorUndo = List.copyOf(pendingFileActionUndo);
+      int skippedFiles = pendingFileActions.size();
       pendingBatch.clear();
       pendingTrashTargets.clear();
       pendingDirectDeletes.clear();
       clearPendingFileActions();
       pendingActionCount = 0;
-      toast(
-          switch (action) {
-            case MOVE_TO_TRASH -> "Android couldn’t move the files to Trash.";
-            case RESTORE_TRASH -> "Android couldn’t restore the files.";
-            default -> "Android couldn’t delete the files.";
-          });
+      if (priorDone > 0) {
+        showTrashResultFeedback(
+            action,
+            priorDone,
+            priorFailed + uris.size() + skippedFiles,
+            priorSecurityError,
+            action == MOVE_TO_TRASH ? priorUndo : List.of());
+      } else {
+        toast(
+            switch (action) {
+              case MOVE_TO_TRASH -> "Android couldn’t move the files to Trash.";
+              case RESTORE_TRASH -> "Android couldn’t restore the files.";
+              default -> "Android couldn’t delete the files.";
+            });
+      }
     }
   }
 
