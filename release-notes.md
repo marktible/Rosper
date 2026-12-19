@@ -1,0 +1,5 @@
+OriginOS 7 / 120 Hz smoothness, seamless viewer swipe transitions, Photo Editor, and format improvements:
+
+- **120 Hz smoothness & OriginOS 7 refresh-rate fixes:** Shared `0x30c` `MotionLock` keepalive with custom `Timeline` fling physics eliminating 90→120 Hz fling snaps, 120 fps video playback keepalive preventing mid-playback drops to 60 Hz, cold-start `CATEGORY_HIGH` & `onStop` vote fixes, and clean LTPO idle release.
+- **Seamless viewer swipe & exit transitions:** Gesture-coupled horizontal header cross-slide, live favorite heart morph, 120 Hz bottom-bar FLIP transitions, subtle depth scaling during photo swipes, uninterruptible double-tap zoom-out allowing immediate swipe-down/horizontal exit, and smooth mid-swipe `TileTransition` tile-fly return.
+- **Photo Editor & format fixes:** Display P3 + alpha export safety, JXL/GPS EXIF preservation, off-UI-thread filter/auto-enhance work, flip+rotate 180° fix, aspect-locked crop & undo sync, JXL raw EXIF JNI exposure, Canon CR3/TIFF RAW preview improvements, hardware-bitmap RGB/Luma histogram in File Details, `ACCESS_MEDIA_LOCATION`, `.jxl` Trash URI partitioning, and `RecoverableSecurityException` handling.
