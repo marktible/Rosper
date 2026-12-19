@@ -16,6 +16,7 @@ final class MediaGestures {
   private static final float FLING_DECAY = 3.2f;
   private static final float FLING_MIN_SPEED = 18f;
   private static final float FLING_MIN_STEP = 0.06f;
+  static final float ZOOM_OUT_BASE_EPS = 1.005f;
 
   interface Viewport {
     float zoom();
@@ -42,7 +43,7 @@ final class MediaGestures {
   private final Viewport viewport;
   private final ScaleGestureDetector pinch;
   private final GestureDetector gestures;
-  private final int doubleTapTimeout, doubleTapSlopSq;
+  private final int doubleTapTimeout, doubleTapSlopSq, touchSlop;
   private ValueAnimator flingAnim, zoomAnim, bounceAnim;
   private boolean pinchGesture,
       pinchActive,
@@ -61,6 +62,7 @@ final class MediaGestures {
   private float seededTapX, seededTapY;
   private float bounceFrom = 1f, bouncePivotX, bouncePivotY;
   private float zoomStart, zoomTarget, zoomRatio, zoomFocusX, zoomFocusY;
+  private float downX, downY;
 
   MediaGestures(MainActivity activity, View view, Viewport viewport) {
     this.view = view;
@@ -68,8 +70,10 @@ final class MediaGestures {
     refreshLock = activity.motionRefreshLock;
     this.viewport = viewport;
     doubleTapTimeout = ViewConfiguration.getDoubleTapTimeout();
-    int tapSlop = ViewConfiguration.get(activity).getScaledDoubleTapSlop();
+    ViewConfiguration config = ViewConfiguration.get(activity);
+    int tapSlop = config.getScaledDoubleTapSlop();
     doubleTapSlopSq = tapSlop * tapSlop;
+    touchSlop = config.getScaledTouchSlop();
     pinch =
         new ScaleGestureDetector(
             activity,
@@ -150,6 +154,14 @@ final class MediaGestures {
               @Override
               public boolean onScroll(MotionEvent a, MotionEvent b, float dx, float dy) {
                 if (isZoomed() && !pinch.isInProgress()) {
+                  if (isZoomingOutToBase()) {
+                    float totalDx = b.getX() - downX;
+                    float totalDy = b.getY() - downY;
+                    if (!shouldCancelZoomOutForScroll(totalDx, totalDy, touchSlop)) {
+                      return true;
+                    }
+                    stopZoom();
+                  }
                   if (!draggingPan) {
                     draggingPan = true;
                     updateRefreshLock();
@@ -165,6 +177,7 @@ final class MediaGestures {
               @Override
               public boolean onFling(MotionEvent a, MotionEvent b, float vx, float vy) {
                 if (!isZoomed()
+                    || isZoomingOutToBase()
                     || pinchGesture
                     || SystemClock.uptimeMillis() - pinchEndedAtMs < 120L) {
                   return false;
@@ -181,6 +194,22 @@ final class MediaGestures {
 
   boolean isZooming() {
     return zooming;
+  }
+
+  static boolean isZoomingOutToBase(boolean zooming, float zoomTarget) {
+    return zooming && Float.isFinite(zoomTarget) && zoomTarget <= ZOOM_OUT_BASE_EPS;
+  }
+
+  static boolean shouldCancelZoomOutForScroll(float totalDx, float totalDy, float slop) {
+    float threshold = Math.max(0f, slop);
+    if (Math.abs(totalDx) > threshold && Math.abs(totalDx) > Math.max(0f, totalDy) * 1.25f) {
+      return true;
+    }
+    return totalDy < -threshold && -totalDy > Math.abs(totalDx) * 1.25f;
+  }
+
+  boolean isZoomingOutToBase() {
+    return isZoomingOutToBase(zooming, zoomTarget);
   }
 
   boolean isMoving() {
@@ -211,7 +240,7 @@ final class MediaGestures {
 
   void triggerDoubleTap(float x, float y) {
     float target = 1f;
-    if (!isZoomed()) {
+    if (!isZoomed() || isZoomingOutToBase()) {
       // Double tap should always fill the screen. A fixed 2.5x leaves
       // letterboxing on panoramas and unusually shaped photos.
       target = Math.max(settings.zoom(), viewport.coverZoom());
@@ -250,9 +279,23 @@ final class MediaGestures {
         return true;
       }
     }
-    if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+    if (action == MotionEvent.ACTION_DOWN) {
+      downX = e.getX();
+      downY = e.getY();
+      if (isZoomingOutToBase()) {
+        draggingPan = false;
+        pinchActive = false;
+        pinchGesture = false;
+        stopFling();
+        cancelBounce(true);
+        updateRefreshLock();
+      } else {
+        cancel();
+        pinchGesture = false;
+      }
+    } else if (action == MotionEvent.ACTION_POINTER_DOWN) {
       cancel();
-      pinchGesture = action == MotionEvent.ACTION_POINTER_DOWN;
+      pinchGesture = true;
     } else if (action == MotionEvent.ACTION_POINTER_UP && e.getPointerCount() <= 2) {
       pinchGesture = false;
       pinchEndedAtMs = SystemClock.uptimeMillis();
@@ -289,6 +332,7 @@ final class MediaGestures {
 
   private void stopZoom() {
     zooming = false;
+    zoomTarget = 0f;
     if (zoomAnim != null) {
       ValueAnimator a = zoomAnim;
       zoomAnim = null;
@@ -493,8 +537,10 @@ final class MediaGestures {
             if (zoomAnim != a) return;
             zoomAnim = null;
             if (!canceled && zooming) {
+              float finalTarget = zoomTarget;
               zooming = false;
-              viewport.scale(zoomTarget, zoomFocusX, zoomFocusY, 0f, 0f);
+              zoomTarget = 0f;
+              viewport.scale(finalTarget, zoomFocusX, zoomFocusY, 0f, 0f);
               updateRefreshLock();
             }
           }
@@ -507,8 +553,9 @@ final class MediaGestures {
     if (!zooming) return;
     float elapsedMs = Math.max(0f, (frameTimeNanos - zoomStartNanos) * 1e-6f);
     if (elapsedMs >= zoomDurationMs) {
+      float finalTarget = zoomTarget;
       stopZoom();
-      viewport.scale(zoomTarget, zoomFocusX, zoomFocusY, 0f, 0f);
+      viewport.scale(finalTarget, zoomFocusX, zoomFocusY, 0f, 0f);
       updateRefreshLock();
       return;
     }

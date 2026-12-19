@@ -27,6 +27,8 @@ import java.util.WeakHashMap;
 final class DisplayRefresh {
   record ModeCandidate(int id, int width, int height, float refreshRate) {}
 
+  static final float HIGH_FPS_VIDEO_THRESHOLD = 60.5f;
+
   private static volatile float activeTargetHz;
   private static final Set<View> highRateViews = Collections.newSetFromMap(new WeakHashMap<>());
   private static final View.OnAttachStateChangeListener attachRefreshListener =
@@ -274,44 +276,120 @@ final class DisplayRefresh {
   }
 
   /**
-   * Temporarily promotes a video {@link SurfaceView}'s {@link SurfaceControl} vote to the display's
-   * seamless peak refresh rate during interactive gestures/closes (so full-screen 24/30/60 fps
-   * video layers do not out-weight the 1x1 {@code rosper-motion-hz} layer in SurfaceFlinger), then
-   * restores the video's native frame rate when returning to passive playback.
+   * Resolves a video's playback frame rate from container/decoder format first, falling back to
+   * average frame count / duration and finally capture frame rate for VFR screenrecordings whose
+   * container format omits {@code frameRate}.
+   */
+  static float resolveVideoFrameRate(
+      float formatFrameRate, long frameCount, long durationMs, float captureFrameRate) {
+    if (Float.isFinite(formatFrameRate) && formatFrameRate > 0f) {
+      return formatFrameRate;
+    }
+    if (frameCount > 0L && durationMs > 0L) {
+      float avg = frameCount * 1000f / durationMs;
+      if (Float.isFinite(avg) && avg > 0f) {
+        return avg;
+      }
+    }
+    if (Float.isFinite(captureFrameRate) && captureFrameRate > 0f) {
+      return captureFrameRate;
+    }
+    return 0f;
+  }
+
+  /**
+   * Returns true when active video playback produces frames faster than 60 Hz (accounting for
+   * playback speed) so the display should lock to its seamless peak refresh rate instead of
+   * letting OEM idle/video policies step down to 60 Hz.
+   */
+  static boolean isHighFpsVideoPlayback(boolean playing, float nativeFps, float playbackSpeed) {
+    if (!playing || !Float.isFinite(nativeFps) || nativeFps <= 0f) return false;
+    float speed = Float.isFinite(playbackSpeed) && playbackSpeed > 0f ? playbackSpeed : 1f;
+    return nativeFps * speed > HIGH_FPS_VIDEO_THRESHOLD;
+  }
+
+  /**
+   * Temporarily promotes a video {@link SurfaceView}'s {@link SurfaceControl} and {@link Surface}
+   * vote to the display's seamless peak refresh rate during high-fps (>60.5 fps) playback or
+   * interactive gestures/closes, and restores/clears the vote when returning to <=60 fps or idle.
    */
   static void setVideoSurfaceFrameRate(
       View surfaceView, View anchor, boolean boost, float nativeFps) {
     if (Build.VERSION.SDK_INT < 33 || !(surfaceView instanceof SurfaceView sv)) return;
     SurfaceControl sc = sv.getSurfaceControl();
-    if (sc == null || !sc.isValid()) return;
-    try (SurfaceControl.Transaction tx = new SurfaceControl.Transaction()) {
-      if (boost) {
-        float targetHz = targetRefreshRate(anchor != null ? anchor : sv);
-        if (targetHz <= 60.5f) return;
-        tx.setFrameRate(
-                sc,
-                targetHz,
-                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
-            .apply();
-      } else if (Float.isFinite(nativeFps) && nativeFps > 0f) {
-        tx.setFrameRate(
-                sc,
-                nativeFps,
-                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
-            .apply();
-      } else if (Build.VERSION.SDK_INT >= 34) {
-        tx.clearFrameRate(sc).apply();
-      } else {
-        tx.setFrameRate(
-                sc,
-                0f,
-                Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
-                Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
-            .apply();
+    Surface surface = sv.getHolder() != null ? sv.getHolder().getSurface() : null;
+    boolean validSurface = surface != null && surface.isValid();
+    if (boost) {
+      float targetHz = targetRefreshRate(anchor != null ? anchor : sv);
+      if (targetHz <= 60.5f) return;
+      if (validSurface) {
+        try {
+          surface.setFrameRate(
+              targetHz,
+              Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+              Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+        } catch (RuntimeException ignored) {
+        }
       }
-    } catch (RuntimeException ignored) {
+      if (sc != null && sc.isValid()) {
+        try (SurfaceControl.Transaction tx = new SurfaceControl.Transaction()) {
+          tx.setFrameRate(
+                  sc,
+                  targetHz,
+                  Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                  Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
+              .apply();
+        } catch (RuntimeException ignored) {
+        }
+      }
+      return;
+    }
+    if (Float.isFinite(nativeFps) && nativeFps > 0f) {
+      if (validSurface) {
+        try {
+          surface.setFrameRate(
+              nativeFps,
+              Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+              Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+        } catch (RuntimeException ignored) {
+        }
+      }
+      if (sc != null && sc.isValid()) {
+        try (SurfaceControl.Transaction tx = new SurfaceControl.Transaction()) {
+          tx.setFrameRate(
+                  sc,
+                  nativeFps,
+                  Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                  Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
+              .apply();
+        } catch (RuntimeException ignored) {
+        }
+      }
+    } else {
+      if (validSurface) {
+        try {
+          surface.setFrameRate(
+              0f,
+              Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+              Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+        } catch (RuntimeException ignored) {
+        }
+      }
+      if (sc != null && sc.isValid()) {
+        try (SurfaceControl.Transaction tx = new SurfaceControl.Transaction()) {
+          if (Build.VERSION.SDK_INT >= 34) {
+            tx.clearFrameRate(sc).apply();
+          } else {
+            tx.setFrameRate(
+                    sc,
+                    0f,
+                    Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                    Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
+                .apply();
+          }
+        } catch (RuntimeException ignored) {
+        }
+      }
     }
   }
 

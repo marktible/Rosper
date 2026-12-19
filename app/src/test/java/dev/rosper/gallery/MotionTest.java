@@ -167,4 +167,41 @@ public class MotionTest {
           fastFrames >= totalSteps - 4);
     }
   }
+
+  @Test
+  public void zoomingOutToBaseAndDismissEligibility() {
+    assertTrue(MediaGestures.isZoomingOutToBase(true, 1.0f));
+    assertTrue(MediaGestures.isZoomingOutToBase(true, MediaGestures.ZOOM_OUT_BASE_EPS));
+    assertFalse(MediaGestures.isZoomingOutToBase(false, 1.0f));
+    assertFalse(MediaGestures.isZoomingOutToBase(true, 1.01f));
+    assertFalse(MediaGestures.isZoomingOutToBase(true, 2.5f));
+    assertFalse(MediaGestures.isZoomingOutToBase(true, Float.NaN));
+    assertFalse(MediaGestures.isZoomingOutToBase(true, Float.POSITIVE_INFINITY));
+
+    assertTrue(SwipeStage.canInterceptDismiss(false, false));
+    assertTrue(SwipeStage.canInterceptDismiss(false, true));
+    assertTrue(SwipeStage.canInterceptDismiss(true, true));
+    assertFalse(SwipeStage.canInterceptDismiss(true, false));
+  }
+
+  @Test
+  public void scrollCancelsZoomOutOnlyForHorizontalOrUpwardPan() {
+    float slop = 24f;
+    // Vertical downward and angled downward drags must NEVER cancel zoom-out.
+    assertFalse(MediaGestures.shouldCancelZoomOutForScroll(0f, 30f, slop));
+    assertFalse(MediaGestures.shouldCancelZoomOutForScroll(0f, 200f, slop));
+    assertFalse(MediaGestures.shouldCancelZoomOutForScroll(20f, 30f, slop));
+    assertFalse(MediaGestures.shouldCancelZoomOutForScroll(-20f, 30f, slop));
+    assertFalse(MediaGestures.shouldCancelZoomOutForScroll(30f, 30f, slop));
+    // Sub-slop movement in any direction must not cancel zoom-out.
+    assertFalse(MediaGestures.shouldCancelZoomOutForScroll(18f, 0f, slop));
+    assertFalse(MediaGestures.shouldCancelZoomOutForScroll(0f, -18f, slop));
+    // Clear horizontal or upward pans past slop cancel zoom-out so the user can pan.
+    assertTrue(MediaGestures.shouldCancelZoomOutForScroll(30f, 0f, slop));
+    assertTrue(MediaGestures.shouldCancelZoomOutForScroll(-30f, 0f, slop));
+    assertTrue(MediaGestures.shouldCancelZoomOutForScroll(40f, 15f, slop));
+    assertTrue(MediaGestures.shouldCancelZoomOutForScroll(0f, -30f, slop));
+    assertTrue(MediaGestures.shouldCancelZoomOutForScroll(15f, -30f, slop));
+    assertTrue(MediaGestures.shouldCancelZoomOutForScroll(-30f, -30f, slop));
+  }
 }

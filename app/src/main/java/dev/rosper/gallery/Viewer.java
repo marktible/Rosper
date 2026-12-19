@@ -9,6 +9,7 @@ import android.content.res.ColorStateList;
 import android.graphics.*;
 import android.graphics.drawable.*;
 import android.media.MediaFormat;
+import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.*;
 import android.text.TextUtils;
@@ -122,13 +123,18 @@ final class Viewer {
       backPreviewing,
       playerHdrDisabled,
       videoSurfaceBoosted,
+      videoHighFpsHeld,
+      videoMetadataProbed,
       scrubbingVideo,
       closingVideoPixelCopy;
+  private float videoNativeFps;
   private final Object videoCloseToken = new Object();
   private final Object videoScrubToken = new Object();
+  private final Object videoHighFpsToken = new Object();
   private final Object exitAnimToken = new Object();
   private final Object backCancelToken = new Object();
   private final Object openFinishToken = new Object();
+  private final Runnable reapplyVideoSurfaceBoost = this::reapplyVideoSurfaceBoost;
   private int renderedHdrMode;
   private SurfaceHolder.Callback surfaceHdrCallback;
   private long pendingSeekMs = -1L;
@@ -181,29 +187,40 @@ final class Viewer {
         public void onRenderedFirstFrame() {
           if (video == null) return;
           firstVideoFrame = true;
+          updateVideoFrameRate();
           updateVideoHdrColorMode();
+          if (videoSurfaceBoosted) {
+            DisplayRefresh.setVideoSurfaceFrameRate(video.getVideoSurfaceView(), view, true, 0f);
+          }
           revealVideoFrame();
         }
 
         @Override
         public void onTracksChanged(Tracks tracks) {
           if (video == null) return;
+          updateVideoFrameRate();
           updateVideoHdrColorMode();
         }
 
         @Override
         public void onIsPlayingChanged(boolean isPlaying) {
-          if (video != null && !closed) view.setKeepScreenOn(isPlaying);
+          if (video != null && !closed) {
+            view.setKeepScreenOn(isPlaying);
+            updateVideoSurfaceBoost();
+          }
         }
 
         @Override
         public void onPlaybackParametersChanged(PlaybackParameters parameters) {
           if (video != null && playback != null) updateSpeedLabel(parameters.speed);
+          if (video != null) updateVideoSurfaceBoost();
         }
 
         @Override
         public void onPlaybackStateChanged(int state) {
-          if (video == null || state != Player.STATE_ENDED || closing) return;
+          if (video == null || closing) return;
+          updateVideoSurfaceBoost();
+          if (state != Player.STATE_ENDED) return;
           if (motionPlaying) {
             show();
           } else if (!videoLooping && !showChrome) {
@@ -289,6 +306,10 @@ final class Viewer {
                 videoZoom != null
                     ? videoZoom.isZoomed()
                     : image.getParent() != null && image.isZoomed(),
+            () ->
+                videoZoom != null
+                    ? videoZoom.isZoomingOutToBase()
+                    : image.getParent() != null && image.isZoomingOutToBase(),
             this::canStep,
             this::step,
             a::returnToLibrary);
@@ -299,14 +320,15 @@ final class Viewer {
     swipe.neighborPreview = d -> previewFor(d < 0 ? leftItem : rightItem);
     image.onViewportChanged =
         () -> {
+          swipe.refreshDismissOutline();
           detailRequest++;
-          if (image.isZoomed()) {
+          if (image.isZoomed() && !image.isZoomingOutToBase()) {
             lastViewportChangeMs = SystemClock.uptimeMillis();
             if (!detailScheduled) {
               detailScheduled = true;
               main.postDelayed(loadDetail, 90);
             }
-          } else {
+          } else if (!image.isZoomed()) {
             if (detailScheduled) {
               detailScheduled = false;
               main.removeCallbacks(loadDetail);
@@ -763,10 +785,125 @@ final class Viewer {
     }
   }
 
+  private float extractPlayerVideoFrameRate() {
+    if (player == null) return 0f;
+    Format videoFormat = player.getVideoFormat();
+    if (videoFormat != null
+        && Float.isFinite(videoFormat.frameRate)
+        && videoFormat.frameRate > 0f) {
+      return videoFormat.frameRate;
+    }
+    Tracks tracks = player.getCurrentTracks();
+    if (tracks != null) {
+      for (Tracks.Group group : tracks.getGroups()) {
+        if (group.getType() != C.TRACK_TYPE_VIDEO || !group.isSelected()) continue;
+        for (int i = 0; i < group.length; i++) {
+          if (!group.isTrackSelected(i)) continue;
+          Format f = group.getTrackFormat(i);
+          if (f != null && Float.isFinite(f.frameRate) && f.frameRate > 0f) {
+            return f.frameRate;
+          }
+        }
+      }
+    }
+    return 0f;
+  }
+
+  private void updateVideoFrameRate() {
+    float fps = extractPlayerVideoFrameRate();
+    if (fps > 0f) {
+      videoNativeFps = fps;
+      updateVideoSurfaceBoost();
+    } else if (!videoMetadataProbed && !motionPlaying && item().video()) {
+      videoMetadataProbed = true;
+      probeVideoFrameRate(item(), generation);
+    }
+  }
+
+  private void probeVideoFrameRate(Library.Item media, int token) {
+    if (closed || media == null || !media.video() || metadata.isShutdown()) return;
+    Context appCtx = a.getApplicationContext();
+    try {
+      metadata.execute(
+          () -> {
+            if (closed || token != generation) return;
+            float probed = 0f;
+            try (MediaMetadataRetriever r = new MediaMetadataRetriever()) {
+              r.setDataSource(appCtx, media.uri());
+              long frameCount =
+                  parseLongSafe(
+                      r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT));
+              long durationMs =
+                  parseLongSafe(r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION));
+              float captureFps =
+                  parseFloatSafe(
+                      r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE));
+              probed =
+                  DisplayRefresh.resolveVideoFrameRate(
+                      Format.NO_VALUE, frameCount, durationMs, captureFps);
+            } catch (RuntimeException | IOException ignored) {
+            }
+            if (probed > 0f && !closed && token == generation) {
+              float detectedFps = probed;
+              main.post(
+                  () -> {
+                    if (!closed && !closing && token == generation && video != null) {
+                      if (videoNativeFps <= 0f) {
+                        videoNativeFps = detectedFps;
+                        updateVideoSurfaceBoost();
+                      }
+                    }
+                  });
+            }
+          });
+    } catch (RejectedExecutionException ignored) {
+    }
+  }
+
+  private static long parseLongSafe(String raw) {
+    if (raw == null || raw.isEmpty()) return 0L;
+    try {
+      return Long.parseLong(raw.trim());
+    } catch (NumberFormatException ignored) {
+      return 0L;
+    }
+  }
+
+  private static float parseFloatSafe(String raw) {
+    if (raw == null || raw.isEmpty()) return 0f;
+    try {
+      return Float.parseFloat(raw.trim());
+    } catch (NumberFormatException ignored) {
+      return 0f;
+    }
+  }
+
+  private void reapplyVideoSurfaceBoost() {
+    if (!closed && video != null && videoSurfaceBoosted) {
+      DisplayRefresh.setVideoSurfaceFrameRate(video.getVideoSurfaceView(), view, true, 0f);
+    }
+  }
+
+  private boolean isHighFpsVideoPlaying() {
+    if (video == null || player == null || closing || closed) return false;
+    return DisplayRefresh.isHighFpsVideoPlayback(
+        player.isPlaying(), videoNativeFps, player.getPlaybackParameters().speed);
+  }
+
   private void updateVideoSurfaceBoost() {
     if (video == null) return;
+    boolean highFpsPlaying = isHighFpsVideoPlaying();
+    if (highFpsPlaying
+        && (!videoHighFpsHeld || !a.motionRefreshLock.hasHolder(videoHighFpsToken))) {
+      videoHighFpsHeld = true;
+      a.motionRefreshLock.acquire(videoHighFpsToken, view);
+    } else if (!highFpsPlaying && videoHighFpsHeld) {
+      videoHighFpsHeld = false;
+      a.motionRefreshLock.release(videoHighFpsToken);
+    }
     boolean shouldBoost =
-        swipe.moving()
+        highFpsPlaying
+            || swipe.moving()
             || (videoZoom != null && videoZoom.isMoving())
             || scrubbingVideo
             || closingVideoPixelCopy
@@ -775,16 +912,21 @@ final class Viewer {
             || closing;
     if (shouldBoost == videoSurfaceBoosted) return;
     videoSurfaceBoosted = shouldBoost;
-    if (player != null) {
-      player.setVideoChangeFrameRateStrategy(
-          shouldBoost
-              ? C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF
-              : C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS);
-    }
+    main.removeCallbacks(reapplyVideoSurfaceBoost);
     if (shouldBoost) {
+      if (player != null) {
+        player.setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF);
+      }
       DisplayRefresh.setVideoSurfaceFrameRate(video.getVideoSurfaceView(), view, true, 0f);
-    } else if (player == null) {
+      // Re-apply after ExoPlayer's playback thread handles MSG_SET_CHANGE_FRAME_RATE_STRATEGY,
+      // which calls clearSurfaceFrameRate() asynchronously when switching to OFF.
+      main.postDelayed(reapplyVideoSurfaceBoost, 60L);
+    } else {
       DisplayRefresh.setVideoSurfaceFrameRate(video.getVideoSurfaceView(), view, false, 0f);
+      if (player != null) {
+        player.setVideoChangeFrameRateStrategy(
+            C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS);
+      }
     }
   }
 
@@ -1738,7 +1880,7 @@ final class Viewer {
 
   private void loadDetail() {
     detailScheduled = false;
-    if (!image.isZoomed()) return;
+    if (!image.isZoomed() || image.isZoomingOutToBase()) return;
     long remaining = 90L - (SystemClock.uptimeMillis() - lastViewportChangeMs);
     if (remaining > 0L) {
       detailScheduled = true;
@@ -2594,11 +2736,16 @@ final class Viewer {
 
   private void detachVideo() {
     view.setKeepScreenOn(false);
+    main.removeCallbacks(reapplyVideoSurfaceBoost);
     poster = null;
     firstVideoFrame = false;
     videoSurfaceBoosted = false;
+    videoHighFpsHeld = false;
+    videoMetadataProbed = false;
+    videoNativeFps = 0f;
     scrubbingVideo = false;
     closingVideoPixelCopy = false;
+    a.motionRefreshLock.release(videoHighFpsToken);
     a.motionRefreshLock.release(videoScrubToken);
     a.motionRefreshLock.release(videoCloseToken);
     if (playback != null) {
@@ -2788,6 +2935,7 @@ final class Viewer {
     a.motionRefreshLock.release(openFinishToken);
     a.motionRefreshLock.release(videoCloseToken);
     a.motionRefreshLock.release(videoScrubToken);
+    a.motionRefreshLock.release(videoHighFpsToken);
     if (transition != null) {
       transition.cancel(restoreTile);
       transition = null;

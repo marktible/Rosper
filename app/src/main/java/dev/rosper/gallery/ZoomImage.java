@@ -93,6 +93,10 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     return gestures.isZoomed() || zoomTransitioning;
   }
 
+  boolean isZoomingOutToBase() {
+    return gestures.isZoomingOutToBase();
+  }
+
   boolean hasDetail() {
     return detail != null;
   }

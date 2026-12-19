@@ -201,6 +201,33 @@ public class DisplayRefreshTest {
   }
 
   @Test
+  public void resolveVideoFrameRateAndHighFpsPlaybackEligibility() {
+    // Container/decoder format wins when valid.
+    assertEquals(120f, DisplayRefresh.resolveVideoFrameRate(120f, 300, 10_000, 240f), 0.001f);
+    assertEquals(30f, DisplayRefresh.resolveVideoFrameRate(30f, 300, 10_000, 240f), 0.001f);
+    // VFR screenrecording with NO_VALUE format (-1) falls back to frameCount / duration.
+    assertEquals(
+        104.76f, DisplayRefresh.resolveVideoFrameRate(-1f, 2074, 19_797, 0f), 0.02f);
+    // Slow-mo video with NO_VALUE format uses actual playback fps (30) rather than capture (240).
+    assertEquals(30f, DisplayRefresh.resolveVideoFrameRate(-1f, 900, 30_000, 240f), 0.001f);
+    // When both format and frameCount/duration are absent, fall back to captureFrameRate.
+    assertEquals(120f, DisplayRefresh.resolveVideoFrameRate(-1f, 0, 0, 120f), 0.001f);
+    assertEquals(0f, DisplayRefresh.resolveVideoFrameRate(-1f, 0, 0, 0f), 0f);
+
+    // High-fps playback requires active playback AND effective fps > 60.5.
+    assertTrue(DisplayRefresh.isHighFpsVideoPlayback(true, 120f, 1.0f));
+    assertTrue(DisplayRefresh.isHighFpsVideoPlayback(true, 104.76f, 1.0f));
+    assertTrue(DisplayRefresh.isHighFpsVideoPlayback(true, 60f, 2.0f));
+    assertFalse(DisplayRefresh.isHighFpsVideoPlayback(false, 120f, 1.0f));
+    assertFalse(DisplayRefresh.isHighFpsVideoPlayback(true, 120f, 0.5f));
+    assertFalse(DisplayRefresh.isHighFpsVideoPlayback(true, 60f, 1.0f));
+    assertFalse(DisplayRefresh.isHighFpsVideoPlayback(true, 30f, 1.0f));
+    assertFalse(DisplayRefresh.isHighFpsVideoPlayback(true, 24f, 1.0f));
+    assertFalse(DisplayRefresh.isHighFpsVideoPlayback(true, 0f, 1.0f));
+    assertFalse(DisplayRefresh.isHighFpsVideoPlayback(true, Float.NaN, 1.0f));
+  }
+
+  @Test
   public void staticHelpersHandleNullInputsSafely() {
     DisplayRefresh.syncTargetRate(null);
     DisplayRefresh.applyWindow(null);

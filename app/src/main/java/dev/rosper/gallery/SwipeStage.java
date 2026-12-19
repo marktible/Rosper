@@ -43,6 +43,7 @@ final class SwipeStage extends FrameLayout {
   Runnable onSwipeUp;
   private final PreviewView behind;
   private final BooleanSupplier zoomed;
+  private final BooleanSupplier zoomingOutToBase;
   private final IntPredicate available;
   private final IntConsumer page;
   private final Dismiss dismiss;
@@ -61,7 +62,7 @@ final class SwipeStage extends FrameLayout {
   private ValueAnimator settleAnim;
   private final RectF dismissOutlineBounds = new RectF();
   private final Rect cachedDismissOutline = new Rect();
-  private boolean hasCachedDismissOutline;
+  private boolean hasCachedDismissOutline, dismissOutlineDynamic;
   private int lastDismissOutlineRadius = -1;
   private VelocityTracker velocity;
   private Bitmap preview;
@@ -84,6 +85,7 @@ final class SwipeStage extends FrameLayout {
   SwipeStage(
       MainActivity c,
       BooleanSupplier zoomed,
+      BooleanSupplier zoomingOutToBase,
       IntPredicate available,
       IntConsumer page,
       Dismiss dismiss) {
@@ -92,6 +94,7 @@ final class SwipeStage extends FrameLayout {
     settings = c.settings;
     refreshLock = c.motionRefreshLock;
     this.zoomed = zoomed;
+    this.zoomingOutToBase = zoomingOutToBase;
     this.available = available;
     this.page = page;
     this.dismiss = dismiss;
@@ -251,15 +254,30 @@ final class SwipeStage extends FrameLayout {
     return direction < 0 ? hasPrevious : hasNext;
   }
 
+  static boolean canInterceptDismiss(boolean zoomed, boolean zoomingOutToBase) {
+    return !zoomed || zoomingOutToBase;
+  }
+
+  void refreshDismissOutline() {
+    if (dismissOutlineDynamic) updateDismissOutline(dismissFraction());
+  }
+
   private void updateDismissOutline(float progress) {
     float radius = progress > 0f && canClipDismissCorners() ? dismissCornerMax * progress : 0f;
     int qRadius = radius >= .5f ? Math.max(2, Math.round(radius / 2f) * 2) : 0;
     if (qRadius > 0) {
-      if (!hasCachedDismissOutline) {
+      boolean outlineChanged = false;
+      if (!hasCachedDismissOutline || dismissOutlineDynamic) {
         int w = content.getWidth(), h = content.getHeight();
+        int prevL = cachedDismissOutline.left,
+            prevT = cachedDismissOutline.top,
+            prevR = cachedDismissOutline.right,
+            prevB = cachedDismissOutline.bottom;
+        boolean stillZoomingOut = false;
         if (content.getChildCount() > 0
             && content.getChildAt(0) instanceof ZoomImage img
             && img.getDrawable() != null) {
+          stillZoomingOut = img.isZoomingOutToBase();
           img.imageBounds(dismissOutlineBounds);
           if (dismissOutlineBounds.intersect(0f, 0f, w, h)) {
             cachedDismissOutline.set(
@@ -273,17 +291,28 @@ final class SwipeStage extends FrameLayout {
         } else {
           cachedDismissOutline.set(0, 0, w, h);
         }
+        outlineChanged =
+            !hasCachedDismissOutline
+                || prevL != cachedDismissOutline.left
+                || prevT != cachedDismissOutline.top
+                || prevR != cachedDismissOutline.right
+                || prevB != cachedDismissOutline.bottom;
         hasCachedDismissOutline = true;
+        dismissOutlineDynamic = stillZoomingOut;
       }
       dismissCornerRadius = qRadius;
       if (!content.getClipToOutline()) content.setClipToOutline(true);
-      if (qRadius != lastDismissOutlineRadius) {
+      if (outlineChanged || qRadius != lastDismissOutlineRadius) {
         lastDismissOutlineRadius = qRadius;
         content.invalidateOutline();
       }
-    } else if (dismissCornerRadius != 0f || content.getClipToOutline() || hasCachedDismissOutline) {
+    } else if (dismissCornerRadius != 0f
+        || content.getClipToOutline()
+        || hasCachedDismissOutline
+        || dismissOutlineDynamic) {
       dismissCornerRadius = 0f;
       hasCachedDismissOutline = false;
+      dismissOutlineDynamic = false;
       lastDismissOutlineRadius = -1;
       content.setClipToOutline(false);
     }
@@ -368,7 +397,7 @@ final class SwipeStage extends FrameLayout {
     move(x, y);
     releaseVelocity();
     velocity = VelocityTracker.obtain();
-    blocked = zoomed.getAsBoolean();
+    blocked = !canInterceptDismiss(zoomed.getAsBoolean(), zoomingOutToBase.getAsBoolean());
   }
 
   @Override
@@ -406,28 +435,38 @@ final class SwipeStage extends FrameLayout {
     if (pointerIndex < 0) pointerIndex = 0;
     float dx = e.getX(pointerIndex) - startX, dy = e.getY(pointerIndex) - startY;
     if (!blocked && axis == 0 && action == MotionEvent.ACTION_MOVE) {
-      if (Math.abs(dx) > slop && Math.abs(dx) > Math.abs(dy) * 1.25f && !dismissDrag) {
-        axis = 1;
-        dismissDrag = false;
-      } else if (Math.abs(dy) > slop
-          && Math.abs(dy) > Math.abs(dx) * 1.25f
-          && (dy > 0 || offsetY > 0)) {
-        axis = 2;
-        dismissDrag = true;
-      } else if (dy < -slop
-          && -dy > Math.abs(dx) * 1.35f
-          && offsetY == 0f
-          && content.getTranslationX() == 0f
-          && onSwipeUp != null) {
-        axis = 3;
+      boolean curZoomed = zoomed.getAsBoolean();
+      boolean curZoomingOut = zoomingOutToBase.getAsBoolean();
+      if (!canInterceptDismiss(curZoomed, curZoomingOut)) {
+        blocked = true;
+      } else {
+        if (!curZoomed
+            && Math.abs(dx) > slop
+            && Math.abs(dx) > Math.abs(dy) * 1.25f
+            && !dismissDrag) {
+          axis = 1;
+          dismissDrag = false;
+        } else if (Math.abs(dy) > slop
+            && Math.abs(dy) > Math.abs(dx) * 1.25f
+            && (dy > 0 || offsetY > 0)) {
+          axis = 2;
+          dismissDrag = true;
+        } else if (!curZoomed
+            && dy < -slop
+            && -dy > Math.abs(dx) * 1.35f
+            && offsetY == 0f
+            && content.getTranslationX() == 0f
+            && onSwipeUp != null) {
+          axis = 3;
+        }
+        if (axis != 0 && !caughtSettle) {
+          MotionEvent cancel = MotionEvent.obtain(e);
+          cancel.setAction(MotionEvent.ACTION_CANCEL);
+          super.dispatchTouchEvent(cancel);
+          cancel.recycle();
+        }
+        if (axis != 0) updateRefreshLock();
       }
-      if (axis != 0 && !caughtSettle) {
-        MotionEvent cancel = MotionEvent.obtain(e);
-        cancel.setAction(MotionEvent.ACTION_CANCEL);
-        super.dispatchTouchEvent(cancel);
-        cancel.recycle();
-      }
-      if (axis != 0) updateRefreshLock();
     }
     if (axis == 0) {
       if (!caughtSettle) super.dispatchTouchEvent(e);

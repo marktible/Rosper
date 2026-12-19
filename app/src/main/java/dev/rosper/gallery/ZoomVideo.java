@@ -48,6 +48,10 @@ final class ZoomVideo extends View implements MediaGestures.Viewport {
     return gestures.isZoomed();
   }
 
+  boolean isZoomingOutToBase() {
+    return gestures.isZoomingOutToBase();
+  }
+
   void stopMotion() {
     gestures.cancel();
   }
