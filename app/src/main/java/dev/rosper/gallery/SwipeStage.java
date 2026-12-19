@@ -33,11 +33,16 @@ final class SwipeStage extends FrameLayout {
     Bitmap get(int direction);
   }
 
+  interface PageProgress {
+    void onPageProgress(int direction, float progress);
+  }
+
   interface Dismiss {
     void onDismiss(float velocityX, float velocityY);
   }
 
   NeighborPreview neighborPreview;
+  PageProgress pageProgress;
   Consumer<Float> dismissProgress;
   Consumer<Boolean> onMotionChanged;
   Runnable onSwipeUp;
@@ -67,6 +72,8 @@ final class SwipeStage extends FrameLayout {
   private VelocityTracker velocity;
   private Bitmap preview;
   private int previewDirection;
+  private int lastPageProgressDir;
+  private float lastPageProgress;
   private float startX, startY, offsetX, offsetY, dismissCornerRadius;
   private int axis, targetPage;
   private int activePointerId = MotionEvent.INVALID_POINTER_ID;
@@ -147,6 +154,33 @@ final class SwipeStage extends FrameLayout {
 
   private boolean canClipDismissCorners() {
     return content.getChildCount() > 0 && content.getChildAt(0) instanceof ZoomImage;
+  }
+
+  static float pageOutgoingScale(float progress) {
+    return 1f - 0.04f * Motion.smoothstep(progress);
+  }
+
+  static float pageIncomingScale(float progress) {
+    return 0.96f + 0.04f * Motion.smoothstep(progress);
+  }
+
+  private float pageFraction(float x) {
+    return Math.max(0f, Math.min(1f, Math.abs(x) / Math.max(1f, pageStride())));
+  }
+
+  private void emitPageProgress(int direction, float progress) {
+    if (pageProgress == null) return;
+    if (direction == lastPageProgressDir && progress == lastPageProgress) return;
+    lastPageProgressDir = direction;
+    lastPageProgress = progress;
+    pageProgress.onPageProgress(direction, progress);
+  }
+
+  private void resetPagingTransforms() {
+    if (content.getAlpha() != 1f) content.setAlpha(1f);
+    if (behind.getScaleX() != 1f) behind.setScaleX(1f);
+    if (behind.getScaleY() != 1f) behind.setScaleY(1f);
+    if (behind.getAlpha() != 1f) behind.setAlpha(1f);
   }
 
   boolean isPaging() {
@@ -235,8 +269,13 @@ final class SwipeStage extends FrameLayout {
     preview = null;
     previewDirection = 0;
     behind.setBitmap(null);
+    float finalScale = y == 0f ? pageOutgoingScale(pageFraction(x)) : content.getScaleX();
     content.setTranslationX(x);
     content.setTranslationY(y);
+    content.setScaleX(finalScale);
+    content.setScaleY(finalScale);
+    resetPagingTransforms();
+    emitPageProgress(0, 0f);
     updateRefreshLock();
     return vx;
   }
@@ -266,8 +305,14 @@ final class SwipeStage extends FrameLayout {
     hasNext = available.test(1);
     if (!dismissDrag && content.getTranslationX() != 0f) {
       move(content.getTranslationX(), content.getTranslationY());
-    } else if (behind.getVisibility() != INVISIBLE) {
-      behind.setVisibility(INVISIBLE);
+    } else {
+      if (behind.getVisibility() != INVISIBLE) behind.setVisibility(INVISIBLE);
+      if (content.getTranslationY() == 0f) {
+        if (content.getScaleX() != 1f) content.setScaleX(1f);
+        if (content.getScaleY() != 1f) content.setScaleY(1f);
+      }
+      resetPagingTransforms();
+      emitPageProgress(0, 0f);
     }
   }
 
@@ -400,8 +445,18 @@ final class SwipeStage extends FrameLayout {
         preview = neighborPreview.get(direction);
         behind.setBitmap(preview);
       }
+      float p = pageFraction(x);
+      float outScale = pageOutgoingScale(p);
+      if (content.getScaleX() != outScale) content.setScaleX(outScale);
+      if (content.getScaleY() != outScale) content.setScaleY(outScale);
+      if (content.getAlpha() != 1f) content.setAlpha(1f);
+      float inScale = pageIncomingScale(p);
       behind.setTranslationX(x + direction * pageStride());
+      if (behind.getScaleX() != inScale) behind.setScaleX(inScale);
+      if (behind.getScaleY() != inScale) behind.setScaleY(inScale);
+      if (behind.getAlpha() != 1f) behind.setAlpha(1f);
       if (behind.getVisibility() != VISIBLE) behind.setVisibility(VISIBLE);
+      emitPageProgress(direction, p);
     } else {
       if (behind.getVisibility() != INVISIBLE) behind.setVisibility(INVISIBLE);
       if (preview != null) {
@@ -409,6 +464,12 @@ final class SwipeStage extends FrameLayout {
         previewDirection = 0;
         behind.setBitmap(null);
       }
+      if (!dismissDrag && y == 0f) {
+        if (content.getScaleX() != 1f) content.setScaleX(1f);
+        if (content.getScaleY() != 1f) content.setScaleY(1f);
+      }
+      resetPagingTransforms();
+      emitPageProgress(0, 0f);
     }
   }
 
@@ -757,6 +818,11 @@ final class SwipeStage extends FrameLayout {
       src.set(0, 0, bitmap.getWidth(), bitmap.getHeight());
       dst.set(0, 0, getWidth(), getHeight());
       matrix.setRectToRect(src, dst, Matrix.ScaleToFit.CENTER);
+    }
+
+    @Override
+    public boolean hasOverlappingRendering() {
+      return false;
     }
 
     @Override

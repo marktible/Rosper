@@ -103,6 +103,8 @@ final class Viewer {
   private final FrameLayout stage;
   private final SwipeStage swipe;
   private final LinearLayout bar, headerLabels, bottom, actions;
+  private final FrameLayout headerContainer;
+  private final HeaderGhostView headerGhost;
   private MaterialButton restoreButton, trashDeleteButton, motionButton;
   private final ImageButton favoriteButton, editButton, shareButton, deleteButton, moreButton;
   private ImageButton animToggleButton;
@@ -134,6 +136,7 @@ final class Viewer {
   private final Object exitAnimToken = new Object();
   private final Object backCancelToken = new Object();
   private final Object openFinishToken = new Object();
+  private final Object chromeAnimToken = new Object();
   private final Runnable reapplyVideoSurfaceBoost = this::reapplyVideoSurfaceBoost;
   private int renderedHdrMode;
   private SurfaceHolder.Callback surfaceHdrCallback;
@@ -143,6 +146,34 @@ final class Viewer {
   private android.app.Dialog activeDialog;
   private ProgressBar activeSpinner;
   private ValueAnimator backCancelAnim;
+  private ValueAnimator chromeAnim;
+  private ViewTreeObserver.OnPreDrawListener bottomFlipListener;
+  private int pendingStepDirection;
+  private int pagingDir;
+  private float lastPagingProgress;
+  private Library.Item pagingTargetItem;
+  private boolean pagingNameChanged,
+      pagingCaptionChanged,
+      pagingCurFav,
+      pagingNextFav,
+      pagingFavPreviewed,
+      pagingLeavingVideo,
+      pagingSwitchingVideo,
+      pagingLeavingBurst,
+      pagingHidingEdit,
+      pagingHidingMotion,
+      pagingHidingAnim;
+  private final View[] chromeFlipViews = new View[8];
+  private final float[] chromeFlipDx = new float[8];
+  private int chromeFlipCount;
+  private final View[] chromeInViews = new View[8];
+  private final float[] chromeInScale = new float[8];
+  private final float[] chromeInTy = new float[8];
+  private int chromeInCount;
+  private boolean chromeAnimHeaderLive, chromeAnimHeaderCross, chromeAnimFavPulse;
+  private boolean chromeAnimNameChanged, chromeAnimCaptionChanged;
+  private float chromeAnimHeaderStartAlpha, chromeAnimHeaderStartTx;
+  private int chromeAnimHeaderDir = 1;
   private Animatable2.AnimationCallback animatedCallback;
   private androidx.core.graphics.Insets safeArea = androidx.core.graphics.Insets.NONE;
   private ZoomVideo videoZoom;
@@ -290,7 +321,14 @@ final class Viewer {
     caption = Ui.label(a, "", 12, viewerMutedColor);
     headerLabels.addView(name);
     headerLabels.addView(caption);
-    bar.addView(headerLabels, Ui.weight());
+    headerContainer = new FrameLayout(a);
+    headerContainer.setClipChildren(true);
+    headerContainer.setClipToPadding(true);
+    headerContainer.addView(headerLabels, new FrameLayout.LayoutParams(-1, -2));
+    headerGhost = new HeaderGhostView(a);
+    headerGhost.setVisibility(View.INVISIBLE);
+    headerContainer.addView(headerGhost, new FrameLayout.LayoutParams(-1, -2));
+    bar.addView(headerContainer, Ui.weight());
     bar.addView(
         Ui.icon(a, R.drawable.ic_info, "File details", viewerInkColor, this::details),
         a.dp(48),
@@ -315,6 +353,7 @@ final class Viewer {
             a::returnToLibrary);
     stage = swipe.content;
     swipe.dismissProgress = this::dismissProgress;
+    swipe.pageProgress = this::pageProgress;
     swipe.onMotionChanged = moving -> updateVideoSurfaceBoost();
     swipe.onSwipeUp = this::details;
     swipe.neighborPreview = d -> previewFor(d < 0 ? leftItem : rightItem);
@@ -392,6 +431,7 @@ final class Viewer {
             a,
             (index, preview) -> {
               if (!closing && index != this.member) {
+                pendingStepDirection = index > this.member ? 1 : -1;
                 this.member = index;
                 show(preview);
               }
@@ -487,6 +527,8 @@ final class Viewer {
 
   private void toggleChrome() {
     if (opening || closing || closed) return;
+    cancelChromeAnim(true);
+    clearLivePagingChrome();
     showChrome = !showChrome;
     a.viewerChrome(showChrome);
     if (showChrome && playback != null && video != null && player != null) playback.show();
@@ -539,23 +581,682 @@ final class Viewer {
         .start();
   }
 
-  private void animateHeaderCrossfade() {
-    headerLabels.animate().cancel();
-    int dur = a.settings.duration(160);
-    if (dur == 0) {
-      headerLabels.setAlpha(1f);
-      headerLabels.setTranslationY(0f);
+  static float headerOutgoingAlpha(float progress) {
+    return 1f - Motion.smoothstep(progress / 0.58f);
+  }
+
+  static float headerIncomingAlpha(float progress) {
+    return Motion.smoothstep((progress - 0.28f) / 0.62f);
+  }
+
+  static float chromeExitAlpha(float progress) {
+    return 1f - Motion.smoothstep(progress / 0.58f);
+  }
+
+  static float favoriteMorphFactor(float progress) {
+    return Motion.smoothstep(Math.abs(Math.max(0f, Math.min(1f, progress)) - 0.5f) * 2f);
+  }
+
+  private void applyFavoriteVisual(boolean fav) {
+    favoriteButton.setImageResource(fav ? R.drawable.ic_heart : R.drawable.ic_heart_outline);
+    String favDescription = fav ? "Remove from favorites" : "Add to favorites";
+    favoriteButton.setContentDescription(favDescription);
+    favoriteButton.setTooltipText(favDescription);
+    favoriteButton.setImageTintList(fav ? primaryTint : inkTint);
+  }
+
+  private String adjacentCaptionFor(int delta, Library.Item neighbor) {
+    if (neighbor == null) return "";
+    if (a.inTrash()) {
+      String expiry = a.trashExpiryLabel(neighbor);
+      String album = Library.album(neighbor);
+      StringBuilder text = new StringBuilder("In Trash");
+      if (expiry != null && !expiry.isEmpty()) text.append(" · ").append(expiry);
+      if (!album.isEmpty()) text.append(" · ").append(album);
+      return text.toString();
+    }
+    int n = member + delta;
+    if (n >= 0 && n < stack.members().size()) {
+      return "Burst · " + (n + 1) + " of " + stack.members().size();
+    }
+    var nextStack = a.neighbor(stack, delta);
+    if (nextStack != null && nextStack.members().size() > 1) {
+      int nextIndex = delta > 0 ? 1 : nextStack.members().size();
+      return "Burst · " + nextIndex + " of " + nextStack.members().size();
+    }
+    return Library.album(neighbor);
+  }
+
+  private void pageProgress(int direction, float progress) {
+    if (!showChrome || opening || closing || dismissing || backPreviewing) {
+      if (pagingDir != 0) clearLivePagingChrome();
       return;
     }
-    headerLabels.setAlpha(.35f);
-    headerLabels.setTranslationY(dp4);
-    headerLabels
-        .animate()
-        .alpha(1f)
-        .translationY(0f)
-        .setDuration(dur)
-        .setInterpolator(Motion.EMPHASIZED_DECELERATE)
-        .start();
+    if (direction == 0 || progress <= 0f) {
+      clearLivePagingChrome();
+      return;
+    }
+    cancelChromeAnim(false);
+    if (direction != pagingDir) {
+      Library.Item neighbor = adjacentItem(direction);
+      if (neighbor == null) {
+        clearLivePagingChrome();
+        return;
+      }
+      resetPagingChromeViews();
+      pagingDir = direction;
+      pagingTargetItem = neighbor;
+      String nextName = neighbor.name();
+      String nextCaption = adjacentCaptionFor(direction, neighbor);
+      pagingNameChanged = !nextName.contentEquals(name.getText());
+      pagingCaptionChanged = !nextCaption.contentEquals(caption.getText());
+      pagingCurFav = !a.inTrash() && a.isFavorite(item());
+      pagingNextFav = !a.inTrash() && a.isFavorite(neighbor);
+      pagingFavPreviewed = pagingCurFav;
+      boolean curVideo = item().video();
+      boolean nextVideo = neighbor.video();
+      pagingLeavingVideo = curVideo && !nextVideo && playback != null && playback.getVisibility() == View.VISIBLE;
+      pagingSwitchingVideo = curVideo && nextVideo && playback != null && playback.getVisibility() == View.VISIBLE;
+      int nextMemberIdx = member + direction;
+      boolean nextInBurst =
+          nextMemberIdx >= 0 && nextMemberIdx < stack.members().size() && stack.members().size() > 1;
+      boolean nextIsBurst = nextInBurst;
+      if (!nextInBurst) {
+        var nextStack = a.neighbor(stack, direction);
+        nextIsBurst = nextStack != null && nextStack.members().size() > 1;
+      }
+      pagingLeavingBurst =
+          burst != null && burst.view.getVisibility() == View.VISIBLE && !nextIsBurst;
+      pagingHidingEdit =
+          !a.inTrash() && editButton.getVisibility() == View.VISIBLE && nextVideo;
+      pagingHidingMotion =
+          motionButton != null && motionButton.getVisibility() == View.VISIBLE && nextVideo;
+      pagingHidingAnim =
+          animToggleButton != null
+              && animToggleButton.getVisibility() == View.VISIBLE
+              && nextVideo;
+      if (pagingNameChanged || pagingCaptionChanged) {
+        headerGhost.setContent(nextName, nextCaption, pagingNameChanged, pagingCaptionChanged);
+        headerGhost.setVisibility(View.VISIBLE);
+      } else {
+        headerGhost.setVisibility(View.INVISIBLE);
+      }
+    }
+    lastPagingProgress = progress;
+    float ease = Motion.smoothstep(progress);
+    float outAlpha = headerOutgoingAlpha(progress);
+    float inAlpha = headerIncomingAlpha(progress);
+    float outTx = -direction * dp18 * ease;
+    float inTx = direction * dp18 * (1f - ease);
+    if (pagingNameChanged) {
+      name.setAlpha(outAlpha);
+      name.setTranslationX(outTx);
+    }
+    if (pagingCaptionChanged) {
+      caption.setAlpha(outAlpha);
+      caption.setTranslationX(outTx);
+    }
+    if (pagingNameChanged || pagingCaptionChanged) {
+      headerGhost.setAlpha(inAlpha);
+      headerGhost.setTranslationX(inTx);
+    }
+    if (!a.inTrash() && pagingCurFav != pagingNextFav) {
+      float f = favoriteMorphFactor(progress);
+      float favAlpha = 0.35f + 0.65f * f;
+      float favScale = 0.84f + 0.16f * f;
+      favoriteButton.setAlpha(favAlpha);
+      favoriteButton.setScaleX(favScale);
+      favoriteButton.setScaleY(favScale);
+      boolean wantFav = progress >= 0.5f ? pagingNextFav : pagingCurFav;
+      if (wantFav != pagingFavPreviewed) {
+        pagingFavPreviewed = wantFav;
+        applyFavoriteVisual(wantFav);
+      }
+    }
+    float ea = chromeExitAlpha(progress);
+    if (pagingLeavingVideo && playback != null) {
+      playback.setAlpha(ea);
+      playback.setTranslationY(dp10 * (1f - ea));
+    } else if (pagingSwitchingVideo && playback != null) {
+      playback.setAlpha(1f - 0.30f * (float) Math.sin(progress * Math.PI));
+    }
+    if (pagingLeavingBurst && burst != null) {
+      burst.view.setAlpha(ea);
+      burst.view.setTranslationY(dp10 * (1f - ea));
+    }
+    float condScale = 0.84f + 0.16f * ea;
+    if (pagingHidingEdit) {
+      editButton.setAlpha(ea);
+      editButton.setScaleX(condScale);
+      editButton.setScaleY(condScale);
+    }
+    if (pagingHidingMotion && motionButton != null) {
+      motionButton.setAlpha(ea);
+      motionButton.setScaleX(condScale);
+      motionButton.setScaleY(condScale);
+    }
+    if (pagingHidingAnim && animToggleButton != null) {
+      animToggleButton.setAlpha(ea);
+      animToggleButton.setScaleX(condScale);
+      animToggleButton.setScaleY(condScale);
+    }
+  }
+
+  private void resetPagingChromeViews() {
+    headerGhost.setVisibility(View.INVISIBLE);
+    headerGhost.setAlpha(1f);
+    headerGhost.setTranslationX(0f);
+    name.setAlpha(1f);
+    name.setTranslationX(0f);
+    name.setTranslationY(0f);
+    caption.setAlpha(1f);
+    caption.setTranslationX(0f);
+    caption.setTranslationY(0f);
+    favoriteButton.setAlpha(1f);
+    favoriteButton.setScaleX(1f);
+    favoriteButton.setScaleY(1f);
+    editButton.setAlpha(1f);
+    editButton.setScaleX(1f);
+    editButton.setScaleY(1f);
+    if (motionButton != null) {
+      motionButton.setAlpha(1f);
+      motionButton.setScaleX(1f);
+      motionButton.setScaleY(1f);
+    }
+    if (animToggleButton != null) {
+      animToggleButton.setAlpha(1f);
+      animToggleButton.setScaleX(1f);
+      animToggleButton.setScaleY(1f);
+    }
+    if (playback != null) {
+      playback.setAlpha(1f);
+      playback.setTranslationY(0f);
+    }
+    if (burst != null) {
+      burst.view.setAlpha(1f);
+      burst.view.setTranslationY(0f);
+    }
+  }
+
+  private void clearLivePagingChrome() {
+    if (pagingDir == 0 && headerGhost.getVisibility() == View.INVISIBLE) return;
+    boolean restoreFav =
+        pagingDir != 0 && !a.inTrash() && currentItem != null && pagingFavPreviewed != a.isFavorite(currentItem);
+    pagingDir = 0;
+    lastPagingProgress = 0f;
+    pagingTargetItem = null;
+    pagingNameChanged = false;
+    pagingCaptionChanged = false;
+    pagingLeavingVideo = false;
+    pagingSwitchingVideo = false;
+    pagingLeavingBurst = false;
+    pagingHidingEdit = false;
+    pagingHidingMotion = false;
+    pagingHidingAnim = false;
+    resetPagingChromeViews();
+    if (restoreFav) applyFavoriteVisual(a.isFavorite(currentItem));
+  }
+
+  private void cancelChromeAnim(boolean resetTargets) {
+    if (bottomFlipListener != null) {
+      ViewTreeObserver vto = bottom.getViewTreeObserver();
+      if (vto.isAlive()) vto.removeOnPreDrawListener(bottomFlipListener);
+      bottomFlipListener = null;
+    }
+    if (chromeAnim != null) {
+      ValueAnimator anim = chromeAnim;
+      chromeAnim = null;
+      anim.removeAllListeners();
+      anim.cancel();
+    }
+    a.motionRefreshLock.release(chromeAnimToken);
+    if (resetTargets) resetChromeAnimTargets();
+  }
+
+  private void resetChromeAnimTargets() {
+    chromeAnimHeaderLive = false;
+    chromeAnimHeaderCross = false;
+    chromeAnimFavPulse = false;
+    chromeAnimNameChanged = false;
+    chromeAnimCaptionChanged = false;
+    headerGhost.setVisibility(View.INVISIBLE);
+    headerGhost.setAlpha(1f);
+    headerGhost.setTranslationX(0f);
+    name.setAlpha(1f);
+    name.setTranslationX(0f);
+    caption.setAlpha(1f);
+    caption.setTranslationX(0f);
+    for (int i = 0; i < chromeFlipCount; i++) {
+      View v = chromeFlipViews[i];
+      if (v != null) v.setTranslationX(0f);
+      chromeFlipViews[i] = null;
+    }
+    chromeFlipCount = 0;
+    for (int i = 0; i < chromeInCount; i++) {
+      View v = chromeInViews[i];
+      if (v != null) {
+        v.setAlpha(1f);
+        v.setScaleX(1f);
+        v.setScaleY(1f);
+        v.setTranslationY(0f);
+      }
+      chromeInViews[i] = null;
+    }
+    chromeInCount = 0;
+    if (favoriteButton.getAlpha() != 1f
+        || favoriteButton.getScaleX() != 1f
+        || favoriteButton.getScaleY() != 1f) {
+      favoriteButton.setAlpha(1f);
+      favoriteButton.setScaleX(1f);
+      favoriteButton.setScaleY(1f);
+    }
+  }
+
+  private void addChromeIn(View v, float startScale, float startTy) {
+    if (v == null || chromeInCount >= chromeInViews.length) return;
+    chromeInViews[chromeInCount] = v;
+    chromeInScale[chromeInCount] = startScale;
+    chromeInTy[chromeInCount] = startTy;
+    chromeInCount++;
+    v.setAlpha(0f);
+    if (startScale != 1f) {
+      v.setScaleX(startScale);
+      v.setScaleY(startScale);
+    }
+    if (startTy != 0f) v.setTranslationY(startTy);
+  }
+
+  private void applyChromeAnimFrame(float t) {
+    float inv = 1f - t;
+    if (chromeAnimHeaderLive) {
+      float aVal = chromeAnimHeaderStartAlpha + (1f - chromeAnimHeaderStartAlpha) * t;
+      float tx = chromeAnimHeaderStartTx * inv;
+      if (chromeAnimNameChanged) {
+        name.setAlpha(aVal);
+        name.setTranslationX(tx);
+      }
+      if (chromeAnimCaptionChanged) {
+        caption.setAlpha(aVal);
+        caption.setTranslationX(tx);
+      }
+    } else if (chromeAnimHeaderCross) {
+      float outAlpha = 1f - Motion.smoothstep(t / 0.72f);
+      float inAlpha = Motion.smoothstep((t - 0.14f) / 0.76f);
+      float outTx = -chromeAnimHeaderDir * dp14 * t;
+      float inTx = chromeAnimHeaderDir * dp18 * inv;
+      if (chromeAnimNameChanged) {
+        name.setAlpha(inAlpha);
+        name.setTranslationX(inTx);
+      }
+      if (chromeAnimCaptionChanged) {
+        caption.setAlpha(inAlpha);
+        caption.setTranslationX(inTx);
+      }
+      headerGhost.setAlpha(outAlpha);
+      headerGhost.setTranslationX(outTx);
+    }
+    if (chromeAnimFavPulse) {
+      float fa = 0.5f + 0.5f * t;
+      float fs = 0.86f + 0.14f * t;
+      favoriteButton.setAlpha(fa);
+      favoriteButton.setScaleX(fs);
+      favoriteButton.setScaleY(fs);
+    }
+    for (int i = 0; i < chromeFlipCount; i++) {
+      View v = chromeFlipViews[i];
+      if (v != null) v.setTranslationX(chromeFlipDx[i] * inv);
+    }
+    for (int i = 0; i < chromeInCount; i++) {
+      View v = chromeInViews[i];
+      if (v == null) continue;
+      v.setAlpha(t);
+      float s0 = chromeInScale[i];
+      if (s0 != 1f) {
+        float s = s0 + (1f - s0) * t;
+        v.setScaleX(s);
+        v.setScaleY(s);
+      }
+      float ty0 = chromeInTy[i];
+      if (ty0 != 0f) v.setTranslationY(ty0 * inv);
+    }
+  }
+
+  private void startCommitChromeAnimation(
+      boolean eligible,
+      int stepDir,
+      boolean matchedLive,
+      float liveProgress,
+      int liveDir,
+      boolean liveFavSwapped,
+      String oldName,
+      String oldCaption,
+      boolean nameChanged,
+      boolean captionChanged,
+      boolean oldFav,
+      boolean wasPlaybackVisible,
+      boolean wasBurstVisible,
+      View[] prevChildren,
+      boolean[] prevVisible,
+      float[] prevLeft,
+      int prevChildCount,
+      boolean hasActionLayout) {
+    if (!eligible || a.settings.duration(1) == 0) return;
+    chromeAnimHeaderLive = false;
+    chromeAnimHeaderCross = false;
+    chromeAnimFavPulse = false;
+    chromeAnimNameChanged = nameChanged;
+    chromeAnimCaptionChanged = captionChanged;
+    chromeFlipCount = 0;
+    chromeInCount = 0;
+    if (nameChanged || captionChanged) {
+      if (matchedLive) {
+        if (liveProgress < 0.88f) {
+          chromeAnimHeaderLive = true;
+          chromeAnimHeaderStartAlpha = headerIncomingAlpha(liveProgress);
+          chromeAnimHeaderStartTx = liveDir * dp18 * (1f - Motion.smoothstep(liveProgress));
+        }
+      } else {
+        chromeAnimHeaderCross = true;
+        chromeAnimHeaderDir = stepDir != 0 ? stepDir : 1;
+        headerGhost.setContent(oldName, oldCaption, nameChanged, captionChanged);
+        headerGhost.setAlpha(1f);
+        headerGhost.setTranslationX(0f);
+        headerGhost.setVisibility(View.VISIBLE);
+      }
+    }
+    if (!wasPlaybackVisible && playback != null && playback.getVisibility() == View.VISIBLE) {
+      addChromeIn(playback, 1f, dp10);
+    }
+    if (!wasBurstVisible && burst != null && burst.view.getVisibility() == View.VISIBLE) {
+      addChromeIn(burst.view, 1f, dp10);
+    }
+    boolean anyActionVisibilityChanged = false;
+    for (int i = 0; i < prevChildCount; i++) {
+      View prev = prevChildren[i];
+      if (prev != null && prevVisible[i] && prev.getVisibility() != View.VISIBLE) {
+        anyActionVisibilityChanged = true;
+        break;
+      }
+    }
+    if (!anyActionVisibilityChanged) {
+      for (int i = 0; i < actions.getChildCount(); i++) {
+        View child = actions.getChildAt(i);
+        if (child.getVisibility() != View.VISIBLE) continue;
+        int idx = -1;
+        for (int j = 0; j < prevChildCount; j++) {
+          if (prevChildren[j] == child) {
+            idx = j;
+            break;
+          }
+        }
+        if (idx < 0 || !prevVisible[idx]) {
+          anyActionVisibilityChanged = true;
+          break;
+        }
+      }
+    }
+    boolean needFlipMeasure = false;
+    for (int i = 0; i < actions.getChildCount(); i++) {
+      View child = actions.getChildAt(i);
+      if (child.getVisibility() != View.VISIBLE) continue;
+      int idx = -1;
+      for (int j = 0; j < prevChildCount; j++) {
+        if (prevChildren[j] == child) {
+          idx = j;
+          break;
+        }
+      }
+      if (idx < 0 || !prevVisible[idx]) {
+        addChromeIn(child, 0.82f, 0f);
+      } else if (hasActionLayout
+          && anyActionVisibilityChanged
+          && chromeFlipCount < chromeFlipViews.length) {
+        chromeFlipViews[chromeFlipCount] = child;
+        chromeFlipDx[chromeFlipCount] = prevLeft[idx];
+        chromeFlipCount++;
+        needFlipMeasure = true;
+      }
+    }
+    if (!a.inTrash() && !liveFavSwapped && oldFav != a.isFavorite(item())) {
+      chromeAnimFavPulse = true;
+    }
+    if (!chromeAnimHeaderLive
+        && !chromeAnimHeaderCross
+        && !chromeAnimFavPulse
+        && chromeInCount == 0
+        && !needFlipMeasure) {
+      return;
+    }
+    if (needFlipMeasure) {
+      bottomFlipListener =
+          new ViewTreeObserver.OnPreDrawListener() {
+            @Override
+            public boolean onPreDraw() {
+              if (bottomFlipListener == this) {
+                ViewTreeObserver vto = bottom.getViewTreeObserver();
+                if (vto.isAlive()) vto.removeOnPreDrawListener(this);
+                bottomFlipListener = null;
+              }
+              if (closed || closing) {
+                resetChromeAnimTargets();
+                return true;
+              }
+              int kept = 0;
+              for (int i = 0; i < chromeFlipCount; i++) {
+                View v = chromeFlipViews[i];
+                if (v == null || v.getVisibility() != View.VISIBLE) continue;
+                float dx = chromeFlipDx[i] - v.getLeft();
+                if (Math.abs(dx) >= 0.5f) {
+                  chromeFlipViews[kept] = v;
+                  chromeFlipDx[kept] = dx;
+                  v.setTranslationX(dx);
+                  kept++;
+                }
+              }
+              for (int i = kept; i < chromeFlipCount; i++) chromeFlipViews[i] = null;
+              chromeFlipCount = kept;
+              if (chromeAnimHeaderLive
+                  || chromeAnimHeaderCross
+                  || chromeAnimFavPulse
+                  || chromeInCount > 0
+                  || chromeFlipCount > 0) {
+                startChromeAnim();
+              } else {
+                resetChromeAnimTargets();
+              }
+              return true;
+            }
+          };
+      bottom.getViewTreeObserver().addOnPreDrawListener(bottomFlipListener);
+      bottom.invalidate();
+    } else {
+      startChromeAnim();
+    }
+  }
+
+  private void startChromeAnim() {
+    int dur = a.settings.duration(200);
+    if (dur == 0) {
+      resetChromeAnimTargets();
+      return;
+    }
+    applyChromeAnimFrame(0f);
+    a.motionRefreshLock.acquire(chromeAnimToken, view);
+    ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
+    anim.setDuration(dur);
+    anim.setInterpolator(Motion.EMPHASIZED_DECELERATE);
+    anim.addUpdateListener(
+        v -> {
+          if (chromeAnim != anim) return;
+          applyChromeAnimFrame((float) v.getAnimatedValue());
+          a.motionRefreshLock.pulse(chromeAnimToken, view);
+        });
+    anim.addListener(
+        new AnimatorListenerAdapter() {
+          @Override
+          public void onAnimationCancel(Animator animation) {
+            if (chromeAnim == anim) chromeAnim = null;
+            a.motionRefreshLock.release(chromeAnimToken);
+          }
+
+          @Override
+          public void onAnimationEnd(Animator animation) {
+            if (chromeAnim != anim) return;
+            chromeAnim = null;
+            a.motionRefreshLock.release(chromeAnimToken);
+            resetChromeAnimTargets();
+          }
+        });
+    chromeAnim = anim;
+    anim.start();
+  }
+
+  private void animateAsyncControlsUpdate() {
+    if (opening || closing || closed || !showChrome || dismissing || backPreviewing || pagingDir != 0) {
+      controls();
+      return;
+    }
+    if (a.settings.duration(1) == 0 || actions.getWidth() <= 0) {
+      controls();
+      return;
+    }
+    int n = Math.min(actions.getChildCount(), 8);
+    View[] prevChildren = new View[n];
+    boolean[] prevVisible = new boolean[n];
+    float[] prevLeft = new float[n];
+    for (int i = 0; i < n; i++) {
+      View c = actions.getChildAt(i);
+      prevChildren[i] = c;
+      prevVisible[i] = c.getVisibility() == View.VISIBLE;
+      prevLeft[i] = c.getLeft() + c.getTranslationX();
+    }
+    cancelChromeAnim(true);
+    controls();
+    startCommitChromeAnimation(
+        true,
+        0,
+        false,
+        0f,
+        0,
+        false,
+        "",
+        "",
+        false,
+        false,
+        a.inTrash() ? false : a.isFavorite(item()),
+        true,
+        true,
+        prevChildren,
+        prevVisible,
+        prevLeft,
+        n,
+        true);
+  }
+
+  private final class HeaderGhostView extends View {
+    private final android.text.TextPaint namePaint = new android.text.TextPaint(Paint.ANTI_ALIAS_FLAG);
+    private final android.text.TextPaint captionPaint =
+        new android.text.TextPaint(Paint.ANTI_ALIAS_FLAG);
+    private CharSequence rawName = "";
+    private CharSequence rawCaption = "";
+    private CharSequence drawnName = "";
+    private CharSequence drawnCaption = "";
+    private boolean showName, showCaption;
+    private int ellipsizedNameWidth = -1;
+    private int ellipsizedCapWidth = -1;
+    private final int nameBaseAlpha, captionBaseAlpha;
+
+    HeaderGhostView(Context c) {
+      super(c);
+      setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+      namePaint.set(name.getPaint());
+      namePaint.setColor(viewerInkColor);
+      captionPaint.set(caption.getPaint());
+      captionPaint.setColor(viewerMutedColor);
+      nameBaseAlpha = Color.alpha(viewerInkColor);
+      captionBaseAlpha = Color.alpha(viewerMutedColor);
+      namePaint.setAlpha(nameBaseAlpha);
+      captionPaint.setAlpha(captionBaseAlpha);
+    }
+
+    @Override
+    public boolean hasOverlappingRendering() {
+      return false;
+    }
+
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+      int w =
+          MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED
+              ? headerLabels.getMeasuredWidth()
+              : MeasureSpec.getSize(widthMeasureSpec);
+      setMeasuredDimension(w, headerLabels.getMeasuredHeight());
+    }
+
+    void setContent(
+        CharSequence gName, CharSequence gCaption, boolean drawName, boolean drawCaption) {
+      rawName = gName == null ? "" : gName;
+      rawCaption = gCaption == null ? "" : gCaption;
+      showName = drawName;
+      showCaption = drawCaption;
+      ellipsizedNameWidth = -1;
+      ellipsizedCapWidth = -1;
+      ensureEllipsized();
+      invalidate();
+    }
+
+    private void ensureEllipsized() {
+      int nameAvail = name.getWidth() - name.getCompoundPaddingLeft() - name.getCompoundPaddingRight();
+      int capAvail =
+          caption.getWidth() - caption.getCompoundPaddingLeft() - caption.getCompoundPaddingRight();
+      if (nameAvail > 0 && nameAvail != ellipsizedNameWidth) {
+        ellipsizedNameWidth = nameAvail;
+        drawnName =
+            showName
+                ? TextUtils.ellipsize(rawName, namePaint, nameAvail, TextUtils.TruncateAt.MIDDLE)
+                : "";
+      }
+      if (capAvail > 0 && capAvail != ellipsizedCapWidth) {
+        ellipsizedCapWidth = capAvail;
+        drawnCaption =
+            showCaption
+                ? TextUtils.ellipsize(rawCaption, captionPaint, capAvail, TextUtils.TruncateAt.END)
+                : "";
+      }
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldW, int oldH) {
+      super.onSizeChanged(w, h, oldW, oldH);
+      ellipsizedNameWidth = -1;
+      ellipsizedCapWidth = -1;
+      ensureEllipsized();
+    }
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+      ensureEllipsized();
+      if (showName && drawnName.length() > 0) {
+        namePaint.setAlpha(nameBaseAlpha);
+        canvas.drawText(
+            drawnName,
+            0,
+            drawnName.length(),
+            headerLabels.getLeft() + name.getLeft() + name.getCompoundPaddingLeft(),
+            headerLabels.getTop() + name.getTop() + name.getBaseline(),
+            namePaint);
+      }
+      if (showCaption && drawnCaption.length() > 0) {
+        captionPaint.setAlpha(captionBaseAlpha);
+        canvas.drawText(
+            drawnCaption,
+            0,
+            drawnCaption.length(),
+            headerLabels.getLeft() + caption.getLeft() + caption.getCompoundPaddingLeft(),
+            headerLabels.getTop() + caption.getTop() + caption.getBaseline(),
+            captionPaint);
+      }
+    }
   }
 
   private void hideChrome(View controls) {
@@ -576,6 +1277,8 @@ final class Viewer {
     if (dismissing != active) {
       dismissing = active;
       if (dismissing) {
+        cancelChromeAnim(true);
+        clearLivePagingChrome();
         bar.animate().cancel();
         bottom.animate().cancel();
         if (!showChrome) {
@@ -645,6 +1348,8 @@ final class Viewer {
     float clamped = Math.max(0f, Math.min(1f, progress));
     if (!backPreviewing) {
       backPreviewing = true;
+      cancelChromeAnim(true);
+      clearLivePagingChrome();
       bar.animate().cancel();
       bottom.animate().cancel();
       updateVideoSurfaceBoost();
@@ -1202,6 +1907,8 @@ final class Viewer {
     detailScheduled = false;
     main.removeCallbacks(loadDetail);
     cancelPendingFrame();
+    cancelChromeAnim(true);
+    clearLivePagingChrome();
     bar.animate().cancel();
     bottom.animate().cancel();
     int duration = a.settings.duration(160);
@@ -1594,6 +2301,8 @@ final class Viewer {
     detailRequest++;
     detailScheduled = false;
     main.removeCallbacks(loadDetail);
+    cancelChromeAnim(true);
+    clearLivePagingChrome();
     bar.animate().cancel();
     bottom.animate().cancel();
     float background = backdrop.getAlpha() / 255f;
@@ -2094,7 +2803,7 @@ final class Viewer {
                     () -> {
                       if (token == generation && !closing) {
                         embedded = true;
-                        controls();
+                        animateAsyncControlsUpdate();
                       }
                     });
               }
@@ -2126,6 +2835,35 @@ final class Viewer {
     var item = item();
     var nextLeft = adjacentItem(-1);
     var nextRight = adjacentItem(1);
+    int stepDir = pendingStepDirection;
+    pendingStepDirection = 0;
+    boolean eligibleChromeAnim =
+        hasShownItem && !opening && !closing && showChrome && !dismissing && !backPreviewing;
+    boolean matchedLive = pagingDir != 0 && item.equals(pagingTargetItem);
+    float liveProgress = lastPagingProgress;
+    int liveDir = pagingDir;
+    boolean liveFavSwapped = matchedLive && pagingCurFav != pagingNextFav && liveProgress >= 0.5f;
+    String oldName = name.getText().toString();
+    String oldCaption = caption.getText().toString();
+    boolean oldFav =
+        hasShownItem && !a.inTrash() && currentItem != null && a.isFavorite(currentItem);
+    boolean wasPlaybackVisible = playback != null && playback.getVisibility() == View.VISIBLE;
+    boolean wasBurstVisible = burst != null && burst.view.getVisibility() == View.VISIBLE;
+    boolean hasActionLayout = actions.getWidth() > 0;
+    int prevChildCount = Math.min(actions.getChildCount(), 8);
+    View[] prevChildren = eligibleChromeAnim ? new View[prevChildCount] : null;
+    boolean[] prevVisible = eligibleChromeAnim ? new boolean[prevChildCount] : null;
+    float[] prevLeft = eligibleChromeAnim ? new float[prevChildCount] : null;
+    if (eligibleChromeAnim) {
+      for (int i = 0; i < prevChildCount; i++) {
+        View c = actions.getChildAt(i);
+        prevChildren[i] = c;
+        prevVisible[i] = c.getVisibility() == View.VISIBLE;
+        prevLeft[i] = c.getLeft() + c.getTranslationX();
+      }
+    }
+    cancelChromeAnim(true);
+    clearLivePagingChrome();
     reset(!item.video(), item, nextLeft, nextRight);
     int token = generation;
     if (!opening) warmNeighbors();
@@ -2133,15 +2871,11 @@ final class Viewer {
     else if (burst != null) burst.show(stack.members(), member);
     String nextName = item.name();
     String nextCaption = captionFor(item);
-    boolean headerChanged =
-        hasShownItem
-            && !opening
-            && (!nextName.contentEquals(name.getText())
-                || !nextCaption.contentEquals(caption.getText()));
+    boolean nameChanged = hasShownItem && !opening && !nextName.contentEquals(oldName);
+    boolean captionChanged = hasShownItem && !opening && !nextCaption.contentEquals(oldCaption);
     name.setText(nextName);
     caption.setText(nextCaption);
     hasShownItem = true;
-    if (headerChanged && showChrome) animateHeaderCrossfade();
     controls();
     if (item.video()) {
       if (opening) {
@@ -2151,9 +2885,47 @@ final class Viewer {
         if (preview != null) image.display(new BitmapDrawable(a.getResources(), preview), true);
       } else {
         play(item, false);
+        startCommitChromeAnimation(
+            eligibleChromeAnim,
+            stepDir,
+            matchedLive,
+            liveProgress,
+            liveDir,
+            liveFavSwapped,
+            oldName,
+            oldCaption,
+            nameChanged,
+            captionChanged,
+            oldFav,
+            wasPlaybackVisible,
+            wasBurstVisible,
+            prevChildren,
+            prevVisible,
+            prevLeft,
+            prevChildCount,
+            hasActionLayout);
       }
       return;
     }
+    startCommitChromeAnimation(
+        eligibleChromeAnim,
+        stepDir,
+        matchedLive,
+        liveProgress,
+        liveDir,
+        liveFavSwapped,
+        oldName,
+        oldCaption,
+        nameChanged,
+        captionChanged,
+        oldFav,
+        wasPlaybackVisible,
+        wasBurstVisible,
+        prevChildren,
+        prevVisible,
+        prevLeft,
+        prevChildCount,
+        hasActionLayout);
     pendingSeekMs = -1L;
     pendingPlayWhenReady = null;
     if (image.getParent() != stage) stage.addView(image, -1, -1);
@@ -2340,12 +3112,12 @@ final class Viewer {
                   }
                   if (!opening || image.getDrawable() == null) image.upgrade(result);
                   if (!opening) startImageAnimation();
-                  if (!opening && isAnimatedImage()) controls();
+                  if (!opening && isAnimatedImage()) animateAsyncControlsUpdate();
                   Boolean cachedMotion = motionPhotoCache.get(item);
                   if (cachedMotion != null) {
                     if (storedEntry != null) storedEntry.motionPhoto = cachedMotion;
                     embedded = cachedMotion;
-                    if (!opening && embedded) controls();
+                    if (!opening && embedded) animateAsyncControlsUpdate();
                   } else if (opening) {
                     pendingMotionProbe = true;
                     pendingMotionEntry = storedEntry;
@@ -2485,6 +3257,7 @@ final class Viewer {
       stack = adjacent;
       next = delta > 0 ? 0 : stack.members().size() - 1;
     }
+    pendingStepDirection = delta;
     member = next;
     show();
   }
@@ -2538,11 +3311,7 @@ final class Viewer {
       return;
     }
     boolean fav = a.isFavorite(item());
-    favoriteButton.setImageResource(fav ? R.drawable.ic_heart : R.drawable.ic_heart_outline);
-    String favDescription = fav ? "Remove from favorites" : "Add to favorites";
-    favoriteButton.setContentDescription(favDescription);
-    favoriteButton.setTooltipText(favDescription);
-    favoriteButton.setImageTintList(fav ? primaryTint : inkTint);
+    applyFavoriteVisual(fav);
     boolean hasMotion = embedded || stack.motion() != null;
     if (hasMotion) {
       MaterialButton motionBtn = ensureMotionButton();
@@ -2950,7 +3719,9 @@ final class Viewer {
     }
     transitionTile = null;
     favoriteButton.animate().cancel();
-    headerLabels.animate().cancel();
+    cancelChromeAnim(true);
+    clearLivePagingChrome();
+    a.motionRefreshLock.release(chromeAnimToken);
     reset(false, null, null, null);
     releasePlayer();
     releaseRegionDecoderAsync();

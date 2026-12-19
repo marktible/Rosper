@@ -206,4 +206,60 @@ public class MotionTest {
     assertTrue(Float.isFinite(vEarly) && Float.isFinite(vLate));
     assertTrue("Velocity should decay over time", Math.abs(vLate) < Math.abs(vEarly));
   }
+
+  @Test
+  public void swipeStagePagingDepthCurvesAreBoundedMonotonicAndSymmetric() {
+    float[] samples = {0f, 0.25f, 0.5f, 0.75f, 1f};
+    assertEquals(1f, SwipeStage.pageOutgoingScale(-0.5f), 0f);
+    assertEquals(0.96f, SwipeStage.pageOutgoingScale(1.5f), 1e-6f);
+    assertEquals(0.96f, SwipeStage.pageIncomingScale(-0.5f), 1e-6f);
+    assertEquals(1f, SwipeStage.pageIncomingScale(1.5f), 0f);
+
+    float prevOutScale = Float.MAX_VALUE;
+    float prevInScale = -Float.MAX_VALUE;
+    for (float p : samples) {
+      float outScale = SwipeStage.pageOutgoingScale(p);
+      float inScale = SwipeStage.pageIncomingScale(p);
+      assertTrue(outScale <= prevOutScale);
+      assertTrue(inScale >= prevInScale);
+      assertEquals(outScale, SwipeStage.pageIncomingScale(1f - p), 1e-6f);
+      prevOutScale = outScale;
+      prevInScale = inScale;
+    }
+  }
+
+  @Test
+  public void viewerPagingChromeCurvesHitBoundariesAndMidpoint() {
+    assertEquals(1f, Viewer.headerOutgoingAlpha(-0.2f), 0f);
+    assertEquals(1f, Viewer.headerOutgoingAlpha(0f), 0f);
+    assertEquals(0f, Viewer.headerOutgoingAlpha(0.58f), 0f);
+    assertEquals(0f, Viewer.headerOutgoingAlpha(1f), 0f);
+
+    assertEquals(0f, Viewer.headerIncomingAlpha(0f), 0f);
+    assertEquals(0f, Viewer.headerIncomingAlpha(0.28f), 0f);
+    assertEquals(1f, Viewer.headerIncomingAlpha(0.90f), 1e-6f);
+    assertEquals(1f, Viewer.headerIncomingAlpha(1f), 0f);
+
+    assertEquals(1f, Viewer.chromeExitAlpha(0f), 0f);
+    assertEquals(0f, Viewer.chromeExitAlpha(0.58f), 0f);
+    assertEquals(0f, Viewer.chromeExitAlpha(1f), 0f);
+
+    assertEquals(1f, Viewer.favoriteMorphFactor(-0.2f), 0f);
+    assertEquals(1f, Viewer.favoriteMorphFactor(0f), 0f);
+    assertEquals(0f, Viewer.favoriteMorphFactor(0.5f), 0f);
+    assertEquals(1f, Viewer.favoriteMorphFactor(1f), 0f);
+    assertEquals(1f, Viewer.favoriteMorphFactor(1.2f), 0f);
+
+    float prevOut = 2f;
+    float prevIn = -1f;
+    for (int i = 0; i <= 20; i++) {
+      float p = i / 20f;
+      float o = Viewer.headerOutgoingAlpha(p);
+      float in = Viewer.headerIncomingAlpha(p);
+      assertTrue(o >= 0f && o <= 1f && o <= prevOut);
+      assertTrue(in >= 0f && in <= 1f && in >= prevIn);
+      prevOut = o;
+      prevIn = in;
+    }
+  }
 }
