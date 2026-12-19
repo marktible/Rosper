@@ -185,23 +185,25 @@ public class MotionTest {
   }
 
   @Test
-  public void scrollCancelsZoomOutOnlyForHorizontalOrUpwardPan() {
+  public void scrollNeverCancelsZoomOut() {
     float slop = 24f;
-    // Vertical downward and angled downward drags must NEVER cancel zoom-out.
     assertFalse(MediaGestures.shouldCancelZoomOutForScroll(0f, 30f, slop));
     assertFalse(MediaGestures.shouldCancelZoomOutForScroll(0f, 200f, slop));
-    assertFalse(MediaGestures.shouldCancelZoomOutForScroll(20f, 30f, slop));
-    assertFalse(MediaGestures.shouldCancelZoomOutForScroll(-20f, 30f, slop));
-    assertFalse(MediaGestures.shouldCancelZoomOutForScroll(30f, 30f, slop));
-    // Sub-slop movement in any direction must not cancel zoom-out.
-    assertFalse(MediaGestures.shouldCancelZoomOutForScroll(18f, 0f, slop));
-    assertFalse(MediaGestures.shouldCancelZoomOutForScroll(0f, -18f, slop));
-    // Clear horizontal or upward pans past slop cancel zoom-out so the user can pan.
-    assertTrue(MediaGestures.shouldCancelZoomOutForScroll(30f, 0f, slop));
-    assertTrue(MediaGestures.shouldCancelZoomOutForScroll(-30f, 0f, slop));
-    assertTrue(MediaGestures.shouldCancelZoomOutForScroll(40f, 15f, slop));
-    assertTrue(MediaGestures.shouldCancelZoomOutForScroll(0f, -30f, slop));
-    assertTrue(MediaGestures.shouldCancelZoomOutForScroll(15f, -30f, slop));
-    assertTrue(MediaGestures.shouldCancelZoomOutForScroll(-30f, -30f, slop));
+    assertFalse(MediaGestures.shouldCancelZoomOutForScroll(30f, 0f, slop));
+    assertFalse(MediaGestures.shouldCancelZoomOutForScroll(-30f, 0f, slop));
+    assertFalse(MediaGestures.shouldCancelZoomOutForScroll(40f, 15f, slop));
+    assertFalse(MediaGestures.shouldCancelZoomOutForScroll(0f, -30f, slop));
+    assertFalse(MediaGestures.shouldCancelZoomOutForScroll(-30f, -30f, slop));
+  }
+
+  @Test
+  public void swipeStageSpringVelocityMatchesInitialAndDecays() {
+    assertEquals(0f, SwipeStage.springVelocity(0f, 0f, 24f, 0.1f), 0f);
+    assertEquals(0f, SwipeStage.springVelocity(300f, -500f, 0f, 0.1f), 0f);
+    assertEquals(-500f, SwipeStage.springVelocity(300f, -500f, 24f, 0f), 1e-3f);
+    float vEarly = SwipeStage.springVelocity(-600f, 1500f, 24f, 0.02f);
+    float vLate = SwipeStage.springVelocity(-600f, 1500f, 24f, 0.25f);
+    assertTrue(Float.isFinite(vEarly) && Float.isFinite(vLate));
+    assertTrue("Velocity should decay over time", Math.abs(vLate) < Math.abs(vEarly));
   }
 }

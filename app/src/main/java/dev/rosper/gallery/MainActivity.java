@@ -3713,11 +3713,13 @@ public final class MainActivity extends AppCompatActivity {
   void returnToLibrary(float velocityX, float velocityY) {
     if (viewer == null) return;
     Viewer exiting = viewer;
+    float pagingVx = exiting.prepareExitFromPaging();
+    float exitVx = velocityX != 0f ? velocityX : pagingVx;
     detachViewerToClosing(exiting);
     Timeline timeline = activePage().timeline;
     exiting.closeTo(
         timeline == null ? null : timeline.visibleTile(exiting.item()),
-        velocityX,
+        exitVx,
         velocityY,
         () -> finishClosingViewer(exiting, true));
   }

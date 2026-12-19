@@ -1781,6 +1781,11 @@ final class Viewer {
         finished);
   }
 
+  float prepareExitFromPaging() {
+    if (closing || closed) return 0f;
+    return swipe.prepareExitFromPaging();
+  }
+
   private void closeMedia(
       ImageView tile,
       View media,
@@ -1796,7 +1801,6 @@ final class Viewer {
     if (tile != null
         && tile.isAttachedToWindow()
         && tile.getLocalVisibleRect(new Rect())
-        && !swipe.isPaging()
         && !bounds.isEmpty()) {
       transition =
           new TileTransition(

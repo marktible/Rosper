@@ -194,6 +194,53 @@ final class SwipeStage extends FrameLayout {
     }
   }
 
+  static float springVelocity(float d0, float v0, float omega, float t) {
+    if ((d0 == 0f && v0 == 0f) || !Float.isFinite(omega) || omega <= 0f || t < 0f) return 0f;
+    float exp = (float) Math.exp(-omega * t);
+    float c2 = v0 + omega * d0;
+    return (v0 - omega * c2 * t) * exp;
+  }
+
+  private float currentSettleVelocityX() {
+    if (!settling) return 0f;
+    float t = Math.max(0f, (System.nanoTime() - settleStartNanos) * 1e-9f);
+    return springVelocity(settleDx0, settleVx0, settleOmegaX, t);
+  }
+
+  /**
+   * Commits any in-flight horizontal page swipe at its exact current visual X position before
+   * exit so {@link TileTransition} flies the arriving photo smoothly back to its grid tile instead
+   * of falling back to {@code fadeOut()}.
+   */
+  float prepareExitFromPaging() {
+    float vx = currentSettleVelocityX();
+    float x = content.getTranslationX(), y = content.getTranslationY();
+    int target = targetPage;
+    stopSettle();
+    releaseVelocity();
+    axis = 0;
+    caughtSettle = false;
+    activePointerId = MotionEvent.INVALID_POINTER_ID;
+    if (target != 0) {
+      resettingFromBegin = true;
+      boolean switched = access(target);
+      resettingFromBegin = false;
+      if (switched) {
+        x += target * pageStride();
+        y = 0f;
+        dismissDrag = false;
+      }
+    }
+    behind.setVisibility(INVISIBLE);
+    preview = null;
+    previewDirection = 0;
+    behind.setBitmap(null);
+    content.setTranslationX(x);
+    content.setTranslationY(y);
+    updateRefreshLock();
+    return vx;
+  }
+
   void stopMotion() {
     stopSettle();
     releaseVelocity();
@@ -413,11 +460,14 @@ final class SwipeStage extends FrameLayout {
     }
     if (velocity != null) velocity.addMovement(e);
     if (action == MotionEvent.ACTION_POINTER_DOWN) {
-      blocked = true;
       if (axis != 0) {
+        blocked = true;
         swallowUntilUp = true;
         settle(0, 0f, 0f, false);
         return true;
+      }
+      if (!zoomingOutToBase.getAsBoolean()) {
+        blocked = true;
       }
     }
     if (action == MotionEvent.ACTION_POINTER_UP) {
@@ -440,8 +490,7 @@ final class SwipeStage extends FrameLayout {
       if (!canInterceptDismiss(curZoomed, curZoomingOut)) {
         blocked = true;
       } else {
-        if (!curZoomed
-            && Math.abs(dx) > slop
+        if (Math.abs(dx) > slop
             && Math.abs(dx) > Math.abs(dy) * 1.25f
             && !dismissDrag) {
           axis = 1;
@@ -451,8 +500,7 @@ final class SwipeStage extends FrameLayout {
             && (dy > 0 || offsetY > 0)) {
           axis = 2;
           dismissDrag = true;
-        } else if (!curZoomed
-            && dy < -slop
+        } else if (dy < -slop
             && -dy > Math.abs(dx) * 1.35f
             && offsetY == 0f
             && content.getTranslationX() == 0f

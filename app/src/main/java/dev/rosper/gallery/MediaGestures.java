@@ -80,6 +80,7 @@ final class MediaGestures {
             new ScaleGestureDetector.SimpleOnScaleGestureListener() {
               @Override
               public boolean onScaleBegin(ScaleGestureDetector d) {
+                if (isZoomingOutToBase()) return false;
                 cancelAnimations(true);
                 draggingPan = false;
                 pinchActive = true;
@@ -155,12 +156,7 @@ final class MediaGestures {
               public boolean onScroll(MotionEvent a, MotionEvent b, float dx, float dy) {
                 if (isZoomed() && !pinch.isInProgress()) {
                   if (isZoomingOutToBase()) {
-                    float totalDx = b.getX() - downX;
-                    float totalDy = b.getY() - downY;
-                    if (!shouldCancelZoomOutForScroll(totalDx, totalDy, touchSlop)) {
-                      return true;
-                    }
-                    stopZoom();
+                    return true;
                   }
                   if (!draggingPan) {
                     draggingPan = true;
@@ -201,11 +197,7 @@ final class MediaGestures {
   }
 
   static boolean shouldCancelZoomOutForScroll(float totalDx, float totalDy, float slop) {
-    float threshold = Math.max(0f, slop);
-    if (Math.abs(totalDx) > threshold && Math.abs(totalDx) > Math.max(0f, totalDy) * 1.25f) {
-      return true;
-    }
-    return totalDy < -threshold && -totalDy > Math.abs(totalDx) * 1.25f;
+    return false;
   }
 
   boolean isZoomingOutToBase() {
@@ -239,8 +231,9 @@ final class MediaGestures {
   }
 
   void triggerDoubleTap(float x, float y) {
+    if (isZoomingOutToBase()) return;
     float target = 1f;
-    if (!isZoomed() || isZoomingOutToBase()) {
+    if (!isZoomed()) {
       // Double tap should always fill the screen. A fixed 2.5x leaves
       // letterboxing on panoramas and unusually shaped photos.
       target = Math.max(settings.zoom(), viewport.coverZoom());
@@ -294,8 +287,10 @@ final class MediaGestures {
         pinchGesture = false;
       }
     } else if (action == MotionEvent.ACTION_POINTER_DOWN) {
-      cancel();
-      pinchGesture = true;
+      if (!isZoomingOutToBase()) {
+        cancel();
+        pinchGesture = true;
+      }
     } else if (action == MotionEvent.ACTION_POINTER_UP && e.getPointerCount() <= 2) {
       pinchGesture = false;
       pinchEndedAtMs = SystemClock.uptimeMillis();
