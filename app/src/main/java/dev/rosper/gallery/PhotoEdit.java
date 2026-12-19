@@ -5,11 +5,13 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ColorMatrix;
 import android.graphics.ColorMatrixColorFilter;
+import android.graphics.ColorSpace;
 import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.RadialGradient;
 import android.graphics.RectF;
 import android.graphics.Shader;
+import android.os.Build;
 import java.util.Locale;
 
 /** Non-destructive photo edit parameters, pure geometry/color transforms, and export renderer. */
@@ -33,6 +35,18 @@ final class PhotoEdit {
 
   static final float MIN_CROP_SIZE = 0.08f;
   static final float MAX_STRAIGHTEN_DEG = 45f;
+  static final int MAX_EXPORT_EDGE = 4096;
+
+  static final int HANDLE_NONE = 0;
+  static final int HANDLE_TL = 1;
+  static final int HANDLE_TR = 2;
+  static final int HANDLE_BL = 3;
+  static final int HANDLE_BR = 4;
+  static final int HANDLE_LEFT = 5;
+  static final int HANDLE_TOP = 6;
+  static final int HANDLE_RIGHT = 7;
+  static final int HANDLE_BOTTOM = 8;
+  static final int HANDLE_MOVE = 9;
 
   int rotationDegrees;
   boolean flipHorizontal;
@@ -173,6 +187,12 @@ final class PhotoEdit {
 
   void rotate90() {
     rotationDegrees = (rotationDegrees + 90) % 360;
+    // Both preview and export apply postRotate(rot) before postScale(fx, fy).
+    // Since R(90) * F(fx, fy) = F(fy, fx) * R(90), swap horizontal/vertical flips so
+    // rotating a flipped photo turns 90 deg CW in screen space in lockstep with the crop rect.
+    boolean prevFlipH = flipHorizontal;
+    flipHorizontal = flipVertical;
+    flipVertical = prevFlipH;
     float nextLeft = 1f - cropBottom;
     float nextTop = cropLeft;
     float nextRight = 1f - cropTop;
@@ -206,6 +226,274 @@ final class PhotoEdit {
     cropTop = clamped[1];
     cropRight = clamped[2];
     cropBottom = clamped[3];
+  }
+
+  /**
+   * Maps a normalized source coordinate {@code (u, v)} in {@code [0, 1]^2} into normalized oriented
+   * (post-rotation, post-flip) frame coordinates matching {@link #renderEditedBitmap}.
+   */
+  float[] mapSourcePointToOriented(float u, float v) {
+    float x = u - 0.5f;
+    float y = v - 0.5f;
+    int rot = ((rotationDegrees % 360) + 360) % 360;
+    float rx;
+    float ry;
+    switch (rot) {
+      case 90 -> {
+        rx = -y;
+        ry = x;
+      }
+      case 180 -> {
+        rx = -x;
+        ry = -y;
+      }
+      case 270 -> {
+        rx = y;
+        ry = -x;
+      }
+      default -> {
+        rx = x;
+        ry = y;
+      }
+    }
+    if (flipHorizontal) rx = -rx;
+    if (flipVertical) ry = -ry;
+    return new float[] {rx + 0.5f, ry + 0.5f};
+  }
+
+  /**
+   * Computes the oriented base dimensions used for export after applying {@code maxEdge} capping
+   * (matching {@code PhotoEditor.decodeSourceForSave()}).
+   */
+  static int[] exportSourceDimensions(int rawWidth, int rawHeight, int maxEdge) {
+    if (rawWidth <= 0 || rawHeight <= 0) return new int[] {0, 0};
+    int cap = Math.max(1, maxEdge);
+    int longest = Math.max(rawWidth, rawHeight);
+    if (longest <= cap) return new int[] {rawWidth, rawHeight};
+    float scale = (float) cap / longest;
+    return new int[] {
+      Math.max(1, Math.round(rawWidth * scale)), Math.max(1, Math.round(rawHeight * scale))
+    };
+  }
+
+  /**
+   * Applies a normalized crop handle drag delta {@code (dx, dy)} to {@code [left, top, right,
+   * bottom]}. When {@code targetAspect > 0}, corner handles project onto the target aspect diagonal
+   * (incorporating both {@code dx} and {@code dy}) and edge handles shift the opposite
+   * perpendicular boundary within {@code [0, 1]} instead of freezing symmetrically around center.
+   */
+  static float[] dragCropRect(
+      float left,
+      float top,
+      float right,
+      float bottom,
+      int handle,
+      float dx,
+      float dy,
+      float orientedAspect,
+      float targetAspect,
+      float minSize) {
+    float min = Math.max(0.02f, Math.min(0.95f, minSize));
+    if (handle == HANDLE_MOVE) {
+      float w = Math.max(min, Math.min(1f, right - left));
+      float h = Math.max(min, Math.min(1f, bottom - top));
+      float nextLeft = Math.max(0f, Math.min(1f - w, left + dx));
+      float nextTop = Math.max(0f, Math.min(1f - h, top + dy));
+      return new float[] {nextLeft, nextTop, nextLeft + w, nextTop + h};
+    }
+
+    if (targetAspect <= 0f || orientedAspect <= 0f) {
+      float l = left;
+      float t = top;
+      float r = right;
+      float b = bottom;
+      switch (handle) {
+        case HANDLE_TL -> {
+          l = Math.max(0f, Math.min(r - min, l + dx));
+          t = Math.max(0f, Math.min(b - min, t + dy));
+        }
+        case HANDLE_TR -> {
+          r = Math.min(1f, Math.max(l + min, r + dx));
+          t = Math.max(0f, Math.min(b - min, t + dy));
+        }
+        case HANDLE_BL -> {
+          l = Math.max(0f, Math.min(r - min, l + dx));
+          b = Math.min(1f, Math.max(t + min, b + dy));
+        }
+        case HANDLE_BR -> {
+          r = Math.min(1f, Math.max(l + min, r + dx));
+          b = Math.min(1f, Math.max(t + min, b + dy));
+        }
+        case HANDLE_LEFT -> l = Math.max(0f, Math.min(r - min, l + dx));
+        case HANDLE_RIGHT -> r = Math.min(1f, Math.max(l + min, r + dx));
+        case HANDLE_TOP -> t = Math.max(0f, Math.min(b - min, t + dy));
+        case HANDLE_BOTTOM -> b = Math.min(1f, Math.max(t + min, b + dy));
+        default -> {
+          return new float[] {left, top, right, bottom};
+        }
+      }
+      return clampCropRect(l, t, r, b, min);
+    }
+
+    float safeOriented = Math.max(0.01f, orientedAspect);
+    float normRatio = targetAspect / safeOriented;
+    float l = left;
+    float t = top;
+    float r = right;
+    float b = bottom;
+
+    if (handle == HANDLE_LEFT || handle == HANDLE_RIGHT) {
+      float cy = (top + bottom) * 0.5f;
+      float anchorX = handle == HANDLE_LEFT ? right : left;
+      float availW = handle == HANDLE_LEFT ? anchorX : 1f - anchorX;
+      float rawSpanW = handle == HANDLE_LEFT ? (anchorX - (left + dx)) : ((right + dx) - anchorX);
+      float maxSpanW = Math.max(0f, Math.min(availW, normRatio));
+      float minSpanW = Math.min(maxSpanW, Math.max(min, min * normRatio));
+      float spanW = Math.max(minSpanW, Math.min(maxSpanW, rawSpanW));
+      float spanH = spanW / normRatio;
+      if (handle == HANDLE_LEFT) {
+        l = anchorX - spanW;
+        r = anchorX;
+      } else {
+        l = anchorX;
+        r = anchorX + spanW;
+      }
+      t = cy - spanH * 0.5f;
+      b = cy + spanH * 0.5f;
+      if (t < 0f) {
+        t = 0f;
+        b = spanH;
+      } else if (b > 1f) {
+        b = 1f;
+        t = 1f - spanH;
+      }
+    } else if (handle == HANDLE_TOP || handle == HANDLE_BOTTOM) {
+      float cx = (left + right) * 0.5f;
+      float anchorY = handle == HANDLE_TOP ? bottom : top;
+      float availH = handle == HANDLE_TOP ? anchorY : 1f - anchorY;
+      float rawSpanH = handle == HANDLE_TOP ? (anchorY - (top + dy)) : ((bottom + dy) - anchorY);
+      float maxSpanH = Math.max(0f, Math.min(availH, 1f / normRatio));
+      float minSpanH = Math.min(maxSpanH, Math.max(min, min / normRatio));
+      float spanH = Math.max(minSpanH, Math.min(maxSpanH, rawSpanH));
+      float spanW = spanH * normRatio;
+      if (handle == HANDLE_TOP) {
+        t = anchorY - spanH;
+        b = anchorY;
+      } else {
+        t = anchorY;
+        b = anchorY + spanH;
+      }
+      l = cx - spanW * 0.5f;
+      r = cx + spanW * 0.5f;
+      if (l < 0f) {
+        l = 0f;
+        r = spanW;
+      } else if (r > 1f) {
+        r = 1f;
+        l = 1f - spanW;
+      }
+    } else if (handle == HANDLE_TL
+        || handle == HANDLE_TR
+        || handle == HANDLE_BL
+        || handle == HANDLE_BR) {
+      boolean dragLeft = handle == HANDLE_TL || handle == HANDLE_BL;
+      boolean dragTop = handle == HANDLE_TL || handle == HANDLE_TR;
+      float anchorX = dragLeft ? right : left;
+      float anchorY = dragTop ? bottom : top;
+      float availW = dragLeft ? anchorX : 1f - anchorX;
+      float availH = dragTop ? anchorY : 1f - anchorY;
+      float candW = dragLeft ? (anchorX - (left + dx)) : ((right + dx) - anchorX);
+      float candH = dragTop ? (anchorY - (top + dy)) : ((bottom + dy) - anchorY);
+      // Orthogonal projection of screen-proportional corner vector (candW * orientedAspect, candH)
+      // onto the target aspect diagonal (targetAspect, 1), keeping dx and dy balanced.
+      float projectedH =
+          (candW * safeOriented * targetAspect + candH) / (targetAspect * targetAspect + 1f);
+      float maxSpanH = Math.max(0f, Math.min(availH, availW / normRatio));
+      float minSpanH = Math.min(maxSpanH, Math.max(min, min / normRatio));
+      float spanH = Math.max(minSpanH, Math.min(maxSpanH, projectedH));
+      float spanW = spanH * normRatio;
+      if (dragLeft) {
+        l = anchorX - spanW;
+        r = anchorX;
+      } else {
+        l = anchorX;
+        r = anchorX + spanW;
+      }
+      if (dragTop) {
+        t = anchorY - spanH;
+        b = anchorY;
+      } else {
+        t = anchorY;
+        b = anchorY + spanH;
+      }
+    } else {
+      return new float[] {left, top, right, bottom};
+    }
+
+    return new float[] {
+      Math.max(0f, Math.min(1f, l)),
+      Math.max(0f, Math.min(1f, t)),
+      Math.max(0f, Math.min(1f, r)),
+      Math.max(0f, Math.min(1f, b))
+    };
+  }
+
+  /**
+   * Returns whether an RGB color space is safe to preserve directly in an 8-bit SDR JPEG export
+   * (e.g., Display P3, Adobe RGB, DCI-P3, sRGB), rejecting non-RGB, linear, extended-range, or
+   * HDR transfer color spaces (PQ/HLG/scRGB).
+   */
+  static boolean isSafeExportRgbColorSpace(
+      boolean isRgb,
+      boolean hasTransferParams,
+      double transferGamma,
+      float minValue,
+      float maxValue,
+      String name) {
+    if (!isRgb || !hasTransferParams) return false;
+    if (!Double.isFinite(transferGamma) || transferGamma < 1.2 || transferGamma > 4.0) return false;
+    if (!Float.isFinite(minValue) || !Float.isFinite(maxValue)) return false;
+    if (minValue < -0.001f || maxValue > 1.001f) return false;
+    if (name != null) {
+      String lower = name.toLowerCase(Locale.ROOT);
+      if (lower.contains("hlg")
+          || lower.contains("hybrid log")
+          || lower.contains("pq")
+          || lower.contains("perceptual quantizer")
+          || lower.contains("st2084")
+          || lower.contains("scrgb")
+          || lower.contains("extended")
+          || lower.contains("linear")) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static ColorSpace resolveExportColorSpace(ColorSpace sourceCs) {
+    ColorSpace srgb = ColorSpace.get(ColorSpace.Named.SRGB);
+    if (sourceCs == null || sourceCs.isSrgb()) return srgb;
+    if (sourceCs.getModel() != ColorSpace.Model.RGB || !(sourceCs instanceof ColorSpace.Rgb rgb)) {
+      return srgb;
+    }
+    if (Build.VERSION.SDK_INT >= 34) {
+      if (sourceCs.equals(ColorSpace.get(ColorSpace.Named.BT2020_HLG))
+          || sourceCs.equals(ColorSpace.get(ColorSpace.Named.BT2020_PQ))) {
+        return srgb;
+      }
+    }
+    ColorSpace.Rgb.TransferParameters tp = rgb.getTransferParameters();
+    float minVal = Math.min(rgb.getMinValue(0), Math.min(rgb.getMinValue(1), rgb.getMinValue(2)));
+    float maxVal = Math.max(rgb.getMaxValue(0), Math.max(rgb.getMaxValue(1), rgb.getMaxValue(2)));
+    boolean safe =
+        isSafeExportRgbColorSpace(
+            true, tp != null, tp != null ? tp.g : Double.NaN, minVal, maxVal, rgb.getName());
+    return safe ? sourceCs : srgb;
+  }
+
+  /** Returns whether the opaque JPEG export canvas should be pre-filled with white before draw. */
+  static boolean shouldFillOpaqueBackground(boolean sourceHasAlpha) {
+    return sourceHasAlpha;
   }
 
   /**
@@ -413,8 +701,19 @@ final class PhotoEdit {
       int cb = Math.max(ct + 1, Math.min(orientedH, Math.round(edit.cropBottom * orientedH)));
       int outW = Math.max(1, cr - cl);
       int outH = Math.max(1, cb - ct);
-      Bitmap out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+      ColorSpace targetCs = resolveExportColorSpace(drawSource.getColorSpace());
+      Bitmap out;
+      try {
+        out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888, false, targetCs);
+      } catch (IllegalArgumentException ignored) {
+        out =
+            Bitmap.createBitmap(
+                outW, outH, Bitmap.Config.ARGB_8888, false, ColorSpace.get(ColorSpace.Named.SRGB));
+      }
       Canvas canvas = new Canvas(out);
+      if (shouldFillOpaqueBackground(drawSource.hasAlpha())) {
+        canvas.drawColor(Color.WHITE);
+      }
       Matrix matrix = new Matrix();
       matrix.postTranslate(-sw * 0.5f, -sh * 0.5f);
       if (rot != 0) matrix.postRotate(rot);

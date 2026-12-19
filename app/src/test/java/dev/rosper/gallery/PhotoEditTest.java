@@ -199,4 +199,270 @@ public class PhotoEditTest {
     assertEquals("vacation_edited_42.jpg", PhotoEdit.editedFileName("path/to/vacation_edited.jpg", 42L));
     assertEquals("photo_edited_7.jpg", PhotoEdit.editedFileName("///", 7L));
   }
+
+  private static float[] screenRotate90(float[] p) {
+    return new float[] {1f - p[1], p[0]};
+  }
+
+  private static float[] screenFlipH(float[] p) {
+    return new float[] {1f - p[0], p[1]};
+  }
+
+  private static float[] screenFlipV(float[] p) {
+    return new float[] {p[0], 1f - p[1]};
+  }
+
+  private static void assertPointInsideCrop(PhotoEdit edit, float[] p) {
+    assertTrue("x=" + p[0] + " < cropLeft=" + edit.cropLeft, p[0] >= edit.cropLeft - 0.0001f);
+    assertTrue("x=" + p[0] + " > cropRight=" + edit.cropRight, p[0] <= edit.cropRight + 0.0001f);
+    assertTrue("y=" + p[1] + " < cropTop=" + edit.cropTop, p[1] >= edit.cropTop - 0.0001f);
+    assertTrue("y=" + p[1] + " > cropBottom=" + edit.cropBottom, p[1] <= edit.cropBottom + 0.0001f);
+  }
+
+  @Test
+  public void flipThenRotate90MatchesScreenSpaceCompositionAndCropAlignment() {
+    // Source landmark in top-left quadrant: (u=0.2, v=0.1)
+    float u = 0.2f;
+    float v = 0.1f;
+
+    // Case 1: FlipH -> crop around landmark -> Rotate90
+    PhotoEdit e1 = new PhotoEdit();
+    float[] expected1 = {u, v};
+    e1.toggleFlipHorizontal();
+    expected1 = screenFlipH(expected1); // (0.8, 0.1)
+    // Crop top-right quadrant framing (0.8, 0.1)
+    e1.cropLeft = 0.5f;
+    e1.cropTop = 0f;
+    e1.cropRight = 1f;
+    e1.cropBottom = 0.5f;
+    assertPointInsideCrop(e1, e1.mapSourcePointToOriented(u, v));
+
+    e1.rotate90();
+    expected1 = screenRotate90(expected1); // (0.9, 0.8) -> bottom-right
+    assertEquals(90, e1.rotationDegrees);
+    assertFalse(e1.flipHorizontal);
+    assertTrue(e1.flipVertical);
+    float[] mapped1 = e1.mapSourcePointToOriented(u, v);
+    assertEquals(expected1[0], mapped1[0], 0.0001f);
+    assertEquals(expected1[1], mapped1[1], 0.0001f);
+    assertPointInsideCrop(e1, mapped1);
+
+    // Case 2: FlipV -> crop around landmark -> Rotate90
+    PhotoEdit e2 = new PhotoEdit();
+    float[] expected2 = {u, v};
+    e2.toggleFlipVertical();
+    expected2 = screenFlipV(expected2); // (0.2, 0.9)
+    e2.cropLeft = 0f;
+    e2.cropTop = 0.5f;
+    e2.cropRight = 0.5f;
+    e2.cropBottom = 1f;
+    assertPointInsideCrop(e2, e2.mapSourcePointToOriented(u, v));
+
+    e2.rotate90();
+    expected2 = screenRotate90(expected2); // (0.1, 0.2) -> top-left
+    assertEquals(90, e2.rotationDegrees);
+    assertTrue(e2.flipHorizontal);
+    assertFalse(e2.flipVertical);
+    float[] mapped2 = e2.mapSourcePointToOriented(u, v);
+    assertEquals(expected2[0], mapped2[0], 0.0001f);
+    assertEquals(expected2[1], mapped2[1], 0.0001f);
+    assertPointInsideCrop(e2, mapped2);
+
+    // Case 3: Rotate90 -> FlipH -> Rotate90
+    PhotoEdit e3 = new PhotoEdit();
+    float[] expected3 = {u, v};
+    e3.cropLeft = 0f;
+    e3.cropTop = 0f;
+    e3.cropRight = 0.4f;
+    e3.cropBottom = 0.3f;
+    e3.rotate90();
+    expected3 = screenRotate90(expected3);
+    e3.toggleFlipHorizontal();
+    expected3 = screenFlipH(expected3);
+    e3.rotate90();
+    expected3 = screenRotate90(expected3);
+    assertEquals(180, e3.rotationDegrees);
+    assertFalse(e3.flipHorizontal);
+    assertTrue(e3.flipVertical);
+    float[] mapped3 = e3.mapSourcePointToOriented(u, v);
+    assertEquals(expected3[0], mapped3[0], 0.0001f);
+    assertEquals(expected3[1], mapped3[1], 0.0001f);
+    assertPointInsideCrop(e3, mapped3);
+
+    // Case 4: FlipH -> FlipV -> Rotate90 (both flips remain true after swap)
+    PhotoEdit e4 = new PhotoEdit();
+    float[] expected4 = {u, v};
+    e4.toggleFlipHorizontal();
+    expected4 = screenFlipH(expected4);
+    e4.toggleFlipVertical();
+    expected4 = screenFlipV(expected4);
+    e4.rotate90();
+    expected4 = screenRotate90(expected4);
+    assertTrue(e4.flipHorizontal);
+    assertTrue(e4.flipVertical);
+    float[] mapped4 = e4.mapSourcePointToOriented(u, v);
+    assertEquals(expected4[0], mapped4[0], 0.0001f);
+    assertEquals(expected4[1], mapped4[1], 0.0001f);
+  }
+
+  @Test
+  public void wideGamutExportColorSpaceAndAlphaBackgroundHelpers() {
+    // Wide-gamut non-HDR RGB spaces with parametric gamma transfer are preserved.
+    assertTrue(
+        PhotoEdit.isSafeExportRgbColorSpace(true, true, 2.4, 0f, 1f, "Display P3"));
+    assertTrue(
+        PhotoEdit.isSafeExportRgbColorSpace(true, true, 2.2, 0f, 1f, "Adobe RGB (1998)"));
+    assertTrue(
+        PhotoEdit.isSafeExportRgbColorSpace(
+            true, true, 2.6, 0f, 1f, "SMPTE RP 431-2-2007 DCI (P3)"));
+    assertTrue(
+        PhotoEdit.isSafeExportRgbColorSpace(true, true, 1.8, 0f, 1f, "ROMM RGB ISO 22028-2:2013"));
+    assertTrue(
+        PhotoEdit.isSafeExportRgbColorSpace(true, true, 2.222, 0f, 1f, "Rec. ITU-R BT.2020-1"));
+
+    // Non-RGB, missing parametric transfer (PQ/HLG), linear, or extended-range spaces fall back to sRGB.
+    assertFalse(PhotoEdit.isSafeExportRgbColorSpace(false, true, 2.4, 0f, 1f, "CIE Lab"));
+    assertFalse(
+        PhotoEdit.isSafeExportRgbColorSpace(
+            true, false, Double.NaN, 0f, 1f, "Perceptual Quantizer encoding"));
+    assertFalse(
+        PhotoEdit.isSafeExportRgbColorSpace(
+            true, false, Double.NaN, 0f, 1f, "Hybrid Log Gamma encoding"));
+    assertFalse(
+        PhotoEdit.isSafeExportRgbColorSpace(
+            true, true, 2.4, -0.5f, 7.499f, "scRGB-nl IEC 61966-2-2:2003"));
+    assertFalse(
+        PhotoEdit.isSafeExportRgbColorSpace(
+            true, true, 1.0, 0f, 1f, "sRGB IEC61966-2.1 (Linear)"));
+    assertFalse(
+        PhotoEdit.isSafeExportRgbColorSpace(true, true, 2.4, 0f, 1f, "BT2020_PQ"));
+    assertFalse(
+        PhotoEdit.isSafeExportRgbColorSpace(true, true, 2.4, 0f, 1f, "BT2020_HLG"));
+
+    assertTrue(PhotoEdit.shouldFillOpaqueBackground(true));
+    assertFalse(PhotoEdit.shouldFillOpaqueBackground(false));
+
+    int[] unchanged = PhotoEdit.exportSourceDimensions(4000, 3000, PhotoEdit.MAX_EXPORT_EDGE);
+    assertArrayEquals(new int[] {4000, 3000}, unchanged);
+    int[] capped = PhotoEdit.exportSourceDimensions(8000, 6000, PhotoEdit.MAX_EXPORT_EDGE);
+    assertArrayEquals(new int[] {4096, 3072}, capped);
+  }
+
+  @Test
+  public void aspectLockedCornerDragProjectsBothDxAndDyOntoDiagonal() {
+    // 4:3 image (orientedAspect = 4/3), 1:1 square target (normRatio = 0.75).
+    // Start with a valid 1:1 crop: width = 0.375, height = 0.5 -> [0.1, 0.1, 0.475, 0.6].
+    float oriented = 4f / 3f;
+    float target = 1f;
+    float normRatio = target / oriented; // 0.75
+
+    // Pure vertical drag down on BR corner (dx = 0, dy = +0.2): must grow both width & height!
+    float[] vertGrow =
+        PhotoEdit.dragCropRect(
+            0.1f, 0.1f, 0.475f, 0.6f, PhotoEdit.HANDLE_BR, 0f, 0.2f, oriented, target, 0.08f);
+    assertEquals(0.1f, vertGrow[0], 0.0001f); // anchor X fixed
+    assertEquals(0.1f, vertGrow[1], 0.0001f); // anchor Y fixed
+    assertTrue("pure dy must grow width", vertGrow[2] > 0.475f + 0.05f);
+    assertTrue("pure dy must grow height", vertGrow[3] > 0.6f + 0.05f);
+    assertEquals(normRatio, (vertGrow[2] - vertGrow[0]) / (vertGrow[3] - vertGrow[1]), 0.001f);
+
+    // Pure horizontal drag right on BR corner (dx = +0.15, dy = 0): must also grow both axes.
+    float[] horizGrow =
+        PhotoEdit.dragCropRect(
+            0.1f, 0.1f, 0.475f, 0.6f, PhotoEdit.HANDLE_BR, 0.15f, 0f, oriented, target, 0.08f);
+    assertEquals(0.1f, horizGrow[0], 0.0001f);
+    assertEquals(0.1f, horizGrow[1], 0.0001f);
+    assertTrue("pure dx must grow width", horizGrow[2] > 0.475f + 0.05f);
+    assertTrue("pure dx must grow height", horizGrow[3] > 0.6f + 0.05f);
+    assertEquals(normRatio, (horizGrow[2] - horizGrow[0]) / (horizGrow[3] - horizGrow[1]), 0.001f);
+
+    // Exact diagonal drag (dx = 0.15, dy = 0.20, since dx/dy = 0.75 = normRatio) tracks 1:1.
+    float[] diagGrow =
+        PhotoEdit.dragCropRect(
+            0.1f, 0.1f, 0.475f, 0.6f, PhotoEdit.HANDLE_BR, 0.15f, 0.2f, oriented, target, 0.08f);
+    assertEquals(0.625f, diagGrow[2], 0.0001f);
+    assertEquals(0.8f, diagGrow[3], 0.0001f);
+    assertEquals(normRatio, (diagGrow[2] - diagGrow[0]) / (diagGrow[3] - diagGrow[1]), 0.001f);
+
+    // TL corner drag upward-left keeps BR anchor fixed and preserves aspect.
+    float[] tlGrow =
+        PhotoEdit.dragCropRect(
+            0.3f, 0.3f, 0.675f, 0.8f, PhotoEdit.HANDLE_TL, 0f, -0.2f, oriented, target, 0.08f);
+    assertEquals(0.675f, tlGrow[2], 0.0001f);
+    assertEquals(0.8f, tlGrow[3], 0.0001f);
+    assertTrue(tlGrow[0] < 0.3f);
+    assertTrue(tlGrow[1] < 0.3f);
+    assertEquals(normRatio, (tlGrow[2] - tlGrow[0]) / (tlGrow[3] - tlGrow[1]), 0.001f);
+  }
+
+  @Test
+  public void aspectLockedEdgeDragShiftsOppositePerpendicularEdgeWhenTouchingBorder() {
+    // 1:1 image, 1:1 target -> normRatio = 1.0.
+    // Crop touches top edge (t = 0) with plenty of room below [0.5, 1.0].
+    float[] rightExpandTopPinned =
+        PhotoEdit.dragCropRect(
+            0.25f, 0f, 0.75f, 0.5f, PhotoEdit.HANDLE_RIGHT, 0.2f, 0f, 1f, 1f, 0.08f);
+    assertEquals(0.25f, rightExpandTopPinned[0], 0.0001f); // left anchor fixed
+    assertEquals(0.95f, rightExpandTopPinned[2], 0.0001f); // expanded to width 0.7
+    assertEquals(0f, rightExpandTopPinned[1], 0.0001f); // top stays pinned at 0
+    assertEquals(0.7f, rightExpandTopPinned[3], 0.0001f); // bottom shifts down from 0.5 to 0.7!
+
+    // Crop touches bottom edge (b = 1) with room above [0.0, 0.5]; drag LEFT outward.
+    float[] leftExpandBottomPinned =
+        PhotoEdit.dragCropRect(
+            0.25f, 0.5f, 0.75f, 1f, PhotoEdit.HANDLE_LEFT, -0.2f, 0f, 1f, 1f, 0.08f);
+    assertEquals(0.05f, leftExpandBottomPinned[0], 0.0001f);
+    assertEquals(0.75f, leftExpandBottomPinned[2], 0.0001f); // right anchor fixed
+    assertEquals(0.3f, leftExpandBottomPinned[1], 0.0001f); // top shifts up from 0.5 to 0.3!
+    assertEquals(1f, leftExpandBottomPinned[3], 0.0001f); // bottom stays pinned at 1
+
+    // Crop touches left edge (l = 0) with room right [0.5, 1.0]; drag BOTTOM outward.
+    float[] bottomExpandLeftPinned =
+        PhotoEdit.dragCropRect(
+            0f, 0.25f, 0.5f, 0.75f, PhotoEdit.HANDLE_BOTTOM, 0f, 0.2f, 1f, 1f, 0.08f);
+    assertEquals(0f, bottomExpandLeftPinned[0], 0.0001f); // left stays pinned at 0
+    assertEquals(0.7f, bottomExpandLeftPinned[2], 0.0001f); // right shifts from 0.5 to 0.7!
+    assertEquals(0.25f, bottomExpandLeftPinned[1], 0.0001f); // top anchor fixed
+    assertEquals(0.95f, bottomExpandLeftPinned[3], 0.0001f);
+
+    // Crop touches right edge (r = 1) with room left [0.0, 0.5]; drag TOP outward.
+    float[] topExpandRightPinned =
+        PhotoEdit.dragCropRect(
+            0.5f, 0.25f, 1f, 0.75f, PhotoEdit.HANDLE_TOP, 0f, -0.2f, 1f, 1f, 0.08f);
+    assertEquals(0.3f, topExpandRightPinned[0], 0.0001f); // left shifts from 0.5 to 0.3!
+    assertEquals(1f, topExpandRightPinned[2], 0.0001f); // right stays pinned at 1
+    assertEquals(0.05f, topExpandRightPinned[1], 0.0001f);
+    assertEquals(0.75f, topExpandRightPinned[3], 0.0001f); // bottom anchor fixed
+
+    // Non-square aspect (16:9 target on 4:3 image -> normRatio = 4/3): touch top edge and expand.
+    float oriented = 4f / 3f;
+    float target = 16f / 9f;
+    float normRatio = target / oriented; // 4/3
+    float[] wideExpand =
+        PhotoEdit.dragCropRect(
+            0.1f, 0f, 0.5f, 0.3f, PhotoEdit.HANDLE_RIGHT, 0.4f, 0f, oriented, target, 0.08f);
+    assertEquals(0.1f, wideExpand[0], 0.0001f);
+    assertEquals(0.9f, wideExpand[2], 0.0001f);
+    assertEquals(0f, wideExpand[1], 0.0001f);
+    assertEquals(0.8f / normRatio, wideExpand[3], 0.0005f);
+  }
+
+  @Test
+  public void freeCropDragClampsWithoutPushingAnchoredOppositeEdge() {
+    // Dragging LEFT past RIGHT in free mode must stop at right - minSize, not push RIGHT.
+    float[] clamped =
+        PhotoEdit.dragCropRect(
+            0.2f, 0.2f, 0.6f, 0.8f, PhotoEdit.HANDLE_LEFT, 0.9f, 0f, 1f, 0f, 0.08f);
+    assertEquals(0.52f, clamped[0], 0.0001f);
+    assertEquals(0.6f, clamped[2], 0.0001f);
+
+    // Move handle preserves crop span and clamps inside [0, 1].
+    float[] moved =
+        PhotoEdit.dragCropRect(
+            0.2f, 0.3f, 0.5f, 0.7f, PhotoEdit.HANDLE_MOVE, 0.8f, -0.5f, 1f, 0f, 0.08f);
+    assertEquals(0.7f, moved[0], 0.0001f);
+    assertEquals(0f, moved[1], 0.0001f);
+    assertEquals(1f, moved[2], 0.0001f);
+    assertEquals(0.4f, moved[3], 0.0001f);
+  }
 }

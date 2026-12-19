@@ -2,14 +2,18 @@ package dev.rosper.gallery;
 
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.annotation.SuppressLint;
 import android.content.ContentResolver;
 import android.content.ContentValues;
+import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.ColorMatrix;
 import android.graphics.ColorMatrixColorFilter;
+import android.graphics.ColorSpace;
 import android.graphics.ImageDecoder;
 import android.graphics.Matrix;
 import android.graphics.Paint;
@@ -22,7 +26,6 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.provider.MediaStore;
-import android.view.Choreographer;
 import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
@@ -39,6 +42,7 @@ import androidx.core.graphics.Insets;
 import androidx.exifinterface.media.ExifInterface;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -46,6 +50,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
 
@@ -55,16 +60,20 @@ final class PhotoEditor {
   private static final int TAB_ADJUST = 1;
   private static final int TAB_FILTER = 2;
 
-  private static final int HANDLE_NONE = 0;
-  private static final int HANDLE_TL = 1;
-  private static final int HANDLE_TR = 2;
-  private static final int HANDLE_BL = 3;
-  private static final int HANDLE_BR = 4;
-  private static final int HANDLE_LEFT = 5;
-  private static final int HANDLE_TOP = 6;
-  private static final int HANDLE_RIGHT = 7;
-  private static final int HANDLE_BOTTOM = 8;
-  private static final int HANDLE_MOVE = 9;
+  private static final int HANDLE_NONE = PhotoEdit.HANDLE_NONE;
+  private static final int HANDLE_TL = PhotoEdit.HANDLE_TL;
+  private static final int HANDLE_TR = PhotoEdit.HANDLE_TR;
+  private static final int HANDLE_BL = PhotoEdit.HANDLE_BL;
+  private static final int HANDLE_BR = PhotoEdit.HANDLE_BR;
+  private static final int HANDLE_LEFT = PhotoEdit.HANDLE_LEFT;
+  private static final int HANDLE_TOP = PhotoEdit.HANDLE_TOP;
+  private static final int HANDLE_RIGHT = PhotoEdit.HANDLE_RIGHT;
+  private static final int HANDLE_BOTTOM = PhotoEdit.HANDLE_BOTTOM;
+  private static final int HANDLE_MOVE = PhotoEdit.HANDLE_MOVE;
+
+  private record HistoryState(PhotoEdit edit, int selectedAspectIdx, boolean aspectPortrait) {}
+
+  private record SaveSource(Bitmap bitmap, byte[] jxlExif) {}
 
   private static final int MAX_HISTORY = 32;
   private static final String[] ADJUST_LABELS = {
@@ -75,14 +84,14 @@ final class PhotoEditor {
   private final MainActivity a;
   private final Library.Item item;
   private final Bitmap preview;
-  private final Bitmap filterThumb;
-  private final float[] autoEnhanceParams;
   private final Runnable onClose;
   private final Consumer<Uri> onSaved;
   private final Handler main = new Handler(Looper.getMainLooper());
   private final PhotoEdit edit = new PhotoEdit();
-  private final ArrayDeque<PhotoEdit> undoStack = new ArrayDeque<>();
-  private final ArrayDeque<PhotoEdit> redoStack = new ArrayDeque<>();
+  private final ArrayDeque<HistoryState> undoStack = new ArrayDeque<>();
+  private final ArrayDeque<HistoryState> redoStack = new ArrayDeque<>();
+  private final Object chromeLockToken = new Object();
+  private final Object canvasLockToken = new Object();
 
   private final int surfaceColor, tileColor, inkColor, mutedColor, primaryColor, onPrimaryColor;
   private final LinearLayout toolbar, bottomDock, cropPanel, adjustPanel, filterPanel;
@@ -100,13 +109,20 @@ final class PhotoEditor {
   private SeekBar straightenBar, adjustActiveBar, filterStrengthBar;
   private LinearLayout filterStrengthRow;
 
+  private Bitmap filterThumb;
+  private float[] autoEnhanceParams = new float[] {0f, 0f, 0f, 0f};
+  private boolean autoEnhanceReady, pendingAutoApply;
+  private int sourceExportWidth, sourceExportHeight;
   private int activeTab = TAB_CROP;
   private int activeAdjustTool = 0;
   private int selectedAspectIdx = 0; // 0=Free, 1=Original, 2=1:1, 3=4:5, 4=4:3, 5=3:2, 6=16:9
   private boolean aspectPortrait;
-  private boolean showingBefore, autoApplied, saving, closed;
+  private boolean showingBefore, autoApplied, saving;
+  private volatile boolean closed;
+  private boolean forceClosed;
+  private boolean entryAnimating, exitAnimating, tabAnimating, chromeLockHeld;
   private boolean draggingSlider;
-  private PhotoEdit sliderStartSnapshot;
+  private HistoryState sliderStartSnapshot;
   private android.app.Dialog discardDialog;
 
   @SuppressLint("ClickableViewAccessibility")
@@ -121,8 +137,10 @@ final class PhotoEditor {
     this.preview = initialPreview;
     this.onClose = onClose;
     this.onSaved = onSaved;
-    this.filterThumb = buildFilterThumbnail(initialPreview, a.dp(56));
-    this.autoEnhanceParams = analyzeAutoEnhance(this.filterThumb);
+    if (initialPreview != null && !initialPreview.isRecycled()) {
+      this.sourceExportWidth = initialPreview.getWidth();
+      this.sourceExportHeight = initialPreview.getHeight();
+    }
 
     surfaceColor = a.color(R.color.surface);
     tileColor = a.color(R.color.tile);
@@ -182,6 +200,7 @@ final class PhotoEditor {
 
     FrameLayout previewWrap = new FrameLayout(a);
     canvasView = new EditorCanvas(a);
+    DisplayRefresh.requestHighFrameRate(canvasView);
     previewWrap.addView(canvasView, -1, -1);
 
     dimsBadge = Ui.label(a, "", 11, 0xFFFFFFFF);
@@ -264,6 +283,7 @@ final class PhotoEditor {
     syncAllControls();
     selectTab(TAB_CROP);
     animateIn();
+    loadEditorAssetsAsync();
   }
 
   void insets(Insets safeArea) {
@@ -297,8 +317,56 @@ final class PhotoEditor {
     canvasView.invalidateFilterOnly();
   }
 
-  private void pushHistory(PhotoEdit snapshot) {
-    if (snapshot == null || snapshot.equalsEdit(edit)) return;
+  private View motionAnchor() {
+    if (view.isAttachedToWindow()) return view;
+    android.view.Window w = a.getWindow();
+    View decor = w != null ? w.peekDecorView() : null;
+    return decor != null ? decor : view;
+  }
+
+  private void updateChromeRefreshLock() {
+    boolean active = !forceClosed && (entryAnimating || exitAnimating || tabAnimating);
+    if (active && (!chromeLockHeld || !a.motionRefreshLock.hasHolder(chromeLockToken))) {
+      chromeLockHeld = true;
+      a.motionRefreshLock.acquire(chromeLockToken, motionAnchor());
+    } else if (!active && chromeLockHeld) {
+      chromeLockHeld = false;
+      a.motionRefreshLock.release(chromeLockToken);
+    }
+  }
+
+  private void pulseChromeRefreshLock() {
+    if (chromeLockHeld && !forceClosed) {
+      View anchor = motionAnchor();
+      if (!a.motionRefreshLock.hasHolder(chromeLockToken)) {
+        a.motionRefreshLock.acquire(chromeLockToken, anchor);
+      }
+      a.motionRefreshLock.pulse(chromeLockToken, anchor);
+    }
+  }
+
+  private void releaseAllRefreshLocks() {
+    entryAnimating = false;
+    exitAnimating = false;
+    tabAnimating = false;
+    draggingSlider = false;
+    chromeLockHeld = false;
+    a.motionRefreshLock.release(chromeLockToken);
+    canvasView.releaseRefreshLock();
+  }
+
+  private HistoryState captureState() {
+    return new HistoryState(edit.copy(), selectedAspectIdx, aspectPortrait);
+  }
+
+  private void restoreState(HistoryState state) {
+    edit.copyFrom(state.edit());
+    selectedAspectIdx = state.selectedAspectIdx();
+    aspectPortrait = state.aspectPortrait();
+  }
+
+  private void pushHistory(HistoryState snapshot) {
+    if (snapshot == null || snapshot.edit().equalsEdit(edit)) return;
     undoStack.push(snapshot);
     while (undoStack.size() > MAX_HISTORY) undoStack.removeLast();
     redoStack.clear();
@@ -306,11 +374,13 @@ final class PhotoEditor {
 
   private void resetAllEdits() {
     if (!edit.hasEdits() || saving || closed) return;
-    pushHistory(edit.copy());
+    HistoryState before = captureState();
     edit.reset();
     selectedAspectIdx = 0;
     aspectPortrait = false;
     autoApplied = false;
+    pendingAutoApply = false;
+    pushHistory(before);
     canvasView.animateCropToEdit();
     syncAllControls();
     a.haptic(resetButton, HapticFeedbackConstants.CLOCK_TICK);
@@ -318,9 +388,10 @@ final class PhotoEditor {
 
   private void undo() {
     if (undoStack.isEmpty() || saving || closed) return;
-    redoStack.push(edit.copy());
-    edit.copyFrom(undoStack.pop());
+    redoStack.push(captureState());
+    restoreState(undoStack.pop());
     autoApplied = false;
+    pendingAutoApply = false;
     canvasView.animateCropToEdit();
     syncAllControls();
     a.haptic(undoButton, HapticFeedbackConstants.CLOCK_TICK);
@@ -328,20 +399,28 @@ final class PhotoEditor {
 
   private void redo() {
     if (redoStack.isEmpty() || saving || closed) return;
-    undoStack.push(edit.copy());
-    edit.copyFrom(redoStack.pop());
+    undoStack.push(captureState());
+    restoreState(redoStack.pop());
     autoApplied = false;
+    pendingAutoApply = false;
     canvasView.animateCropToEdit();
     syncAllControls();
     a.haptic(redoButton, HapticFeedbackConstants.CLOCK_TICK);
   }
 
   private void animateIn() {
-    toolbar.animate().cancel();
-    bottomDock.animate().cancel();
-    canvasView.animate().cancel();
+    toolbar.animate().setListener(null).setUpdateListener(null).cancel();
+    bottomDock.animate().setListener(null).setUpdateListener(null).cancel();
+    canvasView.animate().setListener(null).setUpdateListener(null).cancel();
+    view.animate().setListener(null).setUpdateListener(null).cancel();
+    entryAnimating = false;
     int dur = a.settings.duration(240);
-    if (dur <= 0) return;
+    if (dur <= 0) {
+      updateChromeRefreshLock();
+      return;
+    }
+    entryAnimating = true;
+    updateChromeRefreshLock();
     view.setAlpha(0f);
     view.animate()
         .alpha(1f)
@@ -365,6 +444,16 @@ final class PhotoEditor {
         .translationY(0f)
         .setDuration(dur)
         .setInterpolator(Motion.EMPHASIZED_DECELERATE)
+        .setUpdateListener(v -> pulseChromeRefreshLock())
+        .setListener(
+            new AnimatorListenerAdapter() {
+              @Override
+              public void onAnimationEnd(Animator animation) {
+                bottomDock.animate().setListener(null).setUpdateListener(null);
+                entryAnimating = false;
+                updateChromeRefreshLock();
+              }
+            })
         .start();
     canvasView.setScaleX(1.04f);
     canvasView.setScaleY(1.04f);
@@ -378,15 +467,30 @@ final class PhotoEditor {
   }
 
   private void animateOut(Runnable done) {
-    toolbar.animate().cancel();
-    bottomDock.animate().cancel();
-    canvasView.animate().cancel();
+    toolbar.animate().setListener(null).setUpdateListener(null).cancel();
+    bottomDock.animate().setListener(null).setUpdateListener(null).cancel();
+    canvasView.animate().setListener(null).setUpdateListener(null).cancel();
+    for (LinearLayout panel : new LinearLayout[] {cropPanel, adjustPanel, filterPanel}) {
+      panel.animate().setListener(null).setUpdateListener(null).cancel();
+    }
+    view.animate().setListener(null).setUpdateListener(null).cancel();
+    entryAnimating = false;
+    tabAnimating = false;
+    if (forceClosed) {
+      exitAnimating = false;
+      updateChromeRefreshLock();
+      return;
+    }
     int dur = a.settings.duration(180);
     if (dur <= 0) {
+      exitAnimating = false;
+      updateChromeRefreshLock();
       disposeThumbnails();
       done.run();
       return;
     }
+    exitAnimating = true;
+    updateChromeRefreshLock();
     toolbar
         .animate()
         .alpha(0f)
@@ -412,12 +516,25 @@ final class PhotoEditor {
         .alpha(0f)
         .setDuration(dur)
         .setInterpolator(Motion.EMPHASIZED_ACCELERATE)
+        .setUpdateListener(v -> pulseChromeRefreshLock())
         .setListener(
             new AnimatorListenerAdapter() {
+              private boolean canceled;
+
+              @Override
+              public void onAnimationCancel(Animator animation) {
+                canceled = true;
+              }
+
               @Override
               public void onAnimationEnd(Animator animation) {
-                disposeThumbnails();
-                done.run();
+                view.animate().setListener(null).setUpdateListener(null);
+                exitAnimating = false;
+                updateChromeRefreshLock();
+                if (!canceled && !forceClosed) {
+                  disposeThumbnails();
+                  done.run();
+                }
               }
             })
         .start();
@@ -427,6 +544,198 @@ final class PhotoEditor {
     for (ImageView iv : filterThumbViews) iv.setImageDrawable(null);
     if (filterThumb != null && !filterThumb.isRecycled()) {
       filterThumb.recycle();
+    }
+    filterThumb = null;
+  }
+
+  private void loadEditorAssetsAsync() {
+    if (closed || a.ioExecutor.isShutdown()) return;
+    final Context appCtx = a.getApplicationContext();
+    final Library.Item sourceItem = this.item;
+    final Bitmap initialPreview = this.preview;
+    final int thumbPx = a.dp(56);
+    final boolean previewIsHardware =
+        initialPreview != null
+            && !initialPreview.isRecycled()
+            && initialPreview.getConfig() == Bitmap.Config.HARDWARE;
+    try {
+      a.ioExecutor.execute(
+          () -> {
+            if (closed) return;
+            int[] probedDims = {0, 0};
+            Bitmap sample = null;
+            boolean ownsSample = false;
+            Bitmap readyThumb = null;
+            float[] readyAuto = null;
+            try {
+              if (sourceItem.jxl()) {
+                probeSessionDimensions(appCtx, sourceItem, probedDims);
+                if (previewIsHardware) {
+                  sample = decodeSessionSample(appCtx, sourceItem, 128);
+                  ownsSample = sample != null;
+                }
+              } else if (previewIsHardware) {
+                sample = decodeImageDecoderSample(appCtx, sourceItem, 128, probedDims);
+                ownsSample = sample != null;
+                if (sample == null && sourceItem.cameraRaw()) {
+                  try {
+                    sample = Images.rawPreview(appCtx, sourceItem, 128);
+                    ownsSample = sample != null;
+                  } catch (IOException | RuntimeException | OutOfMemoryError ignored) {
+                  }
+                }
+              } else {
+                probeBitmapFactoryDimensions(appCtx, sourceItem.uri(), probedDims);
+                if (probedDims[0] <= 0 && !sourceItem.cameraRaw()) {
+                  probeSessionDimensions(appCtx, sourceItem, probedDims);
+                }
+              }
+
+              if (closed) return;
+
+              if (sample != null && !sample.isRecycled()) {
+                readyThumb = buildFilterThumbnail(sample, thumbPx);
+              } else if (initialPreview != null && !initialPreview.isRecycled()) {
+                try {
+                  readyThumb = buildFilterThumbnail(initialPreview, thumbPx);
+                } catch (RuntimeException | OutOfMemoryError ignored) {
+                }
+              }
+              if (closed) {
+                if (readyThumb != null && !readyThumb.isRecycled()) readyThumb.recycle();
+                return;
+              }
+              Bitmap analyzeSrc =
+                  sample != null
+                          && !sample.isRecycled()
+                          && (sample.getConfig() == Bitmap.Config.ARGB_8888
+                              || sample.getConfig() == Bitmap.Config.RGB_565)
+                      ? sample
+                      : readyThumb;
+              readyAuto = analyzeAutoEnhance(analyzeSrc);
+            } finally {
+              if (ownsSample && sample != null && !sample.isRecycled()) {
+                sample.recycle();
+              }
+            }
+
+            if (closed) {
+              if (readyThumb != null && !readyThumb.isRecycled()) readyThumb.recycle();
+              return;
+            }
+            int[] exportDims =
+                PhotoEdit.exportSourceDimensions(
+                    probedDims[0], probedDims[1], PhotoEdit.MAX_EXPORT_EDGE);
+            final Bitmap finalThumb = readyThumb;
+            final float[] finalAuto = readyAuto;
+            final int exportW = exportDims[0];
+            final int exportH = exportDims[1];
+            main.post(
+                () -> {
+                  if (closed || forceClosed || a.isDestroyed()) {
+                    if (finalThumb != null && !finalThumb.isRecycled()) finalThumb.recycle();
+                    return;
+                  }
+                  if (finalThumb != null && !finalThumb.isRecycled()) {
+                    Bitmap old = filterThumb;
+                    filterThumb = finalThumb;
+                    for (ImageView iv : filterThumbViews) {
+                      iv.setImageBitmap(filterThumb);
+                    }
+                    if (old != null && old != filterThumb && !old.isRecycled()) {
+                      old.recycle();
+                    }
+                  }
+                  if (finalAuto != null && finalAuto.length >= 4) {
+                    autoEnhanceParams = finalAuto;
+                    autoEnhanceReady = true;
+                    if (pendingAutoApply) {
+                      pendingAutoApply = false;
+                      if (!autoApplied) toggleAutoEnhance();
+                    }
+                  }
+                  if (exportW > 0 && exportH > 0) {
+                    sourceExportWidth = exportW;
+                    sourceExportHeight = exportH;
+                    updateDimsBadge();
+                  }
+                });
+          });
+    } catch (RejectedExecutionException ignored) {
+    }
+  }
+
+  private static Bitmap decodeImageDecoderSample(
+      Context ctx, Library.Item item, int maxEdge, int[] outDims) {
+    try {
+      Bitmap sample =
+          ImageDecoder.decodeBitmap(
+              Images.source(ctx, item),
+              (decoder, info, src) -> {
+                if (outDims != null && outDims.length >= 2) {
+                  outDims[0] = info.getSize().getWidth();
+                  outDims[1] = info.getSize().getHeight();
+                }
+                decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                decoder.setMemorySizePolicy(ImageDecoder.MEMORY_POLICY_LOW_RAM);
+                decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB));
+                Images.scale(decoder, info.getSize(), maxEdge);
+              });
+      Images.stripGainmap(sample);
+      return sample;
+    } catch (IOException | RuntimeException | OutOfMemoryError ignored) {
+      return null;
+    }
+  }
+
+  private static Bitmap decodeSessionSample(Context ctx, Library.Item item, int maxEdge) {
+    try (Images.Session session = new Images.Session(ctx, item, maxEdge, 0)) {
+      return session.render(0);
+    } catch (Exception | OutOfMemoryError ignored) {
+      return null;
+    }
+  }
+
+  private static void probeSessionDimensions(Context ctx, Library.Item item, int[] outDims) {
+    try (Images.Session session = new Images.Session(ctx, item, PhotoEdit.MAX_EXPORT_EDGE, 1)) {
+      int w = session.info.optInt("output_width");
+      int h = session.info.optInt("output_height");
+      if (w > 0 && h > 0) {
+        outDims[0] = w;
+        outDims[1] = h;
+      }
+    } catch (Exception | OutOfMemoryError ignored) {
+    }
+  }
+
+  private static void probeBitmapFactoryDimensions(Context ctx, Uri uri, int[] outDims) {
+    ContentResolver resolver = ctx.getContentResolver();
+    try (InputStream in = resolver.openInputStream(uri)) {
+      if (in == null) return;
+      BitmapFactory.Options opts = new BitmapFactory.Options();
+      opts.inJustDecodeBounds = true;
+      BitmapFactory.decodeStream(in, null, opts);
+      int w = opts.outWidth;
+      int h = opts.outHeight;
+      if (w <= 0 || h <= 0) return;
+      boolean swap = false;
+      try (InputStream exifIn = resolver.openInputStream(uri)) {
+        if (exifIn != null) {
+          ExifInterface exif = new ExifInterface(exifIn);
+          int orientation =
+              exif.getAttributeInt(
+                  ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
+          swap =
+              orientation == ExifInterface.ORIENTATION_ROTATE_90
+                  || orientation == ExifInterface.ORIENTATION_ROTATE_270
+                  || orientation == ExifInterface.ORIENTATION_TRANSPOSE
+                  || orientation == ExifInterface.ORIENTATION_TRANSVERSE;
+        }
+      } catch (IOException | RuntimeException ignored) {
+      }
+      outDims[0] = swap ? h : w;
+      outDims[1] = swap ? w : h;
+    } catch (IOException | RuntimeException ignored) {
     }
   }
 
@@ -506,8 +815,9 @@ final class PhotoEditor {
     straightenLabel.setOnClickListener(
         v -> {
           if (Math.abs(edit.straightenDegrees) > 0.05f) {
-            pushHistory(edit.copy());
+            HistoryState before = captureState();
             edit.straightenDegrees = 0f;
+            pushHistory(before);
             syncCropControls();
             onEditMutated();
             a.haptic(straightenLabel, HapticFeedbackConstants.CLOCK_TICK);
@@ -521,6 +831,7 @@ final class PhotoEditor {
             updateStraightenReadout(deg);
             if (fromUser) {
               edit.straightenDegrees = deg;
+              canvasView.pulseRefreshLock();
               updateToolbarButtons();
               canvasView.invalidate();
             }
@@ -529,14 +840,16 @@ final class PhotoEditor {
           @Override
           public void onStartTrackingTouch(SeekBar seekBar) {
             draggingSlider = true;
-            sliderStartSnapshot = edit.copy();
-            canvasView.setStraightenGrid(true);
+            sliderStartSnapshot = captureState();
+            canvasView.setStraightenGrid(true, false);
+            canvasView.updateRefreshLock();
           }
 
           @Override
           public void onStopTrackingTouch(SeekBar seekBar) {
+            canvasView.setStraightenGrid(false, true);
             draggingSlider = false;
-            canvasView.setStraightenGrid(false);
+            canvasView.updateRefreshLock();
             if (sliderStartSnapshot != null) {
               pushHistory(sliderStartSnapshot);
               sliderStartSnapshot = null;
@@ -548,6 +861,7 @@ final class PhotoEditor {
 
     HorizontalScrollView actionScroll = new HorizontalScrollView(a);
     actionScroll.setHorizontalScrollBarEnabled(false);
+    DisplayRefresh.requestHighFrameRate(actionScroll);
     LinearLayout actionRow = Ui.row(a);
     actionRow.setGravity(Gravity.CENTER_VERTICAL);
     Ui.pad(actionRow, 0, 4, 0, 4);
@@ -555,9 +869,12 @@ final class PhotoEditor {
     TextView rotateChip = makeIconChip(R.drawable.ic_rotate, a.getString(R.string.editor_rotate));
     rotateChip.setOnClickListener(
         v -> {
-          pushHistory(edit.copy());
+          HistoryState before = captureState();
           edit.rotate90();
-          reapplyAspectLock();
+          if (isFlippableAspect(selectedAspectIdx)) {
+            aspectPortrait = !aspectPortrait;
+          }
+          pushHistory(before);
           canvasView.animateRotateFrom(-90f);
           canvasView.animateCropToEdit();
           syncCropControls();
@@ -569,8 +886,9 @@ final class PhotoEditor {
     TextView flipHChip = makeIconChip(R.drawable.ic_flip, a.getString(R.string.editor_flip_h));
     flipHChip.setOnClickListener(
         v -> {
-          pushHistory(edit.copy());
+          HistoryState before = captureState();
           edit.toggleFlipHorizontal();
+          pushHistory(before);
           canvasView.animateFlipHorizontal();
           canvasView.animateCropToEdit();
           syncCropControls();
@@ -582,8 +900,9 @@ final class PhotoEditor {
     TextView flipVChip = makeChip(a.getString(R.string.editor_flip_v), false);
     flipVChip.setOnClickListener(
         v -> {
-          pushHistory(edit.copy());
+          HistoryState before = captureState();
           edit.toggleFlipVertical();
+          pushHistory(before);
           canvasView.animateFlipVertical();
           canvasView.animateCropToEdit();
           syncCropControls();
@@ -598,6 +917,7 @@ final class PhotoEditor {
       TextView chip = makeChip(aspectLabels[i], i == 0);
       chip.setOnClickListener(
           v -> {
+            HistoryState before = captureState();
             if (selectedAspectIdx == idx && isFlippableAspect(idx)) {
               aspectPortrait = !aspectPortrait;
             } else {
@@ -605,8 +925,8 @@ final class PhotoEditor {
               aspectPortrait = false;
             }
             if (selectedAspectIdx > 0) {
-              pushHistory(edit.copy());
               reapplyAspectLock();
+              pushHistory(before);
               canvasView.animateCropToEdit();
               onEditMutated();
             }
@@ -696,9 +1016,11 @@ final class PhotoEditor {
     adjustActiveLabel.setOnClickListener(
         v -> {
           if (Math.abs(getAdjustValue(activeAdjustTool)) > 0.002f) {
-            pushHistory(edit.copy());
+            HistoryState before = captureState();
             setAdjustValue(activeAdjustTool, 0f);
             autoApplied = false;
+            pendingAutoApply = false;
+            pushHistory(before);
             syncAdjustControls();
             canvasView.invalidateFilterOnly();
             updateToolbarButtons();
@@ -714,6 +1036,8 @@ final class PhotoEditor {
             if (fromUser) {
               setAdjustValue(activeAdjustTool, progress / 100f);
               autoApplied = false;
+              pendingAutoApply = false;
+              canvasView.pulseRefreshLock();
               syncAdjustToolChips();
               canvasView.invalidateFilterOnly();
               updateToolbarButtons();
@@ -723,12 +1047,14 @@ final class PhotoEditor {
           @Override
           public void onStartTrackingTouch(SeekBar seekBar) {
             draggingSlider = true;
-            sliderStartSnapshot = edit.copy();
+            sliderStartSnapshot = captureState();
+            canvasView.updateRefreshLock();
           }
 
           @Override
           public void onStopTrackingTouch(SeekBar seekBar) {
             draggingSlider = false;
+            canvasView.updateRefreshLock();
             if (sliderStartSnapshot != null) {
               pushHistory(sliderStartSnapshot);
               sliderStartSnapshot = null;
@@ -740,6 +1066,7 @@ final class PhotoEditor {
 
     HorizontalScrollView toolScroll = new HorizontalScrollView(a);
     toolScroll.setHorizontalScrollBarEnabled(false);
+    DisplayRefresh.requestHighFrameRate(toolScroll);
     LinearLayout toolRow = Ui.row(a);
     toolRow.setGravity(Gravity.CENTER_VERTICAL);
     Ui.pad(toolRow, 0, 4, 0, 4);
@@ -747,23 +1074,12 @@ final class PhotoEditor {
     autoChip = makeIconChip(R.drawable.ic_auto_fix, a.getString(R.string.editor_auto));
     autoChip.setOnClickListener(
         v -> {
-          pushHistory(edit.copy());
-          if (autoApplied) {
-            edit.exposure = 0f;
-            edit.brightness = 0f;
-            edit.contrast = 0f;
-            edit.saturation = 0f;
-            autoApplied = false;
-          } else {
-            edit.exposure = autoEnhanceParams[0];
-            edit.brightness = autoEnhanceParams[1];
-            edit.contrast = autoEnhanceParams[2];
-            edit.saturation = autoEnhanceParams[3];
-            autoApplied = true;
+          if (!autoEnhanceReady) {
+            pendingAutoApply = !pendingAutoApply;
+            a.haptic(autoChip, HapticFeedbackConstants.CLOCK_TICK);
+            return;
           }
-          syncAdjustControls();
-          canvasView.invalidateFilterOnly();
-          updateToolbarButtons();
+          toggleAutoEnhance();
           a.haptic(autoChip, HapticFeedbackConstants.CLOCK_TICK);
         });
     toolRow.addView(autoChip, chipLayoutParams());
@@ -819,6 +1135,7 @@ final class PhotoEditor {
             filterStrengthValue.setText(a.getString(R.string.editor_value_pct, progress));
             if (fromUser) {
               edit.filterStrength = progress / 100f;
+              canvasView.pulseRefreshLock();
               canvasView.invalidateFilterOnly();
               updateToolbarButtons();
             }
@@ -827,12 +1144,14 @@ final class PhotoEditor {
           @Override
           public void onStartTrackingTouch(SeekBar seekBar) {
             draggingSlider = true;
-            sliderStartSnapshot = edit.copy();
+            sliderStartSnapshot = captureState();
+            canvasView.updateRefreshLock();
           }
 
           @Override
           public void onStopTrackingTouch(SeekBar seekBar) {
             draggingSlider = false;
+            canvasView.updateRefreshLock();
             if (sliderStartSnapshot != null) {
               pushHistory(sliderStartSnapshot);
               sliderStartSnapshot = null;
@@ -844,6 +1163,7 @@ final class PhotoEditor {
 
     HorizontalScrollView scroll = new HorizontalScrollView(a);
     scroll.setHorizontalScrollBarEnabled(false);
+    DisplayRefresh.requestHighFrameRate(scroll);
     LinearLayout row = Ui.row(a);
     Ui.pad(row, 0, 2, 0, 2);
     int cardSize = a.dp(54);
@@ -890,11 +1210,12 @@ final class PhotoEditor {
       card.setOnClickListener(
           v -> {
             if (edit.filter != f) {
-              pushHistory(edit.copy());
+              HistoryState before = captureState();
               edit.filter = f;
               if (f != PhotoEdit.Filter.ORIGINAL && edit.filterStrength < 0.05f) {
                 edit.filterStrength = 1f;
               }
+              pushHistory(before);
               syncFilterControls();
               canvasView.invalidateFilterOnly();
               updateToolbarButtons();
@@ -958,18 +1279,46 @@ final class PhotoEditor {
     if (compound != null) compound.setTint(selected ? onPrimaryColor : inkColor);
   }
 
+  private void toggleAutoEnhance() {
+    HistoryState before = captureState();
+    if (autoApplied) {
+      edit.exposure = 0f;
+      edit.brightness = 0f;
+      edit.contrast = 0f;
+      edit.saturation = 0f;
+      autoApplied = false;
+    } else {
+      edit.exposure = autoEnhanceParams[0];
+      edit.brightness = autoEnhanceParams[1];
+      edit.contrast = autoEnhanceParams[2];
+      edit.saturation = autoEnhanceParams[3];
+      autoApplied = true;
+    }
+    pushHistory(before);
+    syncAdjustControls();
+    canvasView.invalidateFilterOnly();
+    updateToolbarButtons();
+  }
+
   private void selectTab(int tab) {
     int prevTab = activeTab;
     activeTab = tab;
+    if (tab != TAB_CROP) {
+      canvasView.cancelActiveCropDrag();
+    }
     LinearLayout[] panels = {cropPanel, adjustPanel, filterPanel};
     int dur = a.settings.duration(170);
+    boolean startedPanelAnim = false;
     for (int i = 0; i < 3; i++) {
       boolean active = i == tab;
       LinearLayout panel = panels[i];
-      panel.animate().cancel();
+      panel.animate().setListener(null).setUpdateListener(null).cancel();
       if (active) {
         panel.setVisibility(View.VISIBLE);
         if (prevTab != tab && dur > 0) {
+          startedPanelAnim = true;
+          tabAnimating = true;
+          updateChromeRefreshLock();
           float dir = tab > prevTab ? 1f : -1f;
           panel.setAlpha(0f);
           panel.setTranslationX(dir * a.dp(14));
@@ -979,6 +1328,16 @@ final class PhotoEditor {
               .translationX(0f)
               .setDuration(dur)
               .setInterpolator(Motion.EMPHASIZED_DECELERATE)
+              .setUpdateListener(v -> pulseChromeRefreshLock())
+              .setListener(
+                  new AnimatorListenerAdapter() {
+                    @Override
+                    public void onAnimationEnd(Animator animation) {
+                      panel.animate().setListener(null).setUpdateListener(null);
+                      tabAnimating = false;
+                      updateChromeRefreshLock();
+                    }
+                  })
               .start();
         } else {
           panel.setAlpha(1f);
@@ -991,6 +1350,10 @@ final class PhotoEditor {
       }
       modeTabs[i].setTextColor(active ? onPrimaryColor : inkColor);
       modeTabs[i].setBackground(Ui.shape(active ? primaryColor : tileColor, a.dp(20)));
+    }
+    if (!startedPanelAnim) {
+      tabAnimating = false;
+      updateChromeRefreshLock();
     }
     canvasView.setCropModeAnimated(tab == TAB_CROP, prevTab != tab);
     if (tab == TAB_CROP) canvasView.resetInspectZoomAnimated();
@@ -1050,13 +1413,21 @@ final class PhotoEditor {
   }
 
   private void updateDimsBadge() {
-    if (activeTab != TAB_CROP || preview == null || preview.getWidth() <= 0 || preview.getHeight() <= 0) {
+    int baseW =
+        sourceExportWidth > 0
+            ? sourceExportWidth
+            : (preview != null && !preview.isRecycled() ? preview.getWidth() : 0);
+    int baseH =
+        sourceExportHeight > 0
+            ? sourceExportHeight
+            : (preview != null && !preview.isRecycled() ? preview.getHeight() : 0);
+    if (activeTab != TAB_CROP || baseW <= 0 || baseH <= 0) {
       dimsBadge.setVisibility(View.GONE);
       return;
     }
     boolean swapped = edit.rotationDegrees % 180 != 0;
-    int ow = swapped ? preview.getHeight() : preview.getWidth();
-    int oh = swapped ? preview.getWidth() : preview.getHeight();
+    int ow = swapped ? baseH : baseW;
+    int oh = swapped ? baseW : baseH;
     int cw = Math.max(1, Math.round((edit.cropRight - edit.cropLeft) * ow));
     int ch = Math.max(1, Math.round((edit.cropBottom - edit.cropTop) * oh));
     dimsBadge.setText(a.getString(R.string.editor_dims_format, cw, ch));
@@ -1184,17 +1555,20 @@ final class PhotoEditor {
     saveButton.setText(R.string.editor_saving);
     updateToolbarButtons();
     PhotoEdit snapshot = edit.copy();
+    final Context appCtx = a.getApplicationContext();
     try {
       a.ioExecutor.execute(
           () -> {
             Bitmap full = null;
             Bitmap rendered = null;
             boolean ownsFull = false;
-            ContentResolver resolver = a.getContentResolver();
+            ContentResolver resolver = appCtx.getContentResolver();
             Uri pendingUri = null;
             try {
-              full = decodeSourceForSave();
-              if (full != null) {
+              SaveSource source = decodeSourceForSave(appCtx);
+              byte[] jxlExif = source != null ? source.jxlExif() : null;
+              if (source != null && source.bitmap() != null) {
+                full = source.bitmap();
                 ownsFull = true;
               } else if (preview != null && !preview.isRecycled()) {
                 full = preview;
@@ -1213,14 +1587,23 @@ final class PhotoEditor {
                   Environment.DIRECTORY_PICTURES + "/Rosper");
               values.put(MediaStore.Images.Media.IS_PENDING, 1);
               pendingUri =
-                  resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+                  resolver.insert(
+                      MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+                      values);
               if (pendingUri == null) throw new IOException("MediaStore insert returned null");
               try (OutputStream out = resolver.openOutputStream(pendingUri)) {
                 if (out == null || !rendered.compress(Bitmap.CompressFormat.JPEG, 95, out)) {
                   throw new IOException("Failed to write edited JPEG");
                 }
               }
-              copyExifMetadata(resolver, item.uri(), pendingUri, rendered.getWidth(), rendered.getHeight());
+              copyExifMetadata(
+                  appCtx,
+                  resolver,
+                  item,
+                  jxlExif,
+                  pendingUri,
+                  rendered.getWidth(),
+                  rendered.getHeight());
               ContentValues ready = new ContentValues(1);
               ready.put(MediaStore.Images.Media.IS_PENDING, 0);
               resolver.update(pendingUri, ready, null, null);
@@ -1228,8 +1611,9 @@ final class PhotoEditor {
               main.post(
                   () -> {
                     saving = false;
-                    if (closed || a.isDestroyed()) return;
+                    if (closed || forceClosed || a.isDestroyed()) return;
                     closed = true;
+                    canvasView.stopAllAnimations();
                     animateOut(() -> onSaved.accept(finalUri));
                   });
             } catch (Exception | OutOfMemoryError e) {
@@ -1242,7 +1626,7 @@ final class PhotoEditor {
               main.post(
                   () -> {
                     saving = false;
-                    if (closed || a.isDestroyed()) return;
+                    if (closed || forceClosed || a.isDestroyed()) return;
                     saveButton.setText(R.string.editor_save_copy);
                     updateToolbarButtons();
                     a.toast(
@@ -1263,8 +1647,30 @@ final class PhotoEditor {
     }
   }
 
+  private static InputStream openExifInputStream(
+      Context ctx, ContentResolver resolver, Uri uri) throws IOException {
+    Uri original = Library.originalContentUri(ctx, uri);
+    if (!Objects.equals(original, uri)) {
+      try {
+        InputStream in = resolver.openInputStream(original);
+        if (in != null) return in;
+      } catch (SecurityException
+          | UnsupportedOperationException
+          | IllegalArgumentException ignored) {
+        // Fall back to standard URI when provider rejects requireOriginal.
+      }
+    }
+    return resolver.openInputStream(uri);
+  }
+
   private static void copyExifMetadata(
-      ContentResolver resolver, Uri sourceUri, Uri destUri, int outW, int outH) {
+      Context ctx,
+      ContentResolver resolver,
+      Library.Item sourceItem,
+      byte[] preloadedJxlExif,
+      Uri destUri,
+      int outW,
+      int outH) {
     String[] tags = {
       ExifInterface.TAG_DATETIME,
       ExifInterface.TAG_DATETIME_ORIGINAL,
@@ -1287,14 +1693,34 @@ final class PhotoEditor {
       ExifInterface.TAG_GPS_ALTITUDE,
       ExifInterface.TAG_GPS_ALTITUDE_REF
     };
-    try (InputStream in = resolver.openInputStream(sourceUri);
-        ParcelFileDescriptor outFd = resolver.openFileDescriptor(destUri, "rw")) {
-      if (in == null || outFd == null) return;
-      ExifInterface srcExif = new ExifInterface(in);
+    ExifInterface srcExif = null;
+    try {
+      if (sourceItem.jxl()) {
+        byte[] tiff = preloadedJxlExif;
+        if (tiff == null) {
+          try (Images.Session session = new Images.Session(ctx, sourceItem, 64, -1)) {
+            tiff = session.exifBytes();
+          } catch (Exception | OutOfMemoryError ignored) {
+          }
+        }
+        if (tiff != null && tiff.length > 0) {
+          srcExif = new ExifInterface(new ByteArrayInputStream(tiff));
+        }
+      } else {
+        try (InputStream in = openExifInputStream(ctx, resolver, sourceItem.uri())) {
+          if (in != null) srcExif = new ExifInterface(in);
+        }
+      }
+    } catch (IOException | RuntimeException ignored) {
+    }
+    try (ParcelFileDescriptor outFd = resolver.openFileDescriptor(destUri, "rw")) {
+      if (outFd == null) return;
       ExifInterface dstExif = new ExifInterface(outFd.getFileDescriptor());
-      for (String tag : tags) {
-        String val = srcExif.getAttribute(tag);
-        if (val != null) dstExif.setAttribute(tag, val);
+      if (srcExif != null) {
+        for (String tag : tags) {
+          String val = srcExif.getAttribute(tag);
+          if (val != null) dstExif.setAttribute(tag, val);
+        }
       }
       dstExif.setAttribute(
           ExifInterface.TAG_ORIENTATION, String.valueOf(ExifInterface.ORIENTATION_NORMAL));
@@ -1306,34 +1732,42 @@ final class PhotoEditor {
     }
   }
 
-  private Bitmap decodeSourceForSave() {
+  private SaveSource decodeSourceForSave(Context ctx) {
     if (!item.jxl()) {
       try {
-        return ImageDecoder.decodeBitmap(
-            Images.source(a, item),
-            (decoder, info, src) -> {
-              decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
-              int w = info.getSize().getWidth();
-              int h = info.getSize().getHeight();
-              int maxEdge = Math.max(w, h);
-              if (maxEdge > 4096) {
-                float scale = 4096f / maxEdge;
-                decoder.setTargetSize(
-                    Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(h * scale)));
-              }
-            });
+        Bitmap decoded =
+            ImageDecoder.decodeBitmap(
+                Images.source(ctx, item),
+                (decoder, info, src) -> {
+                  decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                  int w = info.getSize().getWidth();
+                  int h = info.getSize().getHeight();
+                  int[] capped =
+                      PhotoEdit.exportSourceDimensions(w, h, PhotoEdit.MAX_EXPORT_EDGE);
+                  if (capped[0] != w || capped[1] != h) {
+                    decoder.setTargetSize(capped[0], capped[1]);
+                  }
+                });
+        if (decoded != null) return new SaveSource(decoded, null);
       } catch (IOException | IllegalArgumentException | OutOfMemoryError ignored) {
       }
     }
     if (item.cameraRaw()) {
       try {
-        Bitmap raw = Images.rawPreview(a, item, 4096);
-        if (raw != null) return raw;
+        Bitmap raw = Images.rawPreview(ctx, item, PhotoEdit.MAX_EXPORT_EDGE);
+        if (raw != null) return new SaveSource(raw, null);
       } catch (IOException | RuntimeException | OutOfMemoryError ignored) {
       }
     }
-    try (Images.Session session = new Images.Session(a, item, 4096, 1)) {
-      return session.render(0);
+    try (Images.Session session = new Images.Session(ctx, item, PhotoEdit.MAX_EXPORT_EDGE, 1)) {
+      byte[] jxlExif = null;
+      if (item.jxl()) {
+        try {
+          jxlExif = session.exifBytes();
+        } catch (IOException | RuntimeException ignored) {
+        }
+      }
+      return new SaveSource(session.render(0), jxlExif);
     } catch (Exception | OutOfMemoryError ignored) {
       return null;
     }
@@ -1357,23 +1791,29 @@ final class PhotoEditor {
                   discardDialog = null;
                   closeNow();
                 })
+            .setOnDismissListener(
+                d -> {
+                  if (discardDialog == d) discardDialog = null;
+                })
             .show();
   }
 
   void forceClose() {
+    forceClosed = true;
     closed = true;
     canvasView.stopAllAnimations();
     if (discardDialog != null && discardDialog.isShowing()) discardDialog.dismiss();
     discardDialog = null;
-    toolbar.animate().cancel();
-    bottomDock.animate().cancel();
-    canvasView.animate().cancel();
-    beforeBadge.animate().cancel();
-    filterStrengthRow.animate().cancel();
+    toolbar.animate().setListener(null).setUpdateListener(null).cancel();
+    bottomDock.animate().setListener(null).setUpdateListener(null).cancel();
+    canvasView.animate().setListener(null).setUpdateListener(null).cancel();
+    beforeBadge.animate().setListener(null).setUpdateListener(null).cancel();
+    filterStrengthRow.animate().setListener(null).setUpdateListener(null).cancel();
     for (LinearLayout panel : new LinearLayout[] {cropPanel, adjustPanel, filterPanel}) {
-      panel.animate().cancel();
+      panel.animate().setListener(null).setUpdateListener(null).cancel();
     }
-    view.animate().cancel();
+    view.animate().setListener(null).setUpdateListener(null).cancel();
+    releaseAllRefreshLocks();
     disposeThumbnails();
   }
 
@@ -1384,7 +1824,7 @@ final class PhotoEditor {
     animateOut(onClose);
   }
 
-  /** Interactive preview canvas with unified nanosecond Choreographer animation engine. */
+  /** Interactive preview canvas with unified nanosecond ValueAnimator engine. */
   @SuppressLint("ViewConstructor")
   private final class EditorCanvas extends View {
     private final Paint imagePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
@@ -1405,13 +1845,14 @@ final class PhotoEditor {
 
     private final float cornerHitRadius, edgeHitRadius, padPx, handleLen, midBarLen;
     private int activeHandle = HANDLE_NONE;
+    private int activePointerId = MotionEvent.INVALID_POINTER_ID;
     private float lastTouchX, lastTouchY;
-    private PhotoEdit cropStartSnapshot;
+    private float orientedScreenW, orientedScreenH;
+    private HistoryState cropStartSnapshot;
 
     private final GestureDetector inspectDetector;
-    private final Choreographer choreographer = Choreographer.getInstance();
-    private final Choreographer.FrameCallback animFrame = this::stepAnimations;
-    private boolean animScheduled;
+    private ValueAnimator animDriver;
+    private boolean draggingCrop, draggingInspect, canvasLockHeld;
 
     // 1. Discrete 90-degree rotation
     private boolean rotAnimating;
@@ -1512,11 +1953,16 @@ final class PhotoEditor {
                   if (inspectZoom > 1.05f) {
                     inspectAnimating = false;
                     inspectZoomTarget = inspectZoom;
+                    if (!draggingInspect) {
+                      draggingInspect = true;
+                      ensureAnimDriver();
+                    }
                     inspectPanX -= dx;
                     inspectPanY -= dy;
                     clampInspectPan();
                     inspectPanXTarget = inspectPanX;
                     inspectPanYTarget = inspectPanY;
+                    pulseRefreshLock();
                     invalidate();
                     return true;
                   }
@@ -1526,22 +1972,128 @@ final class PhotoEditor {
       invalidateFilterOnly();
     }
 
-    private void scheduleAnim() {
-      if (!animScheduled
-          && (rotAnimating
-              || flipXAnimating
-              || flipYAnimating
-              || cropRectAnimating
-              || cropModeAnimating
-              || inspectAnimating
-              || fineGridAnimating)) {
-        animScheduled = true;
-        choreographer.postFrameCallback(animFrame);
+    private boolean hasActiveCanvasAnimations() {
+      return rotAnimating
+          || flipXAnimating
+          || flipYAnimating
+          || cropRectAnimating
+          || cropModeAnimating
+          || inspectAnimating
+          || fineGridAnimating;
+    }
+
+    void updateRefreshLock() {
+      boolean active =
+          !forceClosed
+              && (hasActiveCanvasAnimations() || draggingCrop || draggingInspect || draggingSlider);
+      if (active && (!canvasLockHeld || !a.motionRefreshLock.hasHolder(canvasLockToken))) {
+        canvasLockHeld = true;
+        a.motionRefreshLock.acquire(canvasLockToken, motionAnchor());
+      } else if (!active && canvasLockHeld) {
+        canvasLockHeld = false;
+        a.motionRefreshLock.release(canvasLockToken);
       }
     }
 
+    void pulseRefreshLock() {
+      if (canvasLockHeld && !forceClosed) {
+        View anchor = motionAnchor();
+        if (!a.motionRefreshLock.hasHolder(canvasLockToken)) {
+          a.motionRefreshLock.acquire(canvasLockToken, anchor);
+        }
+        a.motionRefreshLock.pulse(canvasLockToken, anchor);
+      }
+    }
+
+    void releaseRefreshLock() {
+      draggingCrop = false;
+      draggingInspect = false;
+      canvasLockHeld = false;
+      a.motionRefreshLock.release(canvasLockToken);
+    }
+
+    void cancelActiveCropDrag() {
+      if (activeHandle == HANDLE_NONE && !draggingCrop) return;
+      activeHandle = HANDLE_NONE;
+      activePointerId = MotionEvent.INVALID_POINTER_ID;
+      draggingCrop = false;
+      if (cropStartSnapshot != null) {
+        pushHistory(cropStartSnapshot);
+        cropStartSnapshot = null;
+        updateToolbarButtons();
+      }
+      updateRefreshLock();
+    }
+
+    private void stopAnimDriver() {
+      if (animDriver != null) {
+        ValueAnimator driver = animDriver;
+        animDriver = null;
+        driver.removeAllUpdateListeners();
+        driver.removeAllListeners();
+        driver.cancel();
+      }
+    }
+
+    private void ensureAnimDriver() {
+      if (!hasActiveCanvasAnimations()) {
+        stopAnimDriver();
+        updateRefreshLock();
+        return;
+      }
+      updateRefreshLock();
+      if (animDriver != null && animDriver.isRunning()) {
+        return;
+      }
+      stopAnimDriver();
+      ValueAnimator driver = ValueAnimator.ofFloat(0f, 1f);
+      driver.setDuration(1000L);
+      driver.setRepeatCount(ValueAnimator.INFINITE);
+      driver.setInterpolator(null);
+      driver.addUpdateListener(
+          v -> {
+            if (animDriver == driver) {
+              stepAnimations(System.nanoTime());
+            }
+          });
+      driver.addListener(
+          new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+              if (animDriver != driver) return;
+              animDriver = null;
+              finishAllActiveCanvasAnimations();
+            }
+          });
+      animDriver = driver;
+      driver.start();
+    }
+
+    private void finishAllActiveCanvasAnimations() {
+      rotAnimating = false;
+      visualRotOffset = 0f;
+      flipXAnimating = false;
+      visualFlipX = 1f;
+      flipYAnimating = false;
+      visualFlipY = 1f;
+      cropRectAnimating = false;
+      visCropL = edit.cropLeft;
+      visCropT = edit.cropTop;
+      visCropR = edit.cropRight;
+      visCropB = edit.cropBottom;
+      cropModeAnimating = false;
+      cropViewBlend = cropViewTarget;
+      inspectAnimating = false;
+      inspectZoom = inspectZoomTarget;
+      inspectPanX = inspectPanXTarget;
+      inspectPanY = inspectPanYTarget;
+      fineGridAnimating = false;
+      fineGridAlpha = fineGridTarget;
+      invalidate();
+      updateRefreshLock();
+    }
+
     private void stepAnimations(long frameTimeNanos) {
-      animScheduled = false;
       boolean anyActive = false;
 
       if (rotAnimating) {
@@ -1648,15 +2200,20 @@ final class PhotoEditor {
 
       invalidate();
       if (anyActive) {
-        scheduleAnim();
+        pulseRefreshLock();
+      } else {
+        stopAnimDriver();
+        updateRefreshLock();
       }
     }
 
     void resetInspectZoomAnimated() {
+      draggingInspect = false;
       if (inspectZoomTarget == 1f
           && inspectZoom == 1f
           && inspectPanX == 0f
           && inspectPanY == 0f) {
+        updateRefreshLock();
         return;
       }
       animateInspectTo(1f, 0f, 0f);
@@ -1669,6 +2226,7 @@ final class PhotoEditor {
         inspectZoom = inspectZoomTarget = targetZoom;
         inspectPanX = inspectPanXTarget = targetPanX;
         inspectPanY = inspectPanYTarget = targetPanY;
+        ensureAnimDriver();
         invalidate();
         return;
       }
@@ -1681,7 +2239,7 @@ final class PhotoEditor {
       inspectDurMs = dur;
       inspectStartNanos = System.nanoTime();
       inspectAnimating = true;
-      scheduleAnim();
+      ensureAnimDriver();
     }
 
     void setCropModeAnimated(boolean isCrop, boolean animate) {
@@ -1690,6 +2248,7 @@ final class PhotoEditor {
       if (dur <= 0 || Math.abs(cropViewBlend - target) < 0.001f) {
         cropModeAnimating = false;
         cropViewBlend = cropViewFrom = cropViewTarget = target;
+        ensureAnimDriver();
         invalidate();
         return;
       }
@@ -1698,13 +2257,14 @@ final class PhotoEditor {
       cropModeDurMs = dur;
       cropModeStartNanos = System.nanoTime();
       cropModeAnimating = true;
-      scheduleAnim();
+      ensureAnimDriver();
     }
 
     void animateCropToEdit() {
       int dur = a.settings.duration(200);
       if (dur <= 0) {
         snapCropToEdit();
+        ensureAnimDriver();
         invalidate();
         return;
       }
@@ -1715,7 +2275,7 @@ final class PhotoEditor {
       cropRectDurMs = dur;
       cropRectStartNanos = System.nanoTime();
       cropRectAnimating = true;
-      scheduleAnim();
+      ensureAnimDriver();
     }
 
     void snapCropToEdit() {
@@ -1726,12 +2286,13 @@ final class PhotoEditor {
       visCropB = edit.cropBottom;
     }
 
-    void setStraightenGrid(boolean fine) {
+    void setStraightenGrid(boolean fine, boolean postDragRelease) {
       float target = fine ? 1f : 0f;
       int dur = a.settings.duration(140);
-      if (dur <= 0) {
+      if (dur <= 0 || Math.abs(fineGridAlpha - target) < 0.001f) {
         fineGridAnimating = false;
         fineGridAlpha = fineGridTarget = target;
+        ensureAnimDriver();
         invalidate();
         return;
       }
@@ -1740,7 +2301,10 @@ final class PhotoEditor {
       fineGridDurMs = dur;
       fineGridStartNanos = System.nanoTime();
       fineGridAnimating = true;
-      scheduleAnim();
+      ensureAnimDriver();
+      if (postDragRelease && fineGridAnimating && !forceClosed) {
+        a.motionRefreshLock.startFling(canvasLockToken, motionAnchor());
+      }
     }
 
     void animateRotateFrom(float deltaDeg) {
@@ -1748,6 +2312,7 @@ final class PhotoEditor {
       if (dur <= 0) {
         rotAnimating = false;
         visualRotOffset = 0f;
+        ensureAnimDriver();
         invalidate();
         return;
       }
@@ -1756,7 +2321,7 @@ final class PhotoEditor {
       rotAnimDurationMs = dur;
       rotAnimStartNanos = System.nanoTime();
       rotAnimating = true;
-      scheduleAnim();
+      ensureAnimDriver();
       invalidate();
     }
 
@@ -1765,6 +2330,7 @@ final class PhotoEditor {
       if (dur <= 0) {
         flipXAnimating = false;
         visualFlipX = 1f;
+        ensureAnimDriver();
         invalidate();
         return;
       }
@@ -1773,7 +2339,7 @@ final class PhotoEditor {
       flipXDurMs = dur;
       flipXStartNanos = System.nanoTime();
       flipXAnimating = true;
-      scheduleAnim();
+      ensureAnimDriver();
     }
 
     void animateFlipVertical() {
@@ -1781,6 +2347,7 @@ final class PhotoEditor {
       if (dur <= 0) {
         flipYAnimating = false;
         visualFlipY = 1f;
+        ensureAnimDriver();
         invalidate();
         return;
       }
@@ -1789,14 +2356,11 @@ final class PhotoEditor {
       flipYDurMs = dur;
       flipYStartNanos = System.nanoTime();
       flipYAnimating = true;
-      scheduleAnim();
+      ensureAnimDriver();
     }
 
     void stopAllAnimations() {
-      if (animScheduled) {
-        animScheduled = false;
-        choreographer.removeFrameCallback(animFrame);
-      }
+      stopAnimDriver();
       rotAnimating = false;
       visualRotOffset = 0f;
       flipXAnimating = false;
@@ -1812,11 +2376,17 @@ final class PhotoEditor {
       cropViewBlend = cropViewTarget = activeTab == TAB_CROP ? 1f : 0f;
       inspectAnimating = false;
       fineGridAnimating = false;
+      activeHandle = HANDLE_NONE;
+      activePointerId = MotionEvent.INVALID_POINTER_ID;
+      draggingCrop = false;
+      draggingInspect = false;
+      releaseRefreshLock();
     }
 
     @Override
     protected void onDetachedFromWindow() {
       stopAllAnimations();
+      releaseAllRefreshLocks();
       super.onDetachedFromWindow();
     }
 
@@ -1886,6 +2456,8 @@ final class PhotoEditor {
       float dLeft = (vw - drawW) * 0.5f;
       float dTop = (vh - drawH) * 0.5f;
       displayRect.set(dLeft, dTop, dLeft + drawW, dTop + drawH);
+      orientedScreenW = orientedW * scale;
+      orientedScreenH = orientedH * scale;
 
       float fx = (edit.flipHorizontal ? -1f : 1f) * (Math.abs(visualFlipX) < 0.002f ? 0.002f : visualFlipX);
       float fy = (edit.flipVertical ? -1f : 1f) * (Math.abs(visualFlipY) < 0.002f ? 0.002f : visualFlipY);
@@ -1896,11 +2468,13 @@ final class PhotoEditor {
 
       drawMatrix.reset();
       drawMatrix.postTranslate(-sw * 0.5f, -sh * 0.5f);
-      float totalDiscreteRot = rot + visualRotOffset;
-      if (Math.abs(totalDiscreteRot) > 0.01f) drawMatrix.postRotate(totalDiscreteRot);
+      if (rot != 0) drawMatrix.postRotate(rot);
       drawMatrix.postScale(fx * strScale, fy * strScale);
-      if (Math.abs(edit.straightenDegrees) > 0.01f) {
-        drawMatrix.postRotate(edit.straightenDegrees);
+      // Apply visualRotOffset in screen space after postScale(fx, fy) so rotate animations on
+      // flipped photos spin smoothly 90 deg CW without snapping.
+      float postRot = edit.straightenDegrees + visualRotOffset;
+      if (Math.abs(postRot) > 0.01f) {
+        drawMatrix.postRotate(postRot);
       }
       drawMatrix.postTranslate(orientedW * 0.5f - frameL * orientedW, orientedH * 0.5f - frameT * orientedH);
       drawMatrix.postScale(scale, scale);
@@ -2014,35 +2588,82 @@ final class PhotoEditor {
     public boolean onTouchEvent(MotionEvent event) {
       if (preview == null || preview.isRecycled()) return false;
       if (activeTab != TAB_CROP) {
-        return inspectDetector.onTouchEvent(event);
+        boolean handled = inspectDetector.onTouchEvent(event);
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+          if (draggingInspect) {
+            draggingInspect = false;
+            updateRefreshLock();
+          }
+        }
+        return handled;
       }
 
       if (displayRect.isEmpty()) return false;
-      float x = event.getX(), y = event.getY();
       switch (event.getActionMasked()) {
         case MotionEvent.ACTION_DOWN -> {
+          float x = event.getX(0);
+          float y = event.getY(0);
           activeHandle = hitHandle(x, y);
           lastTouchX = x;
           lastTouchY = y;
           if (activeHandle != HANDLE_NONE) {
+            activePointerId = event.getPointerId(0);
+            draggingCrop = true;
             snapCropToEdit();
-            cropStartSnapshot = edit.copy();
+            cropStartSnapshot = captureState();
+            ensureAnimDriver();
+          } else {
+            activePointerId = MotionEvent.INVALID_POINTER_ID;
           }
           return activeHandle != HANDLE_NONE;
         }
+        case MotionEvent.ACTION_POINTER_DOWN -> {
+          return activeHandle != HANDLE_NONE;
+        }
         case MotionEvent.ACTION_MOVE -> {
-          if (activeHandle == HANDLE_NONE) return false;
-          float dx = (x - lastTouchX) / displayRect.width();
-          float dy = (y - lastTouchY) / displayRect.height();
+          if (activeHandle == HANDLE_NONE || activePointerId == MotionEvent.INVALID_POINTER_ID) {
+            return false;
+          }
+          int idx = event.findPointerIndex(activePointerId);
+          if (idx < 0) return true;
+          float x = event.getX(idx);
+          float y = event.getY(idx);
+          float spanW = orientedScreenW > 1f ? orientedScreenW : displayRect.width();
+          float spanH = orientedScreenH > 1f ? orientedScreenH : displayRect.height();
+          float dx = (x - lastTouchX) / Math.max(1f, spanW);
+          float dy = (y - lastTouchY) / Math.max(1f, spanH);
           lastTouchX = x;
           lastTouchY = y;
           dragCrop(activeHandle, dx, dy);
           snapCropToEdit();
+          pulseRefreshLock();
           onEditMutated();
+          return true;
+        }
+        case MotionEvent.ACTION_POINTER_UP -> {
+          if (activeHandle == HANDLE_NONE || activePointerId == MotionEvent.INVALID_POINTER_ID) {
+            return false;
+          }
+          int pointerIndex = event.getActionIndex();
+          int pointerId = event.getPointerId(pointerIndex);
+          if (pointerId == activePointerId) {
+            int newIndex = pointerIndex == 0 ? 1 : 0;
+            if (newIndex < event.getPointerCount()) {
+              activePointerId = event.getPointerId(newIndex);
+              lastTouchX = event.getX(newIndex);
+              lastTouchY = event.getY(newIndex);
+            } else {
+              activePointerId = MotionEvent.INVALID_POINTER_ID;
+            }
+          }
           return true;
         }
         case MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
           activeHandle = HANDLE_NONE;
+          activePointerId = MotionEvent.INVALID_POINTER_ID;
+          draggingCrop = false;
+          updateRefreshLock();
           if (cropStartSnapshot != null) {
             pushHistory(cropStartSnapshot);
             cropStartSnapshot = null;
@@ -2057,10 +2678,11 @@ final class PhotoEditor {
     }
 
     private int hitHandle(float x, float y) {
-      float cl = displayRect.left + edit.cropLeft * displayRect.width();
-      float ct = displayRect.top + edit.cropTop * displayRect.height();
-      float cr = displayRect.left + edit.cropRight * displayRect.width();
-      float cb = displayRect.top + edit.cropBottom * displayRect.height();
+      if (cropScreen.isEmpty()) return HANDLE_NONE;
+      float cl = cropScreen.left;
+      float ct = cropScreen.top;
+      float cr = cropScreen.right;
+      float cb = cropScreen.bottom;
       float cSq = cornerHitRadius * cornerHitRadius;
       if (distSq(x, y, cl, ct) <= cSq) return HANDLE_TL;
       if (distSq(x, y, cr, ct) <= cSq) return HANDLE_TR;
@@ -2086,115 +2708,22 @@ final class PhotoEditor {
     }
 
     private void dragCrop(int handle, float dx, float dy) {
-      if (handle == HANDLE_MOVE) {
-        float w = edit.cropRight - edit.cropLeft;
-        float h = edit.cropBottom - edit.cropTop;
-        float nextLeft = Math.max(0f, Math.min(1f - w, edit.cropLeft + dx));
-        float nextTop = Math.max(0f, Math.min(1f - h, edit.cropTop + dy));
-        edit.cropLeft = nextLeft;
-        edit.cropTop = nextTop;
-        edit.cropRight = nextLeft + w;
-        edit.cropBottom = nextTop + h;
-        return;
-      }
-
-      float l = edit.cropLeft, t = edit.cropTop, r = edit.cropRight, b = edit.cropBottom;
-      switch (handle) {
-        case HANDLE_TL -> {
-          l += dx;
-          t += dy;
-        }
-        case HANDLE_TR -> {
-          r += dx;
-          t += dy;
-        }
-        case HANDLE_BL -> {
-          l += dx;
-          b += dy;
-        }
-        case HANDLE_BR -> {
-          r += dx;
-          b += dy;
-        }
-        case HANDLE_LEFT -> l += dx;
-        case HANDLE_RIGHT -> r += dx;
-        case HANDLE_TOP -> t += dy;
-        case HANDLE_BOTTOM -> b += dy;
-      }
-
-      float target = activeAspectRatio();
-      if (target > 0f) {
-        float normRatio = target / Math.max(0.01f, originalOrientedAspect());
-        if (handle == HANDLE_LEFT || handle == HANDLE_RIGHT) {
-          float cy = (t + b) * 0.5f;
-          float maxHalfH = Math.min(cy, 1f - cy);
-          float anchorX = handle == HANDLE_LEFT ? r : l;
-          float availW = handle == HANDLE_LEFT ? anchorX : 1f - anchorX;
-          float rawSpanW = handle == HANDLE_LEFT ? (anchorX - l) : (r - anchorX);
-          float spanW = Math.max(PhotoEdit.MIN_CROP_SIZE, Math.min(availW, rawSpanW));
-          float spanH = spanW / normRatio;
-          if (spanH > maxHalfH * 2f) {
-            spanH = maxHalfH * 2f;
-            spanW = spanH * normRatio;
-          }
-          if (handle == HANDLE_LEFT) l = anchorX - spanW;
-          else r = anchorX + spanW;
-          t = cy - spanH * 0.5f;
-          b = cy + spanH * 0.5f;
-        } else if (handle == HANDLE_TOP || handle == HANDLE_BOTTOM) {
-          float cx = (l + r) * 0.5f;
-          float maxHalfW = Math.min(cx, 1f - cx);
-          float anchorY = handle == HANDLE_TOP ? b : t;
-          float availH = handle == HANDLE_TOP ? anchorY : 1f - anchorY;
-          float rawSpanH = handle == HANDLE_TOP ? (anchorY - t) : (b - anchorY);
-          float spanH = Math.max(PhotoEdit.MIN_CROP_SIZE, Math.min(availH, rawSpanH));
-          float spanW = spanH * normRatio;
-          if (spanW > maxHalfW * 2f) {
-            spanW = maxHalfW * 2f;
-            spanH = spanW / normRatio;
-          }
-          l = cx - spanW * 0.5f;
-          r = cx + spanW * 0.5f;
-          if (handle == HANDLE_TOP) t = anchorY - spanH;
-          else b = anchorY + spanH;
-        } else {
-          float anchorX = (handle == HANDLE_TL || handle == HANDLE_BL) ? r : l;
-          float anchorY = (handle == HANDLE_TL || handle == HANDLE_TR) ? b : t;
-          float availW = (handle == HANDLE_TL || handle == HANDLE_BL) ? anchorX : 1f - anchorX;
-          float availH = (handle == HANDLE_TL || handle == HANDLE_TR) ? anchorY : 1f - anchorY;
-          float rawSpanW =
-              (handle == HANDLE_TL || handle == HANDLE_BL) ? (anchorX - l) : (r - anchorX);
-          float spanW = Math.max(PhotoEdit.MIN_CROP_SIZE, Math.min(availW, rawSpanW));
-          float spanH = spanW / normRatio;
-          if (spanH > availH) {
-            spanH = availH;
-            spanW = spanH * normRatio;
-          }
-          if (spanH < PhotoEdit.MIN_CROP_SIZE) {
-            spanH = Math.min(availH, PhotoEdit.MIN_CROP_SIZE);
-            spanW = Math.min(availW, spanH * normRatio);
-          }
-          if (handle == HANDLE_TL) {
-            l = anchorX - spanW;
-            t = anchorY - spanH;
-          } else if (handle == HANDLE_TR) {
-            r = anchorX + spanW;
-            t = anchorY - spanH;
-          } else if (handle == HANDLE_BL) {
-            l = anchorX - spanW;
-            b = anchorY + spanH;
-          } else {
-            r = anchorX + spanW;
-            b = anchorY + spanH;
-          }
-        }
-      }
-
-      float[] clamped = PhotoEdit.clampCropRect(l, t, r, b, PhotoEdit.MIN_CROP_SIZE);
-      edit.cropLeft = clamped[0];
-      edit.cropTop = clamped[1];
-      edit.cropRight = clamped[2];
-      edit.cropBottom = clamped[3];
+      float[] next =
+          PhotoEdit.dragCropRect(
+              edit.cropLeft,
+              edit.cropTop,
+              edit.cropRight,
+              edit.cropBottom,
+              handle,
+              dx,
+              dy,
+              originalOrientedAspect(),
+              activeAspectRatio(),
+              PhotoEdit.MIN_CROP_SIZE);
+      edit.cropLeft = next[0];
+      edit.cropTop = next[1];
+      edit.cropRight = next[2];
+      edit.cropBottom = next[3];
     }
   }
 }
