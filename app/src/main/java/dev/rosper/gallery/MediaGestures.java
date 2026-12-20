@@ -196,6 +196,26 @@ final class MediaGestures {
     return pinchActive;
   }
 
+  boolean isFlinging() {
+    return flinging;
+  }
+
+  void flingPredictedDelta(float leadSeconds, float[] outDxDy) {
+    if (outDxDy == null || outDxDy.length < 2) return;
+    if (!flinging || leadSeconds <= 0f) {
+      outDxDy[0] = 0f;
+      outDxDy[1] = 0f;
+      return;
+    }
+    float t = Math.max(0f, (System.nanoTime() - flingStartNanos) * 1e-9f);
+    float decay = (float) Math.exp(-FLING_DECAY * t);
+    float vxNow = flingVx * decay;
+    float vyNow = flingVy * decay;
+    float factor = (1f - (float) Math.exp(-FLING_DECAY * leadSeconds)) / FLING_DECAY;
+    outDxDy[0] = vxNow * factor;
+    outDxDy[1] = vyNow * factor;
+  }
+
   boolean isZoomingIn() {
     return zooming && Float.isFinite(zoomTarget) && zoomTarget > ZOOM_OUT_BASE_EPS && zoomTarget > zoomStart;
   }

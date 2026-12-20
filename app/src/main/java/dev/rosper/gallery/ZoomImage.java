@@ -13,8 +13,9 @@ import java.util.ArrayList;
 @SuppressLint("ViewConstructor")
 final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     implements MediaGestures.Viewport {
-  private static final int MAX_DETAIL_TILES = 8;
-  private static final long MAX_DETAIL_PIXELS = 40_000_000L;
+  private static final int MAX_DETAIL_TILES = 14;
+  private static final long MAX_DETAIL_PIXELS =
+      Runtime.getRuntime().maxMemory() >= 256L * 1024 * 1024 ? 64_000_000L : 32_000_000L;
 
   private static final class DetailTile {
     final Bitmap bitmap;
@@ -118,6 +119,37 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
 
   boolean isPinching() {
     return gestures.isPinching();
+  }
+
+  boolean isFlinging() {
+    return gestures.isFlinging();
+  }
+
+  private final float[] flingDeltaScratch = new float[2];
+
+  boolean flingLeadViewport(float leadSeconds, RectF out) {
+    if (!gestures.isFlinging() || out == null) return false;
+    Drawable d = getDrawable();
+    if (d == null) return false;
+    int dw = d.getIntrinsicWidth(), dh = d.getIntrinsicHeight();
+    if (dw <= 0 || dh <= 0 || getWidth() <= 0 || getHeight() <= 0) return false;
+    RectF vis = viewport();
+    if (vis == null || vis.isEmpty()) return false;
+    gestures.flingPredictedDelta(leadSeconds, flingDeltaScratch);
+    float scale = zoom * fitScale(dw, dh);
+    if (scale <= 1e-4f) return false;
+    float normW = dw * scale;
+    float normH = dh * scale;
+    float rawShiftX = -flingDeltaScratch[0] / normW;
+    float rawShiftY = -flingDeltaScratch[1] / normH;
+    float vw = vis.width(), vh = vis.height();
+    float shiftX = Math.max(-0.40f * vw, Math.min(0.40f * vw, rawShiftX));
+    float shiftY = Math.max(-0.40f * vh, Math.min(0.40f * vh, rawShiftY));
+    if (Math.abs(shiftX) < 1e-4f && Math.abs(shiftY) < 1e-4f) return false;
+    float nl = Math.max(0f, Math.min(1f - vw, vis.left + shiftX));
+    float nt = Math.max(0f, Math.min(1f - vh, vis.top + shiftY));
+    out.set(nl, nt, nl + vw, nt + vh);
+    return true;
   }
 
   boolean isZoomingIn() {

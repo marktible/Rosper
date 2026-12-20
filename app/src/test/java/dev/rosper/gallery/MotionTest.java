@@ -447,10 +447,10 @@ public class MotionTest {
   public void lookaheadViewportExtendsAheadInScrollDirection() {
     float[] down = Viewer.computeLookaheadViewport(0f, 0.40f, 1f, 0.44f, 0f, 1f, 1272, 61826);
     assertEquals(0.40f, down[1], 1e-6f);
-    assertEquals(0.51f, down[3], 1e-6f);
+    assertEquals(0.58f, down[3], 1e-6f);
 
     float[] up = Viewer.computeLookaheadViewport(0f, 0.40f, 1f, 0.44f, 0f, -1f, 1272, 61826);
-    assertEquals(0.33f, up[1], 1e-6f);
+    assertEquals(0.26f, up[1], 1e-6f);
     assertEquals(0.44f, up[3], 1e-6f);
 
     float[] normalDown = Viewer.computeLookaheadViewport(0.2f, 0.40f, 0.8f, 0.50f, 0f, 1f, 4000, 3000);
@@ -459,5 +459,89 @@ public class MotionTest {
 
     float[] idle = Viewer.computeLookaheadViewport(0f, 0.40f, 1f, 0.44f, 0f, 0f, 1272, 61826);
     assertTrue(idle[1] < 0.40f && idle[3] > 0.44f);
+  }
+
+  @Test
+  public void motionPhotoCandidateAndXmpDetection() {
+    assertTrue(Viewer.isJpegCandidateForMotion(false, false, "image/jpeg", "IMG_001.jpg"));
+    assertTrue(Viewer.isJpegCandidateForMotion(false, false, "image/JPEG", "IMG_001.heic"));
+    assertTrue(Viewer.isJpegCandidateForMotion(false, false, "", "IMG_001.JPEG"));
+    assertFalse(Viewer.isJpegCandidateForMotion(true, false, "image/jpeg", "clip.mp4"));
+    assertFalse(Viewer.isJpegCandidateForMotion(false, true, "image/jpeg", "IMG_001.jxl"));
+    assertFalse(Viewer.isJpegCandidateForMotion(false, false, "image/png", "IMG_001.png"));
+    assertFalse(Viewer.isJpegCandidateForMotion(false, false, "image/webp", "IMG_001.webp"));
+
+    assertFalse(Viewer.hasMotionPhotoXmp(null));
+    assertFalse(Viewer.hasMotionPhotoXmp(new byte[0]));
+    assertFalse(
+        Viewer.hasMotionPhotoXmp(
+            "<x:xmpmeta><rdf:Description GCamera:MotionPhoto=\"0\"/></x:xmpmeta>"
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+    assertTrue(
+        Viewer.hasMotionPhotoXmp(
+            "<x:xmpmeta><rdf:Description GCamera:MotionPhoto=\"1\"/></x:xmpmeta>"
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+    assertTrue(
+        Viewer.hasMotionPhotoXmp(
+            "<x:xmpmeta><rdf:Description GCamera:MicroVideo='1'/></x:xmpmeta>"
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+    assertTrue(
+        Viewer.hasMotionPhotoXmp(
+            "<GCamera:MotionPhoto>1</GCamera:MotionPhoto>"
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+    assertTrue(
+        Viewer.hasMotionPhotoXmp(
+            "<GCamera:MicroVideo>1</GCamera:MicroVideo>"
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+    assertTrue(
+        Viewer.hasMotionPhotoXmp(
+            "<Item>MotionPhoto</Item>".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+  }
+
+  @Test
+  public void motionButtonHoldAndPageFadeRules() {
+    // Hold only when swiping from a visible Live Photo to an unprobed JPEG outside Trash/opening.
+    assertTrue(Viewer.shouldHoldMotionButtonDuringProbe(true, false, false, true, null, false));
+    assertFalse(
+        Viewer.shouldHoldMotionButtonDuringProbe(true, false, false, true, Boolean.FALSE, false));
+    assertFalse(
+        Viewer.shouldHoldMotionButtonDuringProbe(true, false, false, true, Boolean.TRUE, false));
+    assertFalse(Viewer.shouldHoldMotionButtonDuringProbe(true, false, false, true, null, true));
+    assertFalse(Viewer.shouldHoldMotionButtonDuringProbe(true, false, false, false, null, false));
+    assertFalse(Viewer.shouldHoldMotionButtonDuringProbe(false, false, false, true, null, false));
+    assertFalse(Viewer.shouldHoldMotionButtonDuringProbe(true, true, false, true, null, false));
+    assertFalse(Viewer.shouldHoldMotionButtonDuringProbe(true, false, true, true, null, false));
+
+    // Page-fade stays visible for Live Photo -> Live Photo or unprobed JPEG; fades for known
+    // non-live JPEG, PNG/JXL, or video.
+    assertFalse(Viewer.shouldFadeMotionOnPage(true, false, false, true, false, Boolean.TRUE));
+    assertFalse(Viewer.shouldFadeMotionOnPage(true, false, false, false, true, Boolean.TRUE));
+    assertFalse(Viewer.shouldFadeMotionOnPage(true, false, false, false, true, null));
+    assertTrue(Viewer.shouldFadeMotionOnPage(true, false, false, false, true, Boolean.FALSE));
+    assertTrue(Viewer.shouldFadeMotionOnPage(true, false, false, false, false, Boolean.FALSE));
+    assertTrue(Viewer.shouldFadeMotionOnPage(true, false, true, false, false, Boolean.FALSE));
+    assertFalse(Viewer.shouldFadeMotionOnPage(false, false, true, false, false, Boolean.FALSE));
+    assertFalse(Viewer.shouldFadeMotionOnPage(true, true, true, false, false, Boolean.FALSE));
+  }
+
+  @Test
+  public void motionPillTransitionDurationAndScalePulse() {
+    assertEquals(0, Viewer.motionPillTransitionDuration(190, false, true, 0f, 1f));
+    assertEquals(0, Viewer.motionPillTransitionDuration(0, true, true, 0f, 1f));
+    assertEquals(0, Viewer.motionPillTransitionDuration(190, true, false, 1f, 1f));
+    assertEquals(190, Viewer.motionPillTransitionDuration(190, true, true, 0f, 1f));
+    // Mid-reversal keeps duration proportional to remaining distance with a 90ms floor.
+    int half = Viewer.motionPillTransitionDuration(190, true, true, 0.5f, 0f);
+    assertEquals(95, half);
+    int tiny = Viewer.motionPillTransitionDuration(190, true, true, 0.1f, 0f);
+    assertEquals(90, tiny);
+    // Re-settling from an interrupted fraction even if stateChanged is false still animates.
+    assertTrue(Viewer.motionPillTransitionDuration(190, true, false, 0.6f, 0f) >= 90);
+
+    assertEquals(1f, Viewer.motionPillScalePulse(0f), 1e-6f);
+    assertEquals(0.95f, Viewer.motionPillScalePulse(0.5f), 1e-6f);
+    assertEquals(1f, Viewer.motionPillScalePulse(1f), 1e-6f);
+    assertEquals(1f, Viewer.motionPillScalePulse(-0.5f), 1e-6f);
+    assertEquals(1f, Viewer.motionPillScalePulse(1.5f), 1e-6f);
   }
 }

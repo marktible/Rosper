@@ -95,6 +95,8 @@ final class Viewer {
               return size() > 64;
             }
           });
+  private final Set<Library.Item> pendingMotionProbes =
+      Collections.synchronizedSet(new HashSet<>());
   private final android.util.LruCache<Library.Item, CachedEntry> nearby =
       new android.util.LruCache<>(
           (int) Math.min(96L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 6)) {
@@ -115,6 +117,12 @@ final class Viewer {
   private boolean detailScheduled, detailScheduledUrgent, detailInFlight, detailDirty, detailUrgent;
   private float lastViewportCenterX = 0.5f, lastViewportCenterY = 0.5f;
   private float viewportScrollDirX, viewportScrollDirY;
+  private Bitmap warmedDetailBitmap;
+  private RectF warmedDetailBounds;
+  private boolean warmedDetailOpaque;
+  private float warmedDetailScale;
+  private int warmedDetailToken, warmedDecoderToken;
+  private volatile boolean viewerZoomed;
   private final Runnable loadDetail = this::loadDetail;
   private volatile Library.Item currentItem, leftItem, rightItem, left2Item, right2Item;
 
@@ -150,7 +158,9 @@ final class Viewer {
       scrubbingVideo,
       closingVideoPixelCopy,
       playbackAnimatingOut,
-      motionPillPlayingVisual;
+      motionPillPlayingVisual,
+      motionProbePending;
+  private float motionPillActiveFraction;
   private int motionIdleBgColor,
       motionIdleTextColor,
       motionIdleStrokeColor,
@@ -164,6 +174,7 @@ final class Viewer {
   private final Object backCancelToken = new Object();
   private final Object openFinishToken = new Object();
   private final Object chromeAnimToken = new Object();
+  private final Object actionChromeAnimToken = new Object();
   private final Object chromeToggleToken = new Object();
   private final Object playbackAnimToken = new Object();
   private final Object motionPillAnimToken = new Object();
@@ -176,8 +187,8 @@ final class Viewer {
   private android.app.Dialog activeDialog;
   private ProgressBar activeSpinner;
   private ValueAnimator backCancelAnim;
-  private ValueAnimator chromeAnim, chromeToggleAnim, playbackAnim, motionPillAnim;
-  private ViewTreeObserver.OnPreDrawListener bottomFlipListener;
+  private ValueAnimator chromeAnim, actionChromeAnim, chromeToggleAnim, playbackAnim, motionPillAnim;
+  private ViewTreeObserver.OnPreDrawListener actionFlipListener;
   private int pendingStepDirection;
   private int pagingDir;
   private float lastPagingProgress;
@@ -193,12 +204,16 @@ final class Viewer {
       pagingHidingEdit,
       pagingHidingMotion,
       pagingHidingAnim;
-  private final View[] chromeFlipViews = new View[8];
-  private final float[] chromeFlipDx = new float[8];
-  private int chromeFlipCount;
-  private final View[] chromeInViews = new View[8];
-  private final float[] chromeInScale = new float[8];
-  private final float[] chromeInTy = new float[8];
+  private final View[] actionFlipViews = new View[8];
+  private final float[] actionFlipDx = new float[8];
+  private int actionFlipCount;
+  private final View[] actionInViews = new View[4];
+  private final float[] actionInStartAlpha = new float[4];
+  private final float[] actionInStartScale = new float[4];
+  private int actionInCount;
+  private final View[] chromeInViews = new View[4];
+  private final float[] chromeInScale = new float[4];
+  private final float[] chromeInTy = new float[4];
   private int chromeInCount;
   private boolean chromeAnimHeaderLive, chromeAnimHeaderCross, chromeAnimFavPulse;
   private boolean chromeAnimNameChanged, chromeAnimCaptionChanged;
@@ -396,7 +411,21 @@ final class Viewer {
     image.onViewportChanged =
         () -> {
           swipe.refreshDismissOutline();
+          viewerZoomed = image.isZoomed();
           if (image.isZoomed() && !image.isZoomingOutToBase()) {
+            if (warmedDetailBitmap != null
+                && !warmedDetailBitmap.isRecycled()
+                && warmedDetailBounds != null
+                && warmedDetailToken == generation) {
+              image.detail(
+                  warmedDetailBitmap,
+                  warmedDetailBounds,
+                  warmedDetailOpaque,
+                  warmedDetailScale,
+                  false);
+              warmedDetailBitmap = null;
+              warmedDetailBounds = null;
+            }
             RectF vis = image.viewport();
             if (vis != null) {
               float cx = vis.centerX(), cy = vis.centerY();
@@ -576,6 +605,82 @@ final class Viewer {
     return animToggleButton;
   }
 
+  static boolean isJpegCandidateForMotion(
+      boolean isVideo, boolean isJxl, String mime, String name) {
+    if (isVideo || isJxl) return false;
+    if ("image/jpeg".equalsIgnoreCase(mime)) return true;
+    return name != null && name.toLowerCase(Locale.ROOT).matches(".*\\.jpe?g");
+  }
+
+  static boolean hasMotionPhotoXmp(byte[] xml) {
+    if (xml == null || xml.length == 0) return false;
+    String xmp = new String(xml, StandardCharsets.UTF_8);
+    return xmp.matches("(?s).*(?:MotionPhoto|MicroVideo)=[\"']1[\"'].*")
+        || xmp.contains(">MotionPhoto<")
+        || xmp.contains(":MotionPhoto>1<")
+        || xmp.contains(":MicroVideo>1<");
+  }
+
+  static boolean shouldHoldMotionButtonDuringProbe(
+      boolean prevMotionVisible,
+      boolean isTrash,
+      boolean isOpening,
+      boolean isJpegCandidate,
+      Boolean knownMotion,
+      boolean hasPairedMotion) {
+    return !isTrash
+        && !isOpening
+        && prevMotionVisible
+        && !hasPairedMotion
+        && isJpegCandidate
+        && knownMotion == null;
+  }
+
+  static boolean shouldFadeMotionOnPage(
+      boolean motionVisible,
+      boolean isTrash,
+      boolean nextIsVideo,
+      boolean nextHasPairedMotion,
+      boolean nextIsJpegCandidate,
+      Boolean nextKnownMotion) {
+    return motionVisible
+        && !isTrash
+        && (nextIsVideo
+            || (!nextHasPairedMotion
+                && (!nextIsJpegCandidate || Boolean.FALSE.equals(nextKnownMotion))));
+  }
+
+  static int motionPillTransitionDuration(
+      int baseDurationMs,
+      boolean animate,
+      boolean stateChanged,
+      float fromFraction,
+      float toFraction) {
+    if (!animate || baseDurationMs <= 0) return 0;
+    float delta = Math.abs(toFraction - fromFraction);
+    if (!stateChanged && delta <= 0.01f) return 0;
+    return Math.max(Math.min(baseDurationMs, 90), Math.round(baseDurationMs * Math.max(0.35f, delta)));
+  }
+
+  static float motionPillScalePulse(float progress) {
+    float t = Math.max(0f, Math.min(1f, progress));
+    return 1f - 0.05f * (float) Math.sin(t * Math.PI);
+  }
+
+  private boolean canHaveEmbeddedMotion(Library.Item item) {
+    return item != null
+        && isJpegCandidateForMotion(item.video(), item.jxl(), item.mime(), item.name());
+  }
+
+  private Boolean knownMotionFor(Library.Item item, Library.Stack itemStack) {
+    if (item == null || item.video() || a.inTrash()) return Boolean.FALSE;
+    if (itemStack != null && itemStack.motion() != null) return Boolean.TRUE;
+    if (!canHaveEmbeddedMotion(item)) return Boolean.FALSE;
+    CachedEntry ce = nearby.get(item);
+    if (ce != null && ce.motionPhoto != null) return ce.motionPhoto;
+    return motionPhotoCache.get(item);
+  }
+
   private MaterialButton ensureMotionButton() {
     if (motionButton != null) return motionButton;
     motionActiveBgColor = a.color(R.color.primary);
@@ -594,6 +699,7 @@ final class Viewer {
             a,
             "Play live",
             () -> {
+              if (motionProbePending) return;
               if (motionPlaying) stopMotionPlayback();
               else
                 play(
@@ -613,6 +719,7 @@ final class Viewer {
     motionButton.setIconSize(a.dp(18));
     motionButton.setIconPadding(a.dp(6));
     motionButton.setIconGravity(MaterialButton.ICON_GRAVITY_TEXT_START);
+    motionButton.setStrokeWidth(Math.max(1, a.dp(1)));
     float maxTextW =
         Math.max(
             motionButton.getPaint().measureText("Play live"),
@@ -624,6 +731,7 @@ final class Viewer {
     lp.setMarginStart(dp4);
     lp.setMarginEnd(dp4);
     motionPillPlayingVisual = false;
+    motionPillActiveFraction = 0f;
     applyMotionPillColors(0f);
     int insertIndex = actions.indexOfChild(shareButton);
     actions.addView(motionButton, Math.max(0, insertIndex), lp);
@@ -644,16 +752,31 @@ final class Viewer {
   }
 
   private void applyMotionPillColors(float activeFraction) {
+    float clamped = Math.max(0f, Math.min(1f, activeFraction));
+    motionPillActiveFraction = clamped;
     if (motionButton == null) return;
-    int bg = lerpColor(motionIdleBgColor, motionActiveBgColor, activeFraction);
-    int fg = lerpColor(motionIdleTextColor, motionActiveTextColor, activeFraction);
-    int strokeAlpha = Math.round(Color.alpha(motionIdleStrokeColor) * (1f - activeFraction));
+    int bg = lerpColor(motionIdleBgColor, motionActiveBgColor, clamped);
+    int fg = lerpColor(motionIdleTextColor, motionActiveTextColor, clamped);
+    int strokeAlpha = Math.round(Color.alpha(motionIdleStrokeColor) * (1f - clamped));
     int stroke = (motionIdleStrokeColor & 0x00FFFFFF) | (strokeAlpha << 24);
     motionButton.setBackgroundTintList(ColorStateList.valueOf(bg));
     motionButton.setTextColor(fg);
     motionButton.setIconTint(ColorStateList.valueOf(fg));
     motionButton.setStrokeColor(ColorStateList.valueOf(stroke));
-    motionButton.setStrokeWidth(strokeAlpha > 2 ? Math.max(1, a.dp(1)) : 0);
+  }
+
+  private void resetMotionPillVisualIdle() {
+    cancelMotionPillAnim();
+    motionPillPlayingVisual = false;
+    if (motionButton != null) {
+      if (!"Play live".contentEquals(motionButton.getText())) {
+        motionButton.setText("Play live");
+      }
+      motionButton.setContentDescription("Play live");
+      motionButton.setTooltipText("Play live");
+      motionButton.setIconResource(R.drawable.ic_video_play);
+    }
+    applyMotionPillColors(0f);
   }
 
   private void cancelMotionPillAnim() {
@@ -673,20 +796,29 @@ final class Viewer {
   private void applyMotionPillState(boolean playing, boolean animate) {
     if (motionButton == null) return;
     String label = playing ? "Stop live" : "Play live";
-    motionButton.setText(label);
+    boolean changed = motionPillPlayingVisual != playing;
+    if (!label.contentEquals(motionButton.getText())) {
+      motionButton.setText(label);
+    }
     motionButton.setContentDescription(label);
     motionButton.setTooltipText(label);
-    motionButton.setIconResource(playing ? R.drawable.ic_video_pause : R.drawable.ic_video_play);
-    boolean changed = motionPillPlayingVisual != playing;
-    motionPillPlayingVisual = playing;
-    cancelMotionPillAnim();
-    int dur = animate && changed ? a.settings.duration(190) : 0;
-    if (dur == 0) {
-      applyMotionPillColors(playing ? 1f : 0f);
+    if (changed || motionButton.getIcon() == null) {
+      motionButton.setIconResource(playing ? R.drawable.ic_video_pause : R.drawable.ic_video_play);
+    }
+    if (!animate && !changed && motionPillAnim != null) {
       return;
     }
-    float from = playing ? 0f : 1f;
+    motionPillPlayingVisual = playing;
+    float from = motionPillActiveFraction;
     float to = playing ? 1f : 0f;
+    cancelMotionPillAnim();
+    int dur =
+        motionPillTransitionDuration(a.settings.duration(190), animate, changed, from, to);
+    if (dur == 0) {
+      applyMotionPillColors(to);
+      return;
+    }
+    detachFromActionInViews(motionButton);
     a.motionRefreshLock.acquire(motionPillAnimToken, view);
     ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
     anim.setDuration(dur);
@@ -696,7 +828,7 @@ final class Viewer {
           if (motionPillAnim != anim || motionButton == null) return;
           float f = (float) v.getAnimatedValue();
           applyMotionPillColors(from + (to - from) * f);
-          float pulse = 1f - 0.05f * (float) Math.sin(f * Math.PI);
+          float pulse = motionPillScalePulse(f);
           motionButton.setScaleX(pulse);
           motionButton.setScaleY(pulse);
           a.motionRefreshLock.pulse(motionPillAnimToken, view);
@@ -929,6 +1061,7 @@ final class Viewer {
   private void toggleChrome() {
     if (opening || closing || closed) return;
     cancelChromeAnim(true);
+    cancelActionChromeAnim(true);
     clearLivePagingChrome();
     cancelChromeToggleAnim();
     cancelPlaybackAnim(true);
@@ -1120,6 +1253,7 @@ final class Viewer {
       return;
     }
     cancelChromeAnim(false);
+    cancelActionChromeAnim(false);
     cancelPlaybackAnim(true);
     if (direction != pagingDir) {
       Library.Item neighbor = adjacentItem(direction);
@@ -1148,8 +1282,8 @@ final class Viewer {
       boolean nextInBurst =
           nextMemberIdx >= 0 && nextMemberIdx < stack.members().size() && stack.members().size() > 1;
       boolean nextIsBurst = nextInBurst;
+      Library.Stack nextStack = nextInBurst ? stack : a.neighbor(stack, direction);
       if (!nextInBurst) {
-        var nextStack = a.neighbor(stack, direction);
         nextIsBurst = nextStack != null && nextStack.members().size() > 1;
       }
       pagingLeavingBurst =
@@ -1157,7 +1291,13 @@ final class Viewer {
       // Edit button stays visible for both photos and videos (non-trash).
       pagingHidingEdit = false;
       pagingHidingMotion =
-          motionButton != null && motionButton.getVisibility() == View.VISIBLE && nextVideo;
+          shouldFadeMotionOnPage(
+              motionButton != null && motionButton.getVisibility() == View.VISIBLE,
+              a.inTrash(),
+              nextVideo,
+              nextStack != null && nextStack.motion() != null,
+              canHaveEmbeddedMotion(neighbor),
+              knownMotionFor(neighbor, nextStack));
       pagingHidingAnim =
           animToggleButton != null
               && animToggleButton.getVisibility() == View.VISIBLE
@@ -1287,11 +1427,6 @@ final class Viewer {
   }
 
   private void cancelChromeAnim(boolean resetTargets) {
-    if (bottomFlipListener != null) {
-      ViewTreeObserver vto = bottom.getViewTreeObserver();
-      if (vto.isAlive()) vto.removeOnPreDrawListener(bottomFlipListener);
-      bottomFlipListener = null;
-    }
     if (chromeAnim != null) {
       ValueAnimator anim = chromeAnim;
       chromeAnim = null;
@@ -1300,6 +1435,233 @@ final class Viewer {
     }
     a.motionRefreshLock.release(chromeAnimToken);
     if (resetTargets) resetChromeAnimTargets();
+  }
+
+  private void cancelActionChromeAnim(boolean resetTargets) {
+    if (actionFlipListener != null) {
+      ViewTreeObserver vto = actions.getViewTreeObserver();
+      if (vto.isAlive()) vto.removeOnPreDrawListener(actionFlipListener);
+      actionFlipListener = null;
+    }
+    if (actionChromeAnim != null) {
+      ValueAnimator anim = actionChromeAnim;
+      actionChromeAnim = null;
+      anim.removeAllListeners();
+      anim.cancel();
+    }
+    a.motionRefreshLock.release(actionChromeAnimToken);
+    if (resetTargets) resetActionChromeTargets();
+  }
+
+  private void resetActionChromeTargets() {
+    for (int i = 0; i < actionFlipCount; i++) {
+      View v = actionFlipViews[i];
+      if (v != null) v.setTranslationX(0f);
+      actionFlipViews[i] = null;
+    }
+    actionFlipCount = 0;
+    for (int i = 0; i < actionInCount; i++) {
+      View v = actionInViews[i];
+      if (v != null) {
+        v.setAlpha(1f);
+        if (v != motionButton || motionPillAnim == null) {
+          v.setScaleX(1f);
+          v.setScaleY(1f);
+        }
+      }
+      actionInViews[i] = null;
+    }
+    actionInCount = 0;
+  }
+
+  private void detachFromActionInViews(View target) {
+    if (target == null) return;
+    int kept = 0;
+    for (int i = 0; i < actionInCount; i++) {
+      View v = actionInViews[i];
+      if (v == target) continue;
+      actionInViews[kept] = v;
+      actionInStartAlpha[kept] = actionInStartAlpha[i];
+      actionInStartScale[kept] = actionInStartScale[i];
+      kept++;
+    }
+    for (int i = kept; i < actionInCount; i++) actionInViews[i] = null;
+    actionInCount = kept;
+  }
+
+  private void applyActionChromeFrame(float t) {
+    float inv = 1f - t;
+    for (int i = 0; i < actionFlipCount; i++) {
+      View v = actionFlipViews[i];
+      if (v != null) v.setTranslationX(actionFlipDx[i] * inv);
+    }
+    for (int i = 0; i < actionInCount; i++) {
+      View v = actionInViews[i];
+      if (v == null) continue;
+      float a0 = actionInStartAlpha[i];
+      v.setAlpha(a0 + (1f - a0) * t);
+      if (v != motionButton || motionPillAnim == null) {
+        float s0 = actionInStartScale[i];
+        float s = s0 + (1f - s0) * t;
+        v.setScaleX(s);
+        v.setScaleY(s);
+      }
+    }
+  }
+
+  private void startActionChromeAnim() {
+    int dur = a.settings.duration(200);
+    if (dur == 0) {
+      resetActionChromeTargets();
+      return;
+    }
+    applyActionChromeFrame(0f);
+    a.motionRefreshLock.acquire(actionChromeAnimToken, view);
+    ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
+    anim.setDuration(dur);
+    anim.setInterpolator(Motion.EMPHASIZED_DECELERATE);
+    anim.addUpdateListener(
+        v -> {
+          if (actionChromeAnim != anim) return;
+          applyActionChromeFrame((float) v.getAnimatedValue());
+          a.motionRefreshLock.pulse(actionChromeAnimToken, view);
+        });
+    anim.addListener(
+        new AnimatorListenerAdapter() {
+          @Override
+          public void onAnimationCancel(Animator animation) {
+            if (actionChromeAnim == anim) actionChromeAnim = null;
+            a.motionRefreshLock.release(actionChromeAnimToken);
+          }
+
+          @Override
+          public void onAnimationEnd(Animator animation) {
+            if (actionChromeAnim != anim) return;
+            actionChromeAnim = null;
+            a.motionRefreshLock.release(actionChromeAnimToken);
+            resetActionChromeTargets();
+          }
+        });
+    actionChromeAnim = anim;
+    anim.start();
+  }
+
+  private void startActionChromeAnimation(
+      View[] prevChildren,
+      boolean[] prevVisible,
+      float[] prevLeft,
+      float[] prevAlpha,
+      float[] prevScale,
+      int prevChildCount,
+      boolean hasActionLayout) {
+    if (a.settings.duration(1) == 0) return;
+    actionFlipCount = 0;
+    actionInCount = 0;
+    boolean anyActionVisibilityChanged = false;
+    for (int i = 0; i < prevChildCount; i++) {
+      View prev = prevChildren[i];
+      if (prev != null && prevVisible[i] && prev.getVisibility() != View.VISIBLE) {
+        anyActionVisibilityChanged = true;
+        break;
+      }
+    }
+    if (!anyActionVisibilityChanged) {
+      for (int i = 0; i < actions.getChildCount(); i++) {
+        View child = actions.getChildAt(i);
+        if (child.getVisibility() != View.VISIBLE) continue;
+        int idx = -1;
+        for (int j = 0; j < prevChildCount; j++) {
+          if (prevChildren[j] == child) {
+            idx = j;
+            break;
+          }
+        }
+        if (idx < 0 || !prevVisible[idx]) {
+          anyActionVisibilityChanged = true;
+          break;
+        }
+      }
+    }
+    boolean needFlipMeasure = false;
+    for (int i = 0; i < actions.getChildCount(); i++) {
+      View child = actions.getChildAt(i);
+      if (child.getVisibility() != View.VISIBLE) continue;
+      int idx = -1;
+      for (int j = 0; j < prevChildCount; j++) {
+        if (prevChildren[j] == child) {
+          idx = j;
+          break;
+        }
+      }
+      boolean newlyVisible = idx < 0 || !prevVisible[idx];
+      boolean partiallyRevealed = idx >= 0 && prevAlpha[idx] < 0.99f;
+      if (newlyVisible || partiallyRevealed) {
+        if (actionInCount < actionInViews.length) {
+          float startA = newlyVisible ? 0f : prevAlpha[idx];
+          float startS = newlyVisible ? 0.82f : prevScale[idx];
+          actionInViews[actionInCount] = child;
+          actionInStartAlpha[actionInCount] = startA;
+          actionInStartScale[actionInCount] = startS;
+          actionInCount++;
+          child.setAlpha(startA);
+          if (child != motionButton || motionPillAnim == null) {
+            child.setScaleX(startS);
+            child.setScaleY(startS);
+          }
+        }
+      }
+      if (!newlyVisible
+          && hasActionLayout
+          && anyActionVisibilityChanged
+          && actionFlipCount < actionFlipViews.length) {
+        actionFlipViews[actionFlipCount] = child;
+        actionFlipDx[actionFlipCount] = prevLeft[idx];
+        actionFlipCount++;
+        needFlipMeasure = true;
+      }
+    }
+    if (actionInCount == 0 && !needFlipMeasure) return;
+    if (needFlipMeasure) {
+      actionFlipListener =
+          new ViewTreeObserver.OnPreDrawListener() {
+            @Override
+            public boolean onPreDraw() {
+              if (actionFlipListener == this) {
+                ViewTreeObserver vto = actions.getViewTreeObserver();
+                if (vto.isAlive()) vto.removeOnPreDrawListener(this);
+                actionFlipListener = null;
+              }
+              if (closed || closing) {
+                resetActionChromeTargets();
+                return true;
+              }
+              int kept = 0;
+              for (int i = 0; i < actionFlipCount; i++) {
+                View v = actionFlipViews[i];
+                if (v == null || v.getVisibility() != View.VISIBLE) continue;
+                float dx = actionFlipDx[i] - v.getLeft();
+                if (Math.abs(dx) >= 0.5f) {
+                  actionFlipViews[kept] = v;
+                  actionFlipDx[kept] = dx;
+                  v.setTranslationX(dx);
+                  kept++;
+                }
+              }
+              for (int i = kept; i < actionFlipCount; i++) actionFlipViews[i] = null;
+              actionFlipCount = kept;
+              if (actionInCount > 0 || actionFlipCount > 0) {
+                startActionChromeAnim();
+              } else {
+                resetActionChromeTargets();
+              }
+              return true;
+            }
+          };
+      actions.getViewTreeObserver().addOnPreDrawListener(actionFlipListener);
+      actions.invalidate();
+    } else {
+      startActionChromeAnim();
+    }
   }
 
   private void resetChromeAnimTargets() {
@@ -1317,12 +1679,6 @@ final class Viewer {
     name.setTranslationX(0f);
     caption.setAlpha(1f);
     caption.setTranslationX(0f);
-    for (int i = 0; i < chromeFlipCount; i++) {
-      View v = chromeFlipViews[i];
-      if (v != null) v.setTranslationX(0f);
-      chromeFlipViews[i] = null;
-    }
-    chromeFlipCount = 0;
     for (int i = 0; i < chromeInCount; i++) {
       View v = chromeInViews[i];
       if (v != null) {
@@ -1393,10 +1749,6 @@ final class Viewer {
       favoriteButton.setScaleX(fs);
       favoriteButton.setScaleY(fs);
     }
-    for (int i = 0; i < chromeFlipCount; i++) {
-      View v = chromeFlipViews[i];
-      if (v != null) v.setTranslationX(chromeFlipDx[i] * inv);
-    }
     for (int i = 0; i < chromeInCount; i++) {
       View v = chromeInViews[i];
       if (v == null) continue;
@@ -1433,6 +1785,8 @@ final class Viewer {
       View[] prevChildren,
       boolean[] prevVisible,
       float[] prevLeft,
+      float[] prevAlpha,
+      float[] prevScale,
       int prevChildCount,
       boolean hasActionLayout) {
     if (!eligible || a.settings.duration(1) == 0) return;
@@ -1443,7 +1797,6 @@ final class Viewer {
     chromeAnimCaptionChanged = captionChanged;
     chromeAnimCrossStartAlpha = 1f;
     chromeAnimCrossStartTx = 0f;
-    chromeFlipCount = 0;
     chromeInCount = 0;
     if (nameChanged || captionChanged) {
       if (matchedLive) {
@@ -1482,108 +1835,24 @@ final class Viewer {
     if (!wasBurstVisible && burst != null && burst.view.getVisibility() == View.VISIBLE) {
       addChromeIn(burst.view, 1f, dp10);
     }
-    boolean anyActionVisibilityChanged = false;
-    for (int i = 0; i < prevChildCount; i++) {
-      View prev = prevChildren[i];
-      if (prev != null && prevVisible[i] && prev.getVisibility() != View.VISIBLE) {
-        anyActionVisibilityChanged = true;
-        break;
-      }
-    }
-    if (!anyActionVisibilityChanged) {
-      for (int i = 0; i < actions.getChildCount(); i++) {
-        View child = actions.getChildAt(i);
-        if (child.getVisibility() != View.VISIBLE) continue;
-        int idx = -1;
-        for (int j = 0; j < prevChildCount; j++) {
-          if (prevChildren[j] == child) {
-            idx = j;
-            break;
-          }
-        }
-        if (idx < 0 || !prevVisible[idx]) {
-          anyActionVisibilityChanged = true;
-          break;
-        }
-      }
-    }
-    boolean needFlipMeasure = false;
-    for (int i = 0; i < actions.getChildCount(); i++) {
-      View child = actions.getChildAt(i);
-      if (child.getVisibility() != View.VISIBLE) continue;
-      int idx = -1;
-      for (int j = 0; j < prevChildCount; j++) {
-        if (prevChildren[j] == child) {
-          idx = j;
-          break;
-        }
-      }
-      if (idx < 0 || !prevVisible[idx]) {
-        addChromeIn(child, 0.82f, 0f);
-      } else if (hasActionLayout
-          && anyActionVisibilityChanged
-          && chromeFlipCount < chromeFlipViews.length) {
-        chromeFlipViews[chromeFlipCount] = child;
-        chromeFlipDx[chromeFlipCount] = prevLeft[idx];
-        chromeFlipCount++;
-        needFlipMeasure = true;
-      }
-    }
+    startActionChromeAnimation(
+        prevChildren,
+        prevVisible,
+        prevLeft,
+        prevAlpha,
+        prevScale,
+        prevChildCount,
+        hasActionLayout);
     if (!a.inTrash() && !liveFavSwapped && oldFav != a.isFavorite(item())) {
       chromeAnimFavPulse = true;
     }
     if (!chromeAnimHeaderLive
         && !chromeAnimHeaderCross
         && !chromeAnimFavPulse
-        && chromeInCount == 0
-        && !needFlipMeasure) {
+        && chromeInCount == 0) {
       return;
     }
-    if (needFlipMeasure) {
-      bottomFlipListener =
-          new ViewTreeObserver.OnPreDrawListener() {
-            @Override
-            public boolean onPreDraw() {
-              if (bottomFlipListener == this) {
-                ViewTreeObserver vto = bottom.getViewTreeObserver();
-                if (vto.isAlive()) vto.removeOnPreDrawListener(this);
-                bottomFlipListener = null;
-              }
-              if (closed || closing) {
-                resetChromeAnimTargets();
-                return true;
-              }
-              int kept = 0;
-              for (int i = 0; i < chromeFlipCount; i++) {
-                View v = chromeFlipViews[i];
-                if (v == null || v.getVisibility() != View.VISIBLE) continue;
-                float dx = chromeFlipDx[i] - v.getLeft();
-                if (Math.abs(dx) >= 0.5f) {
-                  chromeFlipViews[kept] = v;
-                  chromeFlipDx[kept] = dx;
-                  v.setTranslationX(dx);
-                  kept++;
-                }
-              }
-              for (int i = kept; i < chromeFlipCount; i++) chromeFlipViews[i] = null;
-              chromeFlipCount = kept;
-              if (chromeAnimHeaderLive
-                  || chromeAnimHeaderCross
-                  || chromeAnimFavPulse
-                  || chromeInCount > 0
-                  || chromeFlipCount > 0) {
-                startChromeAnim();
-              } else {
-                resetChromeAnimTargets();
-              }
-              return true;
-            }
-          };
-      bottom.getViewTreeObserver().addOnPreDrawListener(bottomFlipListener);
-      bottom.invalidate();
-    } else {
-      startChromeAnim();
-    }
+    startChromeAnim();
   }
 
   private void startChromeAnim() {
@@ -1636,33 +1905,19 @@ final class Viewer {
     View[] prevChildren = new View[n];
     boolean[] prevVisible = new boolean[n];
     float[] prevLeft = new float[n];
+    float[] prevAlpha = new float[n];
+    float[] prevScale = new float[n];
     for (int i = 0; i < n; i++) {
       View c = actions.getChildAt(i);
       prevChildren[i] = c;
       prevVisible[i] = c.getVisibility() == View.VISIBLE;
       prevLeft[i] = c.getLeft() + c.getTranslationX();
+      prevAlpha[i] = c.getAlpha();
+      prevScale[i] = c.getScaleX();
     }
-    cancelChromeAnim(true);
+    cancelActionChromeAnim(false);
     controls();
-    startCommitChromeAnimation(
-        true,
-        0,
-        false,
-        0f,
-        0,
-        false,
-        "",
-        "",
-        false,
-        false,
-        a.inTrash() ? false : a.isFavorite(item()),
-        true,
-        true,
-        prevChildren,
-        prevVisible,
-        prevLeft,
-        n,
-        true);
+    startActionChromeAnimation(prevChildren, prevVisible, prevLeft, prevAlpha, prevScale, n, true);
   }
 
   private final class HeaderGhostView extends View {
@@ -1790,6 +2045,7 @@ final class Viewer {
       dismissing = active;
       if (dismissing) {
         cancelChromeAnim(true);
+        cancelActionChromeAnim(true);
         cancelChromeToggleAnim();
         cancelPlaybackAnim(true);
         clearLivePagingChrome();
@@ -1841,7 +2097,7 @@ final class Viewer {
       pendingRawCaption = false;
       if (!a.inTrash()) caption.setText(a.getString(R.string.embedded_raw_preview));
     }
-    if (isAnimatedImage() || embedded) controls();
+    if (isAnimatedImage() || embedded) animateAsyncControlsUpdate();
     int token = generation;
     boolean probe = pendingMotionProbe;
     CachedEntry entry = pendingMotionEntry;
@@ -1871,6 +2127,7 @@ final class Viewer {
     if (!backPreviewing) {
       backPreviewing = true;
       cancelChromeAnim(true);
+      cancelActionChromeAnim(true);
       cancelChromeToggleAnim();
       cancelPlaybackAnim(true);
       clearLivePagingChrome();
@@ -2508,6 +2765,7 @@ final class Viewer {
     main.removeCallbacks(loadDetail);
     cancelPendingFrame();
     cancelChromeAnim(true);
+    cancelActionChromeAnim(true);
     cancelChromeToggleAnim();
     cancelPlaybackAnim(true);
     cancelMotionPillAnim();
@@ -2605,11 +2863,25 @@ final class Viewer {
     return n >= 0 && n < stack.members().size() ? stack.members().get(n) : null;
   }
 
+  private Library.Stack adjacentStack(int delta) {
+    int n = member + delta;
+    if (n >= 0 && n < stack.members().size()) return stack;
+    return a.neighbor(stack, delta);
+  }
+
   private void warmNeighbors() {
     warm(rightItem);
     warm(leftItem);
-    if (right2Item != null) warm(right2Item);
-    if (left2Item != null) warm(left2Item);
+    probeNeighborMotion(rightItem, adjacentStack(1));
+    probeNeighborMotion(leftItem, adjacentStack(-1));
+    if (right2Item != null) {
+      warm(right2Item);
+      probeNeighborMotion(right2Item, stack);
+    }
+    if (left2Item != null) {
+      warm(left2Item);
+      probeNeighborMotion(left2Item, stack);
+    }
   }
 
   private boolean isNearbyOrCurrent(Library.Item candidate) {
@@ -3019,6 +3291,7 @@ final class Viewer {
     detailDirty = false;
     main.removeCallbacks(loadDetail);
     cancelChromeAnim(true);
+    cancelActionChromeAnim(true);
     cancelChromeToggleAnim();
     cancelPlaybackAnim(true);
     cancelMotionPillAnim();
@@ -3362,7 +3635,7 @@ final class Viewer {
     boolean extremeWide = sw > 0 && sh > 0 && sw >= sh * 3;
     float l = visLeft, t = visTop, r = visRight, b = visBottom;
     if (Math.abs(scrollDirY) > 1e-4f) {
-      float aheadY = extremeTall ? vh * 1.75f : vh;
+      float aheadY = extremeTall ? vh * 3.5f : vh;
       if (scrollDirY > 0f) b = Math.min(1f, visBottom + aheadY);
       else t = Math.max(0f, visTop - aheadY);
     } else if (extremeTall) {
@@ -3370,7 +3643,7 @@ final class Viewer {
       b = Math.min(1f, visBottom + vh * 0.45f);
     }
     if (Math.abs(scrollDirX) > 1e-4f) {
-      float aheadX = extremeWide ? vw * 1.75f : vw;
+      float aheadX = extremeWide ? vw * 3.5f : vw;
       if (scrollDirX > 0f) r = Math.min(1f, visRight + aheadX);
       else l = Math.max(0f, visLeft - aheadX);
     } else if (extremeWide) {
@@ -3500,8 +3773,10 @@ final class Viewer {
 
     int addW = Math.max(0, targetW - visW);
     int addH = Math.max(0, targetH - visH);
-    float biasRight = Math.abs(scrollDirX) > 1e-4f ? (scrollDirX > 0f ? 0.72f : 0.28f) : 0.5f;
-    float biasDown = Math.abs(scrollDirY) > 1e-4f ? (scrollDirY > 0f ? 0.72f : 0.28f) : 0.5f;
+    float leadFrac = (extremeTall || extremeWide) ? 0.84f : 0.72f;
+    float trailFrac = 1f - leadFrac;
+    float biasRight = Math.abs(scrollDirX) > 1e-4f ? (scrollDirX > 0f ? leadFrac : trailFrac) : 0.5f;
+    float biasDown = Math.abs(scrollDirY) > 1e-4f ? (scrollDirY > 0f ? leadFrac : trailFrac) : 0.5f;
     int padR = Math.round(addW * biasRight);
     int padL = addW - padR;
     int padB = Math.round(addH * biasDown);
@@ -3658,13 +3933,14 @@ final class Viewer {
     }
     boolean visibleFirst = forTargetZoom || !image.detailCovers(normalized, scale);
     if (!visibleFirst) {
-      // Visible screen is already sharp — proactively fetch the next uncovered strip ahead.
+      // Visible screen is already sharp — proactively fetch up to 4 uncovered strips ahead.
       float vw = Math.max(1e-4f, normalized.width());
       float vh = Math.max(1e-4f, normalized.height());
       RectF probe = null;
       if (sh >= sw * 3) {
         float dirY = Math.abs(viewportScrollDirY) > 1e-4f ? Math.signum(viewportScrollDirY) : 1f;
-        for (float step : new float[] {0.85f * dirY, 1.70f * dirY, -0.85f * dirY}) {
+        for (float step :
+            new float[] {0.85f * dirY, 1.70f * dirY, 2.55f * dirY, 3.40f * dirY, -0.85f * dirY}) {
           float nt = Math.max(0f, Math.min(1f - vh, normalized.top + step * vh));
           RectF cand = new RectF(normalized.left, nt, normalized.right, nt + vh);
           if (!cand.equals(normalized) && !image.detailCovers(cand, scale)) {
@@ -3674,7 +3950,8 @@ final class Viewer {
         }
       } else if (sw >= sh * 3) {
         float dirX = Math.abs(viewportScrollDirX) > 1e-4f ? Math.signum(viewportScrollDirX) : 1f;
-        for (float step : new float[] {0.85f * dirX, 1.70f * dirX, -0.85f * dirX}) {
+        for (float step :
+            new float[] {0.85f * dirX, 1.70f * dirX, 2.55f * dirX, 3.40f * dirX, -0.85f * dirX}) {
           float nl = Math.max(0f, Math.min(1f - vw, normalized.left + step * vw));
           RectF cand = new RectF(nl, normalized.top, nl + vw, normalized.bottom);
           if (!cand.equals(normalized) && !image.detailCovers(cand, scale)) {
@@ -3689,7 +3966,13 @@ final class Viewer {
       }
       normalized = probe;
     }
-    boolean tightMargin = visibleFirst || (pinching && !forTargetZoom);
+    boolean tightMargin = (selected.jxl() && visibleFirst) || (pinching && !forTargetZoom);
+    if (visibleFirst && !forTargetZoom && !tightMargin && image.isFlinging()) {
+      RectF leadVis = new RectF();
+      if (image.flingLeadViewport(0.10f, leadVis)) {
+        normalized = leadVis;
+      }
+    }
     Rect area =
         computeDetailRegion(
             normalized,
@@ -3833,10 +4116,10 @@ final class Viewer {
                     RectF curVis = image.viewport();
                     boolean nearViewport =
                         curVis != null
-                            && finalDrawn.right >= curVis.left - curVis.width() * 2.5f
-                            && finalDrawn.left <= curVis.right + curVis.width() * 2.5f
-                            && finalDrawn.bottom >= curVis.top - curVis.height() * 2.5f
-                            && finalDrawn.top <= curVis.bottom + curVis.height() * 2.5f;
+                            && finalDrawn.right >= curVis.left - curVis.width() * 4.5f
+                            && finalDrawn.left <= curVis.right + curVis.width() * 4.5f
+                            && finalDrawn.bottom >= curVis.top - curVis.height() * 4.5f
+                            && finalDrawn.top <= curVis.bottom + curVis.height() * 4.5f;
                     if ((finalForTargetZoom && image.isZoomingIn())
                         || (ratio <= 1.8f && nearViewport)) {
                       image.detail(finalDetail, finalDrawn, finalOpaque, reqScale, capped);
@@ -3961,14 +4244,30 @@ final class Viewer {
   private void warmDetailDecoder(Library.Item target, int token, int sw, int sh) {
     if (closed
         || closing
-        || opening
         || target == null
         || target.video()
         || (long) sw * sh < WARM_DETAIL_MIN_PIXELS
+        || warmedDecoderToken == token
         || detailExecutor.isShutdown()) {
       return;
     }
+    warmedDecoderToken = token;
     var active = session;
+    JSONObject infoSnap = info;
+    boolean extremeAspect = Images.isExtremeAspect(sw, sh);
+    boolean canWarmCenterJxl =
+        target.jxl()
+            && extremeAspect
+            && (active == null || active.channel < 0)
+            && (infoSnap == null
+                || (infoSnap.optInt("frames", 1) == 1
+                    && infoSnap.isNull("gainmap")
+                    && !infoSnap.optString("space").startsWith("BT2020")));
+    boolean jxlOpaque =
+        target.jxl()
+            && (infoSnap == null
+                || infoSnap.optJSONArray("channels") == null
+                || infoSnap.optJSONArray("channels").length() == 0);
     int lazyDisplay = currentDisplayMode(a.settings.hdrMode());
     var metrics = a.getResources().getDisplayMetrics();
     int lazyEdge =
@@ -3986,32 +4285,120 @@ final class Viewer {
             synchronized (regionLock) {
               ensureRegionDecoderLocked(target.uri(), sw, sh);
             }
+            if (extremeAspect && !viewerZoomed && !closed && !closing && token == generation) {
+              Rect centerArea = computeCenterWarmRegion(sw, sh, 3600);
+              if (!centerArea.isEmpty()) {
+                Bitmap center = decodeRegionFast(target.uri(), centerArea, 1, sw, sh);
+                if (center != null && !closed && !closing && token == generation) {
+                  Images.applyHdrCap(center, a.settings.hdrMode(), a.settings.hdrHeadroomCap());
+                  center.prepareToDraw();
+                  RectF norm =
+                      new RectF(
+                          (float) centerArea.left / sw,
+                          (float) centerArea.top / sh,
+                          (float) centerArea.right / sw,
+                          (float) centerArea.bottom / sh);
+                  boolean opaque = !center.hasAlpha();
+                  postWarmedCenterTile(token, center, norm, opaque, 1f);
+                }
+              }
+            }
             return;
           }
-          if (active != null) {
-            active.warmDetail();
-            return;
-          }
+          Images.Session jxlSession = active;
           Images.Session opened = null;
           try {
-            opened = new Images.Session(a, target, lazyEdge, lazyDisplay);
-            if (closed || closing || token != generation) {
-              opened.close();
-              return;
+            if (jxlSession == null) {
+              opened = new Images.Session(a, target, lazyEdge, lazyDisplay);
+              if (closed || closing || token != generation) {
+                opened.close();
+                return;
+              }
+              jxlSession = opened;
             }
-            opened.warmDetail();
-            Images.Session ready = opened;
-            opened = null;
-            main.post(
-                () -> {
-                  if (!closed && !closing && token == generation && session == null) {
-                    session = ready;
-                  } else {
-                    closeSessionAsync(ready);
-                  }
-                });
+            jxlSession.warmDetail();
+            if (canWarmCenterJxl && !viewerZoomed && !closed && !closing && token == generation) {
+              Rect centerArea = computeCenterWarmRegion(sw, sh, 3072);
+              if (!centerArea.isEmpty()) {
+                Bitmap center =
+                    jxlSession.detail(centerArea, centerArea.width(), centerArea.height());
+                if (center != null && !closed && !closing && token == generation) {
+                  Images.applyHdrCap(center, a.settings.hdrMode(), a.settings.hdrHeadroomCap());
+                  center.prepareToDraw();
+                  RectF norm =
+                      new RectF(
+                          (float) centerArea.left / sw,
+                          (float) centerArea.top / sh,
+                          (float) centerArea.right / sw,
+                          (float) centerArea.bottom / sh);
+                  postWarmedCenterTile(token, center, norm, jxlOpaque, 1f);
+                }
+              }
+            }
+            if (opened != null) {
+              Images.Session ready = opened;
+              opened = null;
+              main.post(
+                  () -> {
+                    if (!closed && !closing && token == generation && session == null) {
+                      session = ready;
+                    } else {
+                      closeSessionAsync(ready);
+                    }
+                  });
+            }
           } catch (Exception | OutOfMemoryError ignored) {
             if (opened != null) opened.close();
+          }
+        });
+  }
+
+  private static Rect computeCenterWarmRegion(int sw, int sh, int maxStripSpan) {
+    if (sw <= 0 || sh <= 0) return new Rect();
+    if (sh >= sw * 3) {
+      int h = Math.min(sh, Math.min(MAX_DETAIL_EDGE, maxStripSpan));
+      int top = Math.max(0, (sh - h) / 2);
+      return new Rect(0, top, sw, Math.min(sh, top + h));
+    }
+    if (sw >= sh * 3) {
+      int w = Math.min(sw, Math.min(MAX_DETAIL_EDGE, maxStripSpan));
+      int left = Math.max(0, (sw - w) / 2);
+      return new Rect(left, 0, Math.min(sw, left + w), sh);
+    }
+    return new Rect();
+  }
+
+  private void postWarmedCenterTile(
+      int token, Bitmap bitmap, RectF bounds, boolean opaque, float scale) {
+    main.post(
+        () -> {
+          if (closed || closing || token != generation || bitmap.isRecycled()) return;
+          if (image.isZoomed() && !image.isZoomingOutToBase()) {
+            image.detail(bitmap, bounds, opaque, scale, false);
+            RectF curVis = image.viewport();
+            float curScale = Math.min(1f, image.sourceScale());
+            if (curVis != null && sourceWidth > 0 && sourceHeight > 0) {
+              if (!image.detailCovers(curVis, curScale)) {
+                detailUrgent = true;
+                detailDirty = true;
+                scheduleDetailLoad();
+              } else {
+                RectF ahead =
+                    computeLookaheadRect(
+                        curVis, viewportScrollDirX, viewportScrollDirY, sourceWidth, sourceHeight);
+                if (!image.detailCovers(ahead, curScale)) {
+                  detailUrgent = false;
+                  detailDirty = true;
+                  scheduleDetailLoad();
+                }
+              }
+            }
+          } else {
+            warmedDetailBitmap = bitmap;
+            warmedDetailBounds = bounds;
+            warmedDetailOpaque = opaque;
+            warmedDetailScale = scale;
+            warmedDetailToken = token;
           }
         });
   }
@@ -4058,41 +4445,100 @@ final class Viewer {
     }
   }
 
-  private void probeMotionPhoto(Library.Item item, int token, CachedEntry entry) {
+  private void probeNeighborMotion(Library.Item candidate, Library.Stack candidateStack) {
     if (closed
         || a.inTrash()
         || metadata.isShutdown()
-        || item.jxl()
-        || !(item.mime().equals("image/jpeg")
-            || item.name().toLowerCase(Locale.ROOT).matches(".*\\.jpe?g"))) return;
+        || candidate == null
+        || (candidateStack != null && candidateStack.motion() != null)
+        || !canHaveEmbeddedMotion(candidate)
+        || motionPhotoCache.containsKey(candidate)) return;
+    if (!pendingMotionProbes.add(candidate)) return;
+    metadata.execute(
+        () -> {
+          boolean resolved = false;
+          boolean live = false;
+          try {
+            if (closed || !isNearbyOrCurrent(candidate) || motionPhotoCache.containsKey(candidate))
+              return;
+            try (InputStream stream = a.getContentResolver().openInputStream(candidate.uri())) {
+              if (stream != null) {
+                byte[] xml = new ExifInterface(stream).getAttributeBytes(ExifInterface.TAG_XMP);
+                live = hasMotionPhotoXmp(xml);
+                motionPhotoCache.put(candidate, live);
+                CachedEntry ce = nearby.get(candidate);
+                if (ce != null) ce.motionPhoto = live;
+                resolved = true;
+              }
+            } catch (Exception ignored) {
+              motionPhotoCache.put(candidate, false);
+              CachedEntry ce = nearby.get(candidate);
+              if (ce != null) ce.motionPhoto = false;
+              resolved = true;
+            }
+          } finally {
+            pendingMotionProbes.remove(candidate);
+            if (resolved && !closed && candidate.equals(currentItem)) {
+              boolean detected = live;
+              main.post(() -> onMotionProbeResolved(candidate, detected));
+            }
+          }
+        });
+  }
+
+  private void onMotionProbeResolved(Library.Item probedItem, boolean live) {
+    if (closed || closing || currentItem == null || !probedItem.equals(currentItem)) return;
+    motionProbePending = false;
+    boolean wasVisible = motionButton != null && motionButton.getVisibility() == View.VISIBLE;
+    embedded = live;
+    boolean wantVisible = !a.inTrash() && !item().video() && (embedded || stack.motion() != null);
+    if (wantVisible == wasVisible) {
+      if (wantVisible) applyMotionPillState(motionPlaying, false);
+      return;
+    }
+    if (opening) return;
+    animateAsyncControlsUpdate();
+  }
+
+  private void probeMotionPhoto(Library.Item item, int token, CachedEntry entry) {
+    if (closed || a.inTrash() || metadata.isShutdown() || !canHaveEmbeddedMotion(item)) {
+      if (motionProbePending && token == generation && !closing) {
+        onMotionProbeResolved(item, false);
+      }
+      return;
+    }
+    Boolean already = motionPhotoCache.get(item);
+    if (already != null) {
+      onMotionProbeResolved(item, already);
+      return;
+    }
     metadata.execute(
         () -> {
           if (closed || token != generation) return;
-          try (InputStream stream = a.getContentResolver().openInputStream(item.uri())) {
-            if (stream != null) {
-              byte[] xml = new ExifInterface(stream).getAttributeBytes(ExifInterface.TAG_XMP);
-              boolean live = false;
-              if (xml != null) {
-                String xmp = new String(xml, StandardCharsets.UTF_8);
-                live =
-                    xmp.matches("(?s).*(?:MotionPhoto|MicroVideo)=[\"']1[\"'].*")
-                        || xmp.contains(">MotionPhoto<")
-                        || xmp.contains(":MotionPhoto>1<")
-                        || xmp.contains(":MicroVideo>1<");
+          boolean live = false;
+          try {
+            Boolean cached = motionPhotoCache.get(item);
+            if (cached != null) {
+              live = cached;
+            } else {
+              try (InputStream stream = a.getContentResolver().openInputStream(item.uri())) {
+                if (stream != null) {
+                  byte[] xml = new ExifInterface(stream).getAttributeBytes(ExifInterface.TAG_XMP);
+                  live = hasMotionPhotoXmp(xml);
+                }
               }
               motionPhotoCache.put(item, live);
               if (entry != null) entry.motionPhoto = live;
-              if (live) {
-                main.post(
-                    () -> {
-                      if (token == generation && !closing) {
-                        embedded = true;
-                        animateAsyncControlsUpdate();
-                      }
-                    });
-              }
             }
           } catch (Exception ignored) {
+            motionPhotoCache.put(item, false);
+            if (entry != null) entry.motionPhoto = false;
+          } finally {
+            boolean detected = live;
+            main.post(
+                () -> {
+                  if (token == generation) onMotionProbeResolved(item, detected);
+                });
           }
         });
   }
@@ -4135,17 +4581,23 @@ final class Viewer {
         hasShownItem && !a.inTrash() && currentItem != null && a.isFavorite(currentItem);
     boolean wasPlaybackVisible = playbackVisible();
     boolean wasBurstVisible = burst != null && burst.view.getVisibility() == View.VISIBLE;
+    boolean wasMotionVisible = motionButton != null && motionButton.getVisibility() == View.VISIBLE;
+    boolean wasMotionPlaying = motionPlaying;
     boolean hasActionLayout = actions.getWidth() > 0;
     int prevChildCount = Math.min(actions.getChildCount(), 8);
     View[] prevChildren = eligibleChromeAnim ? new View[prevChildCount] : null;
     boolean[] prevVisible = eligibleChromeAnim ? new boolean[prevChildCount] : null;
     float[] prevLeft = eligibleChromeAnim ? new float[prevChildCount] : null;
+    float[] prevAlpha = eligibleChromeAnim ? new float[prevChildCount] : null;
+    float[] prevScale = eligibleChromeAnim ? new float[prevChildCount] : null;
     if (eligibleChromeAnim) {
       for (int i = 0; i < prevChildCount; i++) {
         View c = actions.getChildAt(i);
         prevChildren[i] = c;
         prevVisible[i] = c.getVisibility() == View.VISIBLE;
         prevLeft[i] = c.getLeft() + c.getTranslationX();
+        prevAlpha[i] = c.getAlpha();
+        prevScale[i] = c.getScaleX();
       }
     }
     CachedEntry cachedEntry = item.video() ? null : nearby.get(item);
@@ -4169,11 +4621,26 @@ final class Viewer {
       }
     }
     cancelChromeAnim(true);
+    cancelActionChromeAnim(true);
     cancelChromeToggleAnim();
     cancelPlaybackAnim(true);
-    cancelMotionPillAnim();
+    if (!wasMotionPlaying) cancelMotionPillAnim();
     clearLivePagingChrome();
     reset(!item.video(), immediatePreview == null, item, nextLeft, nextRight, nextLeft2, nextRight2);
+    Boolean knownMotion = knownMotionFor(item, stack);
+    if (!item.video() && !a.inTrash() && stack.motion() == null) {
+      if (Boolean.TRUE.equals(knownMotion)) {
+        embedded = true;
+      } else if (shouldHoldMotionButtonDuringProbe(
+          wasMotionVisible,
+          a.inTrash(),
+          opening,
+          canHaveEmbeddedMotion(item),
+          knownMotion,
+          false)) {
+        motionProbePending = true;
+      }
+    }
     if (!item.video() && knownTrueDims != null) {
       image.sourceSize(knownTrueDims[0], knownTrueDims[1]);
     }
@@ -4188,7 +4655,12 @@ final class Viewer {
     name.setText(nextName);
     caption.setText(nextCaption);
     hasShownItem = true;
-    controls();
+    boolean animatePillReset =
+        eligibleChromeAnim
+            && wasMotionPlaying
+            && !item.video()
+            && (embedded || stack.motion() != null || motionProbePending);
+    controls(animatePillReset);
     if (item.video()) {
       if (opening) {
         pendingVideoPlay = true;
@@ -4214,6 +4686,8 @@ final class Viewer {
             prevChildren,
             prevVisible,
             prevLeft,
+            prevAlpha,
+            prevScale,
             prevChildCount,
             hasActionLayout);
       }
@@ -4236,8 +4710,25 @@ final class Viewer {
         prevChildren,
         prevVisible,
         prevLeft,
+        prevAlpha,
+        prevScale,
         prevChildCount,
         hasActionLayout);
+    boolean probeDispatched = false;
+    if (!a.inTrash()
+        && stack.motion() == null
+        && canHaveEmbeddedMotion(item)
+        && knownMotion == null) {
+      if (opening) {
+        pendingMotionProbe = true;
+        pendingMotionEntry = cachedEntry;
+        probeDispatched = true;
+      } else {
+        probeMotionPhoto(item, token, cachedEntry);
+        probeDispatched = true;
+      }
+    }
+    final boolean motionProbeDispatched = probeDispatched;
     pendingSeekMs = -1L;
     pendingPlayWhenReady = null;
     if (image.getParent() != stage) stage.addView(image, -1, -1);
@@ -4261,16 +4752,6 @@ final class Viewer {
       if (!opening || image.getDrawable() == null) image.display(ready, true);
       if (!opening && sourceWidth > 0 && sourceHeight > 0) {
         warmDetailDecoder(item, token, sourceWidth, sourceHeight);
-      }
-      if (!item.jxl()) {
-        Boolean cachedMotion =
-            cachedEntry.motionPhoto != null ? cachedEntry.motionPhoto : motionPhotoCache.get(item);
-        if (cachedMotion != null) {
-          embedded = cachedMotion;
-          if (embedded) controls();
-        } else {
-          probeMotionPhoto(item, token, cachedEntry);
-        }
       }
       return;
     }
@@ -4501,20 +4982,21 @@ final class Viewer {
                     detailDirty = true;
                     scheduleDetailLoad();
                   }
-                  if (!opening && sourceWidth > 0 && sourceHeight > 0) {
+                  if (sourceWidth > 0 && sourceHeight > 0) {
                     warmDetailDecoder(item, token, sourceWidth, sourceHeight);
                   }
                   if (!opening) startImageAnimation();
                   if (!opening && isAnimatedImage()) animateAsyncControlsUpdate();
-                  Boolean cachedMotion = motionPhotoCache.get(item);
-                  if (cachedMotion != null) {
-                    if (storedEntry != null) storedEntry.motionPhoto = cachedMotion;
-                    embedded = cachedMotion;
-                    if (!opening && embedded) animateAsyncControlsUpdate();
-                  } else if (opening) {
-                    pendingMotionProbe = true;
+                  if (storedEntry != null) {
+                    storedEntry.motionPhoto = motionPhotoCache.get(item);
+                  }
+                  if (opening && pendingMotionProbe) {
                     pendingMotionEntry = storedEntry;
-                  } else {
+                  } else if (!motionProbeDispatched
+                      && !a.inTrash()
+                      && stack.motion() == null
+                      && canHaveEmbeddedMotion(item)
+                      && motionPhotoCache.get(item) == null) {
                     probeMotionPhoto(item, token, storedEntry);
                   }
                 });
@@ -4715,18 +5197,21 @@ final class Viewer {
       animToggleButton.setVisibility(View.GONE);
     }
     if (trash) {
-      if (motionButton != null) motionButton.setVisibility(View.GONE);
+      if (motionButton != null) {
+        resetMotionPillVisualIdle();
+        motionButton.setVisibility(View.GONE);
+      }
       return;
     }
     boolean fav = a.isFavorite(item());
     applyFavoriteVisual(fav);
-    boolean hasMotion = !isVideo && (embedded || stack.motion() != null);
+    boolean hasMotion = !isVideo && (embedded || stack.motion() != null || motionProbePending);
     if (hasMotion) {
       MaterialButton motionBtn = ensureMotionButton();
       motionBtn.setVisibility(View.VISIBLE);
       applyMotionPillState(motionPlaying, animateMotionPill);
     } else if (motionButton != null) {
-      cancelMotionPillAnim();
+      resetMotionPillVisualIdle();
       motionButton.setVisibility(View.GONE);
     }
     String deleteDescription = a.canMoveToTrash(item()) ? "Move to Trash" : "Delete permanently";
@@ -5040,6 +5525,11 @@ final class Viewer {
     lastViewportCenterY = 0.5f;
     viewportScrollDirX = 0f;
     viewportScrollDirY = 0f;
+    warmedDetailBitmap = null;
+    warmedDetailBounds = null;
+    warmedDetailToken = 0;
+    warmedDecoderToken = 0;
+    viewerZoomed = false;
     main.removeCallbacks(loadDetail);
     image.clearDetail();
     sourceWidth = 0;
@@ -5085,6 +5575,7 @@ final class Viewer {
     info = null;
     embedded = false;
     motionPlaying = false;
+    motionProbePending = false;
     animationFinished = false;
     userPausedAnimation = false;
     backPreviewing = false;
@@ -5144,6 +5635,11 @@ final class Viewer {
 
   void close(boolean restoreBrightness, boolean restoreTile) {
     closed = true;
+    warmedDetailBitmap = null;
+    warmedDetailBounds = null;
+    warmedDetailToken = 0;
+    warmedDecoderToken = 0;
+    viewerZoomed = false;
     view.setKeepScreenOn(false);
     pendingSeekMs = -1L;
     pendingPlayWhenReady = null;
@@ -5172,13 +5668,16 @@ final class Viewer {
       transition = null;
     }
     transitionTile = null;
+    pendingMotionProbes.clear();
     favoriteButton.animate().cancel();
     cancelChromeAnim(true);
+    cancelActionChromeAnim(true);
     cancelChromeToggleAnim();
     cancelPlaybackAnim(true);
     cancelMotionPillAnim();
     clearLivePagingChrome();
     a.motionRefreshLock.release(chromeAnimToken);
+    a.motionRefreshLock.release(actionChromeAnimToken);
     a.motionRefreshLock.release(chromeToggleToken);
     a.motionRefreshLock.release(playbackAnimToken);
     a.motionRefreshLock.release(motionPillAnimToken);
