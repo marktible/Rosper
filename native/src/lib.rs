@@ -77,15 +77,65 @@ pub extern "system" fn Java_dev_rosper_gallery_Native_open(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rosper_gallery_Native_openProgressive(
+    env: JNIEnv,
+    _: JClass,
+    fd: jint,
+    name: JString,
+    edge: jint,
+    display: jint,
+) -> jlong {
+    call(env, |env| {
+        let file = unsafe { File::from_raw_fd(fd) };
+        let name_str = env.get_string(&name)?;
+        let name: Cow<str> = (&name_str).into();
+        let p = Photo::open_progressive(file, &name, edge.max(1) as u32, display)?;
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        PHOTOS.lock().unwrap_or_else(|e| e.into_inner()).insert(id, Arc::new(p));
+        Ok(id)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rosper_gallery_Native_finishLoading(
+    env: JNIEnv,
+    _: JClass,
+    id: jlong,
+) -> jboolean {
+    call(env, |_| Ok(u8::from(photo(id)?.finish_loading()?)))
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_rosper_gallery_Native_info(
     env: JNIEnv,
     _: JClass,
     id: jlong,
 ) -> jstring {
     call(env, |env| {
-        Ok(env
-            .new_string(serde_json::to_string(&photo(id)?.info)?)?
-            .into_raw())
+        Ok(env.new_string(photo(id)?.info_json()?)?.into_raw())
+    })
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rosper_gallery_Native_fastPreview<'j>(
+    env: JNIEnv<'j>,
+    _: JClass,
+    id: jlong,
+    bitmap: jni::objects::JObject<'j>,
+) -> jboolean {
+    call(env, |env| {
+        let p = photo(id)?;
+        let pw = p.info.preview_width;
+        let ph = p.info.preview_height;
+        if pw == 0 || ph == 0 {
+            return Ok(0);
+        }
+        let rendered =
+            bitmap::with_pixels(env, &bitmap, pw, ph, p.info.half_float, |out, pitch| {
+                p.render_fast_preview(out, pitch)
+            })?;
+        Ok(u8::from(rendered))
     })
 }
 
@@ -146,8 +196,12 @@ pub extern "system" fn Java_dev_rosper_gallery_Native_gainmap<'j>(
 ) {
     call(env, |env| {
         let p = photo(id)?;
-        let map = p.gainmap.as_ref().ok_or("Gain map unavailable")?;
-        bitmap::draw(env, &bitmap, map, 0, -1)?;
+        if let Some(map) = p.gainmap.as_deref() {
+            bitmap::draw(env, &bitmap, map, 0, -1)?;
+            return Ok(());
+        }
+        let map = p.gainmap_photo().ok_or("Gain map unavailable")?;
+        bitmap::draw(env, &bitmap, &map, 0, -1)?;
         Ok(())
     })
 }
@@ -159,6 +213,18 @@ pub extern "system" fn Java_dev_rosper_gallery_Native_thumbnailJpeg(
     id: jlong,
 ) -> jni::sys::jbyteArray {
     call(env, |env| match photo(id)?.thumbnail_jpeg() {
+        Some(bytes) => Ok(env.byte_array_from_slice(&bytes)?.into_raw()),
+        None => Ok(std::ptr::null_mut()),
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rosper_gallery_Native_reconstructJpeg(
+    env: JNIEnv,
+    _: JClass,
+    id: jlong,
+) -> jni::sys::jbyteArray {
+    call(env, |env| match photo(id)?.reconstructed_jpeg() {
         Some(bytes) => Ok(env.byte_array_from_slice(&bytes)?.into_raw()),
         None => Ok(std::ptr::null_mut()),
     })

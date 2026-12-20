@@ -36,7 +36,8 @@ public final class MainActivity extends AppCompatActivity {
       MOVE_TO_TRASH = 48,
       RESTORE_TRASH = 49,
       SORT_LIBRARY = 50,
-      AUTHORIZE_FILE_ACTION = 51;
+      AUTHORIZE_FILE_ACTION = 51,
+      SELECT_ITEMS = 52;
   private final Handler main = new Handler(Looper.getMainLooper());
   private final ExecutorService indexer = Executors.newSingleThreadExecutor();
   final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
@@ -124,8 +125,11 @@ public final class MainActivity extends AppCompatActivity {
   private final Object standaloneLockToken = new Object();
   private final Object predictiveBackLockToken = new Object();
   private ScrollHandle scrollHandle, trashScrollHandle;
-  private View openButton, optionsButton, standaloneScrim;
+  private View optionsButton, standaloneScrim;
+  private com.google.android.material.button.MaterialButton searchFilterButton;
   private final LinkedHashMap<Uri, Library.Item> selection = new LinkedHashMap<>();
+  private boolean selectMode, preparingShare;
+  private String restoreSettingsCategory;
   private Set<String> restoreSelection = new HashSet<>();
   private LinearLayout libraryBar, standaloneBar, selectionBar, homeContainer;
   private TextView selectionCount, selectionSelectAll;
@@ -171,6 +175,7 @@ public final class MainActivity extends AppCompatActivity {
   private BottomNavigationView nav;
   private Viewer viewer;
   private PhotoEditor photoEditor;
+  private VideoEditor videoEditor;
   private final ArrayList<Viewer> closingViewers = new ArrayList<>();
   private boolean refreshFavorites;
   private LibraryPage albumFolder;
@@ -247,6 +252,7 @@ public final class MainActivity extends AppCompatActivity {
       if (queue != null) remainingDeletes.addAll(queue);
       tab = Destination.fromId(state.getInt("tab", R.id.photos));
       homeTab = tab.isHome() ? tab : Destination.fromId(state.getInt("homeTab", R.id.photos));
+      restoreSettingsCategory = state.getString("settingsCategory");
       filter = state.getInt("filter");
       query = state.getString("search", "");
       appliedQuery = normalizeQuery(query);
@@ -281,6 +287,7 @@ public final class MainActivity extends AppCompatActivity {
           updateNavVisibility();
           if (viewer != null) viewer.insets(safeArea);
           if (photoEditor != null) photoEditor.insets(safeArea);
+          if (videoEditor != null) videoEditor.insets(safeArea);
           return WindowInsetsCompat.CONSUMED;
         });
     getOnBackPressedDispatcher()
@@ -316,6 +323,13 @@ public final class MainActivity extends AppCompatActivity {
             });
     DisplayRefresh.syncTargetRate(this);
     buildLibrary();
+    if (restoreSettingsCategory != null && settings != null) {
+      settings.restoreCategory(GallerySettings.Category.fromName(restoreSettingsCategory));
+      restoreSettingsCategory = null;
+      if (tab == Destination.SETTINGS && standaloneTitle != null) {
+        standaloneTitle.setText(settings.activeTitle());
+      }
+    }
     View motionKeepalive = new View(this);
     motionKeepalive.setClickable(false);
     motionKeepalive.setFocusable(false);
@@ -368,7 +382,7 @@ public final class MainActivity extends AppCompatActivity {
     if (predictiveBackMode != 0) motionRefreshLock.release(predictiveBackLockToken);
     predictiveBackMode = 0;
     predictiveBackDest = null;
-    if (photoEditor != null || settings.duration(1) == 0) return;
+    if (photoEditor != null || videoEditor != null || settings.duration(1) == 0) return;
     if (viewer != null) {
       predictiveBackMode = 1;
     } else if (!selecting() && !tab.isHome()) {
@@ -436,7 +450,7 @@ public final class MainActivity extends AppCompatActivity {
 
   private void bars(boolean immersive) {
     boolean light =
-        (photoEditor != null || viewer == null || !viewer.usesDarkBars())
+        (photoEditor != null || videoEditor != null || viewer == null || !viewer.usesDarkBars())
             && (getResources().getConfiguration().uiMode
                     & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
                 != android.content.res.Configuration.UI_MODE_NIGHT_YES;
@@ -528,6 +542,7 @@ public final class MainActivity extends AppCompatActivity {
             "Restore",
             color(R.color.ink),
             () -> {
+              if (selection.isEmpty()) return;
               var uris = List.copyOf(selection.keySet());
               trashRequest(uris, uris, uris.size(), RESTORE_TRASH);
             });
@@ -550,8 +565,9 @@ public final class MainActivity extends AppCompatActivity {
             | AppBarLayout.LayoutParams.SCROLL_FLAG_SNAP);
     header.addView(headerColumn, headerParams);
     libraryBar = Ui.row(this);
-    Ui.pad(libraryBar, 12, 0, 4, 0);
-    headerColumn.addView(libraryBar, -1, dp(48));
+    Ui.pad(libraryBar, 16, 6, 12, 4);
+    libraryBar.setMinimumHeight(dp(58));
+    headerColumn.addView(libraryBar, -1, -2);
     libraryBack =
         Ui.icon(
             this,
@@ -559,19 +575,30 @@ public final class MainActivity extends AppCompatActivity {
             "Back to albums",
             color(R.color.ink),
             this::closeAlbumOrBack);
-    libraryBar.addView(libraryBack, dp(48), dp(48));
-    title = Ui.label(this, "Photos", 22, color(R.color.ink));
+    var backParams = new LinearLayout.LayoutParams(dp(40), dp(40));
+    backParams.setMarginEnd(dp(6));
+    libraryBar.addView(libraryBack, backParams);
+    var titleStack = Ui.column(this);
+    titleStack.setGravity(Gravity.CENTER_VERTICAL);
+    title = Ui.label(this, "Photos", 26, color(R.color.ink));
+    title.setTypeface(
+        android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+    title.setLetterSpacing(-0.02f);
     title.setSingleLine();
     title.setEllipsize(android.text.TextUtils.TruncateAt.END);
-    libraryBar.addView(title, Ui.weight());
+    titleStack.addView(title, -1, -2);
     count = Ui.label(this, "", 12, color(R.color.muted));
-    Ui.pad(count, 4, 0, 6, 0);
-    libraryBar.addView(count);
-    openButton = Ui.icon(this, R.drawable.ic_add, "Open files", color(R.color.ink), this::pick);
+    count.setSingleLine();
+    count.setEllipsize(android.text.TextUtils.TruncateAt.END);
+    Ui.pad(count, 1, 2, 0, 0);
+    titleStack.addView(count, -1, -2);
+    var titleStackParams = new LinearLayout.LayoutParams(0, -2, 1f);
+    titleStackParams.setMarginEnd(dp(10));
+    libraryBar.addView(titleStack, titleStackParams);
     optionsButton =
         Ui.icon(this, R.drawable.ic_more, "Library options", color(R.color.ink), this::options);
-    libraryBar.addView(openButton, dp(48), dp(48));
-    libraryBar.addView(optionsButton, dp(48), dp(48));
+    styleTonalIconButton(optionsButton);
+    libraryBar.addView(optionsButton, dp(40), dp(40));
     search =
         new LibrarySearch(
             this,
@@ -584,8 +611,10 @@ public final class MainActivity extends AppCompatActivity {
             },
             selected -> {
               filter = selected;
+              updateSearchFilterStyle();
               applySearch();
             });
+    styleSearchBar();
     headerColumn.addView(search.view, -1, -2);
     pager = new ViewPager2(this);
     DisplayRefresh.requestHighFrameRate(pager);
@@ -679,8 +708,8 @@ public final class MainActivity extends AppCompatActivity {
     standaloneHeader.addOnOffsetChangedListener((bar, offset) -> standaloneHeaderOffset = offset);
     standaloneCoordinator.addView(standaloneHeader, -1, -2);
     standaloneBar = Ui.row(this);
-    Ui.pad(standaloneBar, 12, 0, 4, 0);
-    var standaloneBarParams = new AppBarLayout.LayoutParams(-1, dp(48));
+    Ui.pad(standaloneBar, 10, 4, 12, 4);
+    var standaloneBarParams = new AppBarLayout.LayoutParams(-1, dp(56));
     standaloneBarParams.setScrollFlags(
         AppBarLayout.LayoutParams.SCROLL_FLAG_SCROLL
             | AppBarLayout.LayoutParams.SCROLL_FLAG_ENTER_ALWAYS
@@ -688,12 +717,17 @@ public final class MainActivity extends AppCompatActivity {
     standaloneHeader.addView(standaloneBar, standaloneBarParams);
     standaloneBar.addView(
         Ui.icon(this, R.drawable.ic_back, "Back to library", color(R.color.ink), this::back),
-        dp(48),
-        dp(48));
+        dp(44),
+        dp(44));
     standaloneTitle = Ui.label(this, "", 22, color(R.color.ink));
+    standaloneTitle.setTypeface(
+        android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+    standaloneTitle.setLetterSpacing(-0.015f);
     standaloneTitle.setSingleLine();
     standaloneTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
-    standaloneBar.addView(standaloneTitle, Ui.weight());
+    var standaloneTitleParams = Ui.weight();
+    standaloneTitleParams.setMarginStart(dp(4));
+    standaloneBar.addView(standaloneTitle, standaloneTitleParams);
     standaloneCount = Ui.label(this, "", 12, color(R.color.muted));
     Ui.pad(standaloneCount, 4, 0, 6, 0);
     standaloneBar.addView(standaloneCount);
@@ -737,7 +771,7 @@ public final class MainActivity extends AppCompatActivity {
     trashScrollHandle.setBubble(trashScrollBubble);
     library.addView(standaloneHost, -1, -1);
 
-    library.addView(selectionBar, new FrameLayout.LayoutParams(-1, dp(48), Gravity.TOP));
+    library.addView(selectionBar, new FrameLayout.LayoutParams(-1, dp(60), Gravity.TOP));
     updateHomeTabs();
     refreshLibrary();
   }
@@ -821,9 +855,13 @@ public final class MainActivity extends AppCompatActivity {
       Timeline previous = activePage().timeline;
       boolean clearedSelection = false;
       if (selecting()) {
+        selectMode = false;
         selection.clear();
         if (previous != null) previous.updateSelection();
         clearedSelection = true;
+      }
+      if (tab == Destination.SETTINGS && destination != Destination.SETTINGS && settings != null) {
+        settings.resetToHome();
       }
       if (previous != null) previous.view.stopScroll();
       search.finishEditing();
@@ -908,7 +946,7 @@ public final class MainActivity extends AppCompatActivity {
       }
     } else {
       if (standaloneHeaderOffset != 0) standaloneHeader.setExpanded(true, false);
-      standaloneTitle.setText(tab.title);
+      standaloneTitle.setText(tab == Destination.SETTINGS ? settings.activeTitle() : tab.title);
     }
     updateTrashActions();
     updateStandaloneTransition(previousTab, home);
@@ -1067,6 +1105,90 @@ public final class MainActivity extends AppCompatActivity {
     images.prefetchJxl(grid.upcomingJxl(), grid.tileEdge());
   }
 
+  private int surfaceContainerHighColor() {
+    if (settings != null && settings.amoledBlack() && ThemeColors.isNight(this)) {
+      return color(R.color.tile);
+    }
+    return com.google.android.material.color.MaterialColors.getColor(
+        this, com.google.android.material.R.attr.colorSurfaceContainerHigh, color(R.color.tile));
+  }
+
+  private int subtleOutlineColor() {
+    int base =
+        com.google.android.material.color.MaterialColors.getColor(
+            this, com.google.android.material.R.attr.colorOutlineVariant, color(R.color.muted));
+    return (base & 0x00ffffff) | 0x33000000;
+  }
+
+  private void styleTonalIconButton(View button) {
+    var fill = new android.graphics.drawable.GradientDrawable();
+    fill.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+    fill.setColor(surfaceContainerHighColor());
+    fill.setStroke(Math.max(1, dp(0.75f)), subtleOutlineColor());
+    var mask = new android.graphics.drawable.GradientDrawable();
+    mask.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+    mask.setColor(0xFFFFFFFF);
+    int ripple = (color(R.color.ink) & 0x00ffffff) | 0x1F000000;
+    button.setBackground(
+        new android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(ripple), fill, mask));
+  }
+
+  private void styleSearchBar() {
+    if (search == null || search.view.getChildCount() == 0) return;
+    Ui.pad(search.view, 16, 4, 16, 10);
+    int surfaceHigh = surfaceContainerHighColor();
+    int outline = subtleOutlineColor();
+    View pill = search.view.getChildAt(0);
+    if (pill instanceof LinearLayout pillRow) {
+      var bg = Ui.shape(surfaceHigh, dp(22));
+      bg.setStroke(Math.max(1, dp(0.75f)), outline);
+      pillRow.setBackground(bg);
+      if (pillRow.getLayoutParams() instanceof LinearLayout.LayoutParams lp) {
+        lp.height = dp(44);
+        pillRow.setLayoutParams(lp);
+      }
+      for (int i = 0; i < pillRow.getChildCount(); i++) {
+        View child = pillRow.getChildAt(i);
+        if (child instanceof EditText et) {
+          et.setTextSize(15);
+        }
+      }
+    }
+    if (search.view.getChildCount() > 1
+        && search.view.getChildAt(1)
+            instanceof com.google.android.material.button.MaterialButton filterBtn) {
+      searchFilterButton = filterBtn;
+      filterBtn.setCornerRadius(dp(22));
+      filterBtn.setTextSize(14);
+      filterBtn.setTypeface(
+          android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+      filterBtn.setIconSize(dp(18));
+      filterBtn.setIconPadding(dp(2));
+      filterBtn.setPaddingRelative(dp(14), 0, dp(10), 0);
+      if (filterBtn.getLayoutParams() instanceof LinearLayout.LayoutParams lp) {
+        lp.height = dp(44);
+        lp.setMarginStart(dp(8));
+        filterBtn.setLayoutParams(lp);
+      }
+      updateSearchFilterStyle();
+    }
+  }
+
+  private void updateSearchFilterStyle() {
+    if (searchFilterButton == null) return;
+    boolean active = filter != 0;
+    int bg = active ? color(R.color.selected) : surfaceContainerHighColor();
+    int fg = active ? color(R.color.primary) : color(R.color.ink);
+    int iconColor = active ? color(R.color.primary) : color(R.color.muted);
+    searchFilterButton.setBackgroundTintList(android.content.res.ColorStateList.valueOf(bg));
+    searchFilterButton.setTextColor(fg);
+    searchFilterButton.setIconTint(android.content.res.ColorStateList.valueOf(iconColor));
+    searchFilterButton.setStrokeWidth(active ? 0 : Math.max(1, dp(0.75f)));
+    searchFilterButton.setStrokeColor(
+        android.content.res.ColorStateList.valueOf(subtleOutlineColor()));
+  }
+
   private void updateCount(LibraryPage page) {
     TextView target = page.destination.isHome() ? count : standaloneCount;
     target.setVisibility(page.timeline == null ? View.GONE : View.VISIBLE);
@@ -1076,7 +1198,7 @@ public final class MainActivity extends AppCompatActivity {
             ? ""
             : !loaded
                 ? page.destination == Destination.TRASH ? "Reading Trash…" : "Reading library…"
-                : total
+                : java.text.NumberFormat.getIntegerInstance().format(total)
                     + (page.albums()
                         ? (total == 1 ? " album" : " albums")
                         : (total == 1 ? " item" : " items")));
@@ -1302,10 +1424,44 @@ public final class MainActivity extends AppCompatActivity {
         .show();
   }
 
-  String addedFoldersSummary() {
+  int addedFoldersCount() {
     Set<String> folders = getSharedPreferences("library", 0).getStringSet("folders", Set.of());
-    int n = folders == null ? 0 : folders.size();
+    return folders == null ? 0 : folders.size();
+  }
+
+  String addedFoldersSummary() {
+    int n = addedFoldersCount();
     return n == 0 ? "None" : n + (n == 1 ? " folder" : " folders");
+  }
+
+  void onSettingsTitleChanged(String nextTitle) {
+    if (tab == Destination.SETTINGS && standaloneTitle != null) {
+      standaloneTitle.setText(nextTitle);
+    }
+  }
+
+  void expandSettingsHeader() {
+    if (standaloneHeader != null && standaloneHeaderOffset != 0) {
+      standaloneHeader.setExpanded(true, true);
+    }
+  }
+
+  void pickFromSettings() {
+    pick();
+  }
+
+  void addFolderFromSettings() {
+    addFolder();
+  }
+
+  void permissionsFromSettings() {
+    permissions();
+  }
+
+  void refreshLibraryFromSettings() {
+    libraryDirty = true;
+    reload();
+    snackbar(getString(R.string.library_refreshing), null, null);
   }
 
   void manageFolders() {
@@ -1734,6 +1890,7 @@ public final class MainActivity extends AppCompatActivity {
                 filter = 0;
                 query = "";
                 search.resetFilter();
+                updateSearchFilterStyle();
                 search.clear();
                 applySearch();
               }));
@@ -1789,29 +1946,33 @@ public final class MainActivity extends AppCompatActivity {
 
   private void options() {
     var menu = new androidx.appcompat.widget.PopupMenu(this, optionsButton, Gravity.END);
-    menu.getMenu().add(0, R.id.settings, 0, "Settings");
-    menu.getMenu().add(0, R.id.trash, 1, "Trash");
-    menu.getMenu().add(0, SORT_LIBRARY, 2, "Sort…");
-    menu.getMenu().add(0, OPEN_FILES, 3, "Open files");
-    menu.getMenu().add(0, OPEN_FOLDER, 4, "Add folder");
-    menu.getMenu().add(0, PERMISSION, 5, "Manage photo access");
-    menu.getMenu().add(0, Menu.NONE, 6, "Refresh library");
+    var page = activePage();
+    boolean canSelect = page.timeline != null && !page.albums() && !page.visible.isEmpty();
+    menu.getMenu().add(0, SORT_LIBRARY, 0, getString(R.string.menu_sort));
+    if (canSelect) menu.getMenu().add(0, SELECT_ITEMS, 1, getString(R.string.menu_select));
+    menu.getMenu().add(0, R.id.trash, 2, getString(R.string.menu_trash));
+    menu.getMenu().add(0, R.id.settings, 3, getString(R.string.menu_settings));
     menu.setOnMenuItemClickListener(
         item -> {
           int id = item.getItemId();
           if (id == R.id.settings || id == R.id.trash) selectTab(Destination.fromId(id));
           else if (id == SORT_LIBRARY) settings.showSortDialog(activePage().albums());
-          else if (id == OPEN_FILES) pick();
-          else if (id == OPEN_FOLDER)
-            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), OPEN_FOLDER);
-          else if (id == PERMISSION) permissions();
-          else {
-            libraryDirty = true;
-            reload();
-          }
+          else if (id == SELECT_ITEMS) enterSelectMode();
           return true;
         });
     menu.show();
+  }
+
+  private void addFolder() {
+    startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), OPEN_FOLDER);
+  }
+
+  private void enterSelectMode() {
+    var page = activePage();
+    if (page.timeline == null || page.albums() || page.visible.isEmpty()) return;
+    selectMode = true;
+    updateSelectionBar();
+    page.timeline.updateSelection();
   }
 
   private void pick() {
@@ -2116,7 +2277,7 @@ public final class MainActivity extends AppCompatActivity {
   }
 
   boolean selecting() {
-    return !selection.isEmpty();
+    return selectMode || !selection.isEmpty();
   }
 
   boolean selected(Library.Item item) {
@@ -2125,6 +2286,7 @@ public final class MainActivity extends AppCompatActivity {
 
   void toggleSelection(Library.Item item) {
     if (selection.remove(item.uri()) == null) selection.put(item.uri(), item);
+    if (selection.isEmpty()) selectMode = false;
     updateSelectionBar();
     activePage().timeline.updateSelection();
   }
@@ -2289,6 +2451,16 @@ public final class MainActivity extends AppCompatActivity {
     }
     selectionShare.setVisibility(trash ? View.GONE : View.VISIBLE);
     selectionRestore.setVisibility(trash ? View.VISIBLE : View.GONE);
+    boolean hasItems = !selection.isEmpty();
+    float actionAlpha = hasItems ? 1f : 0.38f;
+    selectionFavorite.setEnabled(hasItems);
+    selectionFavorite.setAlpha(actionAlpha);
+    selectionShare.setEnabled(hasItems);
+    selectionShare.setAlpha(actionAlpha);
+    selectionRestore.setEnabled(hasItems);
+    selectionRestore.setAlpha(actionAlpha);
+    selectionDelete.setEnabled(hasItems);
+    selectionDelete.setAlpha(actionAlpha);
     boolean canTrashAny = false;
     if (!trash) {
       for (Library.Item item : selection.values()) {
@@ -2328,6 +2500,7 @@ public final class MainActivity extends AppCompatActivity {
   }
 
   private void clearSelection() {
+    selectMode = false;
     selection.clear();
     updateSelectionBar();
     Timeline timeline = activePage().timeline;
@@ -2335,6 +2508,7 @@ public final class MainActivity extends AppCompatActivity {
   }
 
   private void favoriteSelection() {
+    if (selection.isEmpty()) return;
     boolean add = selection.values().stream().anyMatch(item -> !isFavorite(item));
     for (Uri uri : selection.keySet()) {
       if (add) favorites.add(uri.toString());
@@ -2390,6 +2564,77 @@ public final class MainActivity extends AppCompatActivity {
 
   private void shareItems(List<Library.Item> items) {
     if (items.isEmpty()) return;
+    if (!GallerySettings.needsJxlConversion(items, settings != null && settings.shareJxlAsJpeg())) {
+      launchShareChooser(items);
+      return;
+    }
+    if (preparingShare || ioExecutor.isShutdown()) return;
+    preparingShare = true;
+    int jxlCount = 0;
+    for (Library.Item item : items) if (item.jxl()) jxlCount++;
+    int quality = settings.shareJpegQuality();
+    String msg =
+        jxlCount == 1
+            ? getString(R.string.share_preparing_jpeg)
+            : getString(R.string.share_preparing_jpegs, jxlCount);
+    if (activeSnackbar != null) activeSnackbar.dismiss();
+    Snackbar progressBar = Snackbar.make(root, msg, Snackbar.LENGTH_INDEFINITE);
+    if (tab.isHome() && nav != null && nav.isShown()) progressBar.setAnchorView(nav);
+    activeSnackbar = progressBar;
+    progressBar.show();
+    List<Library.Item> snapshot = List.copyOf(items);
+    ioExecutor.execute(
+        () -> {
+          List<Library.Item> prepared = new ArrayList<>(snapshot.size());
+          int failedCount = 0;
+          java.io.File sharedDir = new java.io.File(getCacheDir(), "shared");
+          cleanupStaleSharedFiles(sharedDir);
+          Set<String> usedNames = new HashSet<>();
+          for (Library.Item item : snapshot) {
+            if (!item.jxl()) {
+              prepared.add(item);
+              continue;
+            }
+            try {
+              java.io.File outFile = convertJxlForSharing(item, sharedDir, usedNames, quality);
+              Uri contentUri =
+                  androidx.core.content.FileProvider.getUriForFile(
+                      this, getPackageName() + ".fileprovider", outFile);
+              prepared.add(
+                  new Library.Item(
+                      contentUri,
+                      outFile.getName(),
+                      "image/jpeg",
+                      item.folder(),
+                      item.time(),
+                      outFile.length(),
+                      item.modified(),
+                      false,
+                      item.expires(),
+                      item.duration()));
+            } catch (Exception e) {
+              failedCount++;
+              prepared.add(item);
+            }
+          }
+          int failures = failedCount;
+          main.post(
+              () -> {
+                preparingShare = false;
+                if (activeSnackbar == progressBar) {
+                  progressBar.dismiss();
+                  activeSnackbar = null;
+                }
+                if (isDestroyed() || isFinishing()) return;
+                if (failures > 0) {
+                  toast(getString(R.string.share_jxl_convert_failed));
+                }
+                launchShareChooser(prepared);
+              });
+        });
+  }
+
+  private void launchShareChooser(List<Library.Item> items) {
     try {
       startActivity(shareIntent(items));
     } catch (ActivityNotFoundException | SecurityException e) {
@@ -2397,8 +2642,99 @@ public final class MainActivity extends AppCompatActivity {
     }
   }
 
+  private void cleanupStaleSharedFiles(java.io.File sharedDir) {
+    if (!sharedDir.exists()) return;
+    java.io.File[] files = sharedDir.listFiles();
+    if (files == null) return;
+    long now = System.currentTimeMillis();
+    for (java.io.File f : files) {
+      if (f.isFile()
+          && GallerySettings.isStaleSharedFile(
+              f.lastModified(), now, GallerySettings.SHARED_FILE_TTL_MS)) {
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
+      }
+    }
+  }
+
+  private java.io.File convertJxlForSharing(
+      Library.Item item, java.io.File sharedDir, Set<String> usedNames, int quality)
+      throws Exception {
+    if (!sharedDir.exists() && !sharedDir.mkdirs()) {
+      throw new java.io.IOException("Unable to create share cache directory");
+    }
+    String fileName = GallerySettings.sharedJpegFileName(item.name(), usedNames);
+    java.io.File outFile = new java.io.File(sharedDir, fileName);
+    java.io.File tempFile = new java.io.File(sharedDir, fileName + ".tmp");
+    boolean reconstructed = false;
+    try (var probe = new Images.Session(this, item, 1, 0)) {
+      if (probe.info.optBoolean("reconstruct")) {
+        try {
+          probe.export(this, Uri.fromFile(tempFile));
+          if (tempFile.length() > 0L) reconstructed = true;
+        } catch (Exception ignored) {
+          // Fall back to pixel re-encoding if JPEG reconstruction fails.
+          //noinspection ResultOfMethodCallIgnored
+          tempFile.delete();
+        }
+      }
+    }
+    if (!reconstructed) {
+      try (var session = new Images.Session(this, item, 8192, 0)) {
+        byte[] exif = null;
+        try {
+          exif = session.exifBytes();
+        } catch (Exception ignored) {
+          // Proceed without EXIF if metadata extraction fails.
+        }
+        android.graphics.Bitmap bitmap = session.render(0);
+        byte[] jpegBytes;
+        try {
+          var baos = new java.io.ByteArrayOutputStream(Math.max(16384, bitmap.getByteCount() / 6));
+          if (!bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, quality, baos)) {
+            throw new java.io.IOException("JPEG compression failed");
+          }
+          jpegBytes = baos.toByteArray();
+        } finally {
+          bitmap.recycle();
+        }
+        boolean hasExif = false;
+        if (exif != null && exif.length >= 8) {
+          byte[] withExif = GallerySettings.injectExifApp1(jpegBytes, exif);
+          hasExif = withExif != jpegBytes;
+          jpegBytes = withExif;
+        }
+        try (var out = new java.io.FileOutputStream(tempFile)) {
+          out.write(jpegBytes);
+        }
+        if (hasExif) {
+          try {
+            // session.render(0) already returns oriented pixels; avoid double rotation.
+            var ei = new androidx.exifinterface.media.ExifInterface(tempFile);
+            ei.setAttribute(
+                androidx.exifinterface.media.ExifInterface.TAG_ORIENTATION,
+                String.valueOf(androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL));
+            ei.saveAttributes();
+          } catch (Exception ignored) {
+            // Keep written JPEG with original EXIF if orientation rewrite fails.
+          }
+        }
+      }
+    }
+    if (outFile.exists()) {
+      //noinspection ResultOfMethodCallIgnored
+      outFile.delete();
+    }
+    if (!tempFile.renameTo(outFile)) {
+      //noinspection ResultOfMethodCallIgnored
+      tempFile.delete();
+      throw new java.io.IOException("Failed to finalize shared JPEG");
+    }
+    return outFile;
+  }
+
   private void deleteSelection() {
-    if (!selecting()) return;
+    if (!selecting() || selection.isEmpty()) return;
     boolean trash = inTrash();
     var burstChoices = new LinkedHashMap<Uri, Library.Item>();
     boolean hasBurst = false;
@@ -3717,8 +4053,10 @@ public final class MainActivity extends AppCompatActivity {
     float exitVx = velocityX != 0f ? velocityX : pagingVx;
     detachViewerToClosing(exiting);
     Timeline timeline = activePage().timeline;
+    Library.Item coverTarget =
+        exiting.currentStack() != null ? exiting.currentStack().cover() : exiting.item();
     exiting.closeTo(
-        timeline == null ? null : timeline.visibleTile(exiting.item()),
+        timeline == null ? null : timeline.visibleTile(coverTarget),
         exitVx,
         velocityY,
         () -> finishClosingViewer(exiting, true));
@@ -3786,7 +4124,12 @@ public final class MainActivity extends AppCompatActivity {
   }
 
   void openPhotoEditor(Library.Item item, android.graphics.Bitmap preview) {
-    if (item == null || item.video() || preview == null || preview.isRecycled() || photoEditor != null) {
+    if (item == null
+        || item.video()
+        || preview == null
+        || preview.isRecycled()
+        || photoEditor != null
+        || videoEditor != null) {
       return;
     }
     if (viewer != null) viewer.setDialogPaused(true);
@@ -3824,10 +4167,48 @@ public final class MainActivity extends AppCompatActivity {
     }
   }
 
+  void openVideoEditor(Library.Item item) {
+    if (item == null || !item.video() || photoEditor != null || videoEditor != null) return;
+    if (viewer != null) viewer.setDialogPaused(true);
+    VideoEditor[] holder = new VideoEditor[1];
+    holder[0] =
+        new VideoEditor(
+            this,
+            item,
+            savedUri -> {
+              closeVideoEditor(holder[0]);
+              libraryDirty = true;
+              reload();
+              snackbar(
+                  getString(R.string.editor_saved_copy),
+                  getString(R.string.editor_open_copy),
+                  () -> openExternal(savedUri));
+            },
+            () -> closeVideoEditor(holder[0]));
+    videoEditor = holder[0];
+    videoEditor.insets(safeArea);
+    root.addView(videoEditor.view, -1, -1);
+    bars(false);
+  }
+
+  private void closeVideoEditor(VideoEditor editor) {
+    if (videoEditor != editor) return;
+    videoEditor = null;
+    root.removeView(editor.view);
+    if (viewer != null) {
+      viewer.setDialogPaused(false);
+      viewerChrome(true);
+    } else {
+      bars(false);
+    }
+  }
+
   private void back() {
-    if (photoEditor != null) photoEditor.requestClose();
+    if (videoEditor != null) videoEditor.handleBack();
+    else if (photoEditor != null) photoEditor.requestClose();
     else if (viewer != null) returnToLibrary();
     else if (selecting()) clearSelection();
+    else if (tab == Destination.SETTINGS && settings.handleBack()) return;
     else if (!tab.isHome()) selectTab(homeTab);
     else if (tab == Destination.ALBUMS && folder != null) {
       folder = null;
@@ -3893,12 +4274,14 @@ public final class MainActivity extends AppCompatActivity {
       if (tab == Destination.SETTINGS) settings.refreshStorageSummary();
     }
     if (!loaded || libraryDirty || hasMediaStoreChanged()) reload();
-    if (viewer != null) viewer.resume();
+    if (videoEditor != null) videoEditor.resume();
+    else if (viewer != null) viewer.resume();
   }
 
   @Override
   protected void onPause() {
     motionRefreshLock.clearImmediately();
+    if (videoEditor != null) videoEditor.pause();
     if (viewer != null) viewer.pause();
     super.onPause();
   }
@@ -3927,6 +4310,9 @@ public final class MainActivity extends AppCompatActivity {
     out.putParcelableArrayList("deleteQueue", new ArrayList<>(remainingDeletes));
     out.putInt("tab", tab.id);
     out.putInt("homeTab", homeTab.id);
+    if (settings != null && tab == Destination.SETTINGS) {
+      out.putString("settingsCategory", settings.currentCategory().name());
+    }
     out.putInt("filter", filter);
     out.putString("search", query);
     out.putString("folder", folder);
@@ -3971,6 +4357,11 @@ public final class MainActivity extends AppCompatActivity {
       photoEditor.forceClose();
       root.removeView(photoEditor.view);
       photoEditor = null;
+    }
+    if (videoEditor != null) {
+      videoEditor.close();
+      root.removeView(videoEditor.view);
+      videoEditor = null;
     }
     for (int i = closingViewers.size() - 1; i >= 0; i--) {
       closingViewers.get(i).close(false, true);

@@ -465,4 +465,70 @@ public class PhotoEditTest {
     assertEquals(1f, moved[2], 0.0001f);
     assertEquals(0.4f, moved[3], 0.0001f);
   }
+
+  @Test
+  public void markupStrokesTrackEditsDeepCopyEqualsAndReset() {
+    PhotoEdit edit = new PhotoEdit();
+    assertFalse(edit.hasMarkup());
+    assertFalse(edit.hasEdits());
+
+    PhotoEdit.Stroke s = new PhotoEdit.Stroke(0xFFC86A3B, 0.015f, new float[] {0.1f, 0.2f, 0.4f, 0.6f});
+    edit.strokes.add(s);
+    assertTrue(edit.hasMarkup());
+    assertTrue(edit.hasEdits());
+    assertFalse(edit.equalsEdit(new PhotoEdit()));
+
+    PhotoEdit copy = edit.copy();
+    assertTrue(copy.equalsEdit(edit));
+    // Deep copy isolation: mutating copy's stroke list or array must not mutate original.
+    copy.strokes.get(0).points[0] = 0.9f;
+    assertFalse(copy.equalsEdit(edit));
+    assertEquals(0.1f, edit.strokes.get(0).points[0], 0.0001f);
+    copy.strokes.clear();
+    assertTrue(edit.hasMarkup());
+
+    PhotoEdit restored = new PhotoEdit();
+    restored.copyFrom(edit);
+    assertTrue(restored.equalsEdit(edit));
+    edit.reset();
+    assertFalse(edit.hasMarkup());
+    assertFalse(edit.hasEdits());
+    assertTrue(restored.hasMarkup());
+  }
+
+  @Test
+  public void markupStrokesTransformWithRotate90AndFlipsMatchingImageSpace() {
+    float u = 0.2f;
+    float v = 0.1f;
+    PhotoEdit edit = new PhotoEdit();
+    edit.strokes.add(new PhotoEdit.Stroke(0xFFFFFFFF, 0.01f, new float[] {u, v, 0.8f, 0.3f}));
+
+    edit.rotate90();
+    float[] mappedRot = edit.mapSourcePointToOriented(u, v);
+    assertEquals(mappedRot[0], edit.strokes.get(0).points[0], 0.0001f);
+    assertEquals(mappedRot[1], edit.strokes.get(0).points[1], 0.0001f);
+
+    edit.toggleFlipHorizontal();
+    float[] mappedFlipH = edit.mapSourcePointToOriented(u, v);
+    assertEquals(mappedFlipH[0], edit.strokes.get(0).points[0], 0.0001f);
+    assertEquals(mappedFlipH[1], edit.strokes.get(0).points[1], 0.0001f);
+
+    edit.toggleFlipVertical();
+    float[] mappedFlipV = edit.mapSourcePointToOriented(u, v);
+    assertEquals(mappedFlipV[0], edit.strokes.get(0).points[0], 0.0001f);
+    assertEquals(mappedFlipV[1], edit.strokes.get(0).points[1], 0.0001f);
+  }
+
+  @Test
+  public void crossedZeroDetectsExactLandingAndSignChanges() {
+    assertTrue(PhotoEdit.crossedZero(-5, 0));
+    assertTrue(PhotoEdit.crossedZero(5, 0));
+    assertTrue(PhotoEdit.crossedZero(-3, 4));
+    assertTrue(PhotoEdit.crossedZero(3, -4));
+    assertFalse(PhotoEdit.crossedZero(0, 0));
+    assertFalse(PhotoEdit.crossedZero(0, 5));
+    assertFalse(PhotoEdit.crossedZero(0, -5));
+    assertFalse(PhotoEdit.crossedZero(2, 10));
+    assertFalse(PhotoEdit.crossedZero(-10, -2));
+  }
 }

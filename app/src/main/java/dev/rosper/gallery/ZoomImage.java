@@ -8,18 +8,40 @@ import android.graphics.*;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.view.*;
+import java.util.ArrayList;
 
 @SuppressLint("ViewConstructor")
 final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     implements MediaGestures.Viewport {
+  private static final int MAX_DETAIL_TILES = 4;
+  private static final long MAX_DETAIL_PIXELS = 18_000_000L;
+
+  private static final class DetailTile {
+    final Bitmap bitmap;
+    final RectF bounds;
+    final boolean opaque;
+    final float scale;
+    final boolean capped;
+    final long pixels;
+
+    DetailTile(Bitmap bitmap, RectF bounds, boolean opaque, float scale, boolean capped) {
+      this.bitmap = bitmap;
+      this.bounds = bounds;
+      this.opaque = opaque;
+      this.scale = scale;
+      this.capped = capped;
+      this.pixels = (long) bitmap.getWidth() * bitmap.getHeight();
+    }
+  }
+
   private final Matrix transform = new Matrix();
   private final Matrix inverseTransform = new Matrix();
   private final RectF drawBounds = new RectF();
   private final RectF srcBounds = new RectF();
   private final RectF dstBounds = new RectF();
-  private Bitmap detail;
-  private RectF detailBounds;
-  private boolean detailOpaque;
+  private final ArrayList<DetailTile> detailTiles = new ArrayList<>(MAX_DETAIL_TILES);
+  private final float[][] scratchBounds = new float[MAX_DETAIL_TILES][4];
+  private long detailPixels;
   private final Paint detailPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
   Runnable onViewportChanged;
   private float zoom = 1;
@@ -98,7 +120,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
   }
 
   boolean hasDetail() {
-    return detail != null;
+    return !detailTiles.isEmpty();
   }
 
   int viewRotation() {
@@ -536,10 +558,9 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
   }
 
   void clearDetail() {
-    if (detail == null && detailBounds == null) return;
-    detail = null;
-    detailBounds = null;
-    detailOpaque = false;
+    if (detailTiles.isEmpty()) return;
+    detailTiles.clear();
+    detailPixels = 0L;
     invalidate();
   }
 
@@ -556,83 +577,207 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
   }
 
   void detail(Bitmap bitmap, RectF normalized) {
-    detail(bitmap, normalized, bitmap != null && !bitmap.hasAlpha());
+    detail(bitmap, normalized, bitmap != null && !bitmap.hasAlpha(), sourceScale(), false);
   }
 
   void detail(Bitmap bitmap, RectF normalized, boolean opaque) {
-    detail = bitmap;
-    detailBounds = normalized;
-    detailOpaque = opaque;
+    detail(bitmap, normalized, opaque, sourceScale(), false);
+  }
+
+  void detail(Bitmap bitmap, RectF normalized, boolean opaque, float scale, boolean capped) {
+    if (bitmap == null || bitmap.isRecycled() || normalized == null || normalized.isEmpty()) {
+      clearDetail();
+      return;
+    }
+    float safeScale = Math.max(1e-4f, scale);
+    for (int i = detailTiles.size() - 1; i >= 0; i--) {
+      DetailTile existing = detailTiles.get(i);
+      float ratio =
+          Math.max(existing.scale, safeScale) / Math.max(1e-4f, Math.min(existing.scale, safeScale));
+      if (existing.bitmap.isRecycled()
+          || ratio > 1.65f
+          || normalized.contains(existing.bounds)) {
+        detailPixels -= existing.pixels;
+        detailTiles.remove(i);
+      }
+    }
+    DetailTile tile = new DetailTile(bitmap, new RectF(normalized), opaque, safeScale, capped);
+    detailTiles.add(tile);
+    detailPixels += tile.pixels;
+    while (detailTiles.size() > MAX_DETAIL_TILES
+        || (detailTiles.size() > 1 && detailPixels > MAX_DETAIL_PIXELS)) {
+      DetailTile removed = detailTiles.remove(0);
+      detailPixels -= removed.pixels;
+    }
     invalidate();
   }
 
+  static boolean boundsCover(
+      float tL, float tT, float tR, float tB, float[][] rects, int count) {
+    if (tR <= tL || tB <= tT || rects == null || count <= 0) return false;
+    final float eps = 1e-4f;
+    for (int i = 0; i < count; i++) {
+      float[] r = rects[i];
+      if (r[0] <= tL + eps && r[1] <= tT + eps && r[2] >= tR - eps && r[3] >= tB - eps) {
+        return true;
+      }
+    }
+    // Vertical strip sweep (tall images scrolled vertically).
+    float remTop = tT, remBottom = tB;
+    boolean progressed;
+    do {
+      progressed = false;
+      for (int i = 0; i < count; i++) {
+        float[] r = rects[i];
+        if (r[0] > tL + eps || r[2] < tR - eps) continue;
+        if (r[1] <= remTop + eps && r[3] > remTop + eps) {
+          remTop = r[3];
+          progressed = true;
+        }
+        if (r[3] >= remBottom - eps && r[1] < remBottom - eps) {
+          remBottom = r[1];
+          progressed = true;
+        }
+      }
+    } while (progressed && remTop < remBottom - eps);
+    if (remTop >= remBottom - eps) return true;
+
+    // Horizontal strip sweep (wide panoramas scrolled horizontally).
+    float remLeft = tL, remRight = tR;
+    do {
+      progressed = false;
+      for (int i = 0; i < count; i++) {
+        float[] r = rects[i];
+        if (r[1] > tT + eps || r[3] < tB - eps) continue;
+        if (r[0] <= remLeft + eps && r[2] > remLeft + eps) {
+          remLeft = r[2];
+          progressed = true;
+        }
+        if (r[2] >= remRight - eps && r[0] < remRight - eps) {
+          remRight = r[0];
+          progressed = true;
+        }
+      }
+    } while (progressed && remLeft < remRight - eps);
+    return remLeft >= remRight - eps;
+  }
+
   boolean detailCovers(RectF area, float scale) {
-    return detail != null
-        && detailBounds.contains(area)
-        && detail.getWidth() >= detailBounds.width() * sourceWidth * scale * .92f
-        && detail.getHeight() >= detailBounds.height() * sourceHeight * scale * .92f;
+    if (detailTiles.isEmpty() || area == null || area.isEmpty()) return false;
+    float targetScale = Math.min(1f, Math.max(1e-4f, scale));
+    int count = 0;
+    for (int i = 0; i < detailTiles.size(); i++) {
+      DetailTile t = detailTiles.get(i);
+      if (t.bitmap.isRecycled()) continue;
+      boolean sharpEnough =
+          (t.bitmap.getWidth() >= t.bounds.width() * sourceWidth * targetScale * .88f
+                  && t.bitmap.getHeight() >= t.bounds.height() * sourceHeight * targetScale * .88f)
+              || (t.capped && t.scale >= targetScale * .92f);
+      if (sharpEnough && count < scratchBounds.length) {
+        float[] b = scratchBounds[count++];
+        b[0] = t.bounds.left;
+        b[1] = t.bounds.top;
+        b[2] = t.bounds.right;
+        b[3] = t.bounds.bottom;
+      }
+    }
+    return boundsCover(area.left, area.top, area.right, area.bottom, scratchBounds, count);
   }
 
   @Override
   protected void onDraw(Canvas canvas) {
     Drawable d = getDrawable();
-    if (detail == null || d == null || !isZoomed()) {
+    if (detailTiles.isEmpty() || d == null || !isZoomed()) {
       super.onDraw(canvas);
       if (fadingPreview != null && !fadingPreview.isRecycled())
         canvas.drawBitmap(fadingPreview, null, previewBounds, previewPaint);
       return;
     }
     float w = d.getIntrinsicWidth(), h = d.getIntrinsicHeight();
+    int tileCount = detailTiles.size();
+    boolean allOpaque = true;
+    for (int i = 0; i < tileCount; i++) {
+      if (!detailTiles.get(i).opaque) {
+        allOpaque = false;
+        break;
+      }
+    }
     if (viewRotation != 0) {
-      srcBounds.set(
-          detailBounds.left * w,
-          detailBounds.top * h,
-          detailBounds.right * w,
-          detailBounds.bottom * h);
-      if (detailOpaque) {
+      if (allOpaque) {
         super.onDraw(canvas);
-        int save = canvas.save();
-        canvas.concat(transform);
-        canvas.drawBitmap(detail, null, srcBounds, detailPaint);
-        canvas.restoreToCount(save);
       } else {
         int save = canvas.save();
-        drawBounds.set(srcBounds);
-        transform.mapRect(drawBounds);
-        canvas.clipOutRect(drawBounds);
+        for (int i = 0; i < tileCount; i++) {
+          DetailTile t = detailTiles.get(i);
+          if (t.bitmap.isRecycled()) continue;
+          srcBounds.set(
+              t.bounds.left * w, t.bounds.top * h, t.bounds.right * w, t.bounds.bottom * h);
+          drawBounds.set(srcBounds);
+          transform.mapRect(drawBounds);
+          canvas.clipOutRect(drawBounds);
+        }
         super.onDraw(canvas);
         canvas.restoreToCount(save);
-        int rotSave = canvas.save();
-        canvas.concat(transform);
-        canvas.drawBitmap(detail, null, srcBounds, detailPaint);
-        canvas.restoreToCount(rotSave);
       }
+      int rotSave = canvas.save();
+      canvas.concat(transform);
+      for (int i = 0; i < tileCount; i++) {
+        DetailTile t = detailTiles.get(i);
+        if (t.bitmap.isRecycled()) continue;
+        srcBounds.set(
+            t.bounds.left * w, t.bounds.top * h, t.bounds.right * w, t.bounds.bottom * h);
+        canvas.drawBitmap(t.bitmap, null, srcBounds, detailPaint);
+      }
+      canvas.restoreToCount(rotSave);
       return;
     }
-    RectF r = drawBounds;
-    r.set(
-        detailBounds.left * w,
-        detailBounds.top * h,
-        detailBounds.right * w,
-        detailBounds.bottom * h);
-    transform.mapRect(r);
-    // When the detail tile covers the entire viewport, clipOutRect would clip 100% of the base
-    // drawable anyway; skip base draw and stencil clip completely.
-    if (r.left <= 0f && r.top <= 0f && r.right >= getWidth() && r.bottom >= getHeight()) {
-      canvas.drawBitmap(detail, null, r, detailPaint);
-      return;
+    int vw = getWidth(), vh = getHeight();
+    // Fast path: if the newest opaque tile covers the entire viewport, draw it directly and skip
+    // both base draw and stencil clip.
+    DetailTile topTile = detailTiles.get(tileCount - 1);
+    if (topTile.opaque && !topTile.bitmap.isRecycled()) {
+      drawBounds.set(
+          topTile.bounds.left * w,
+          topTile.bounds.top * h,
+          topTile.bounds.right * w,
+          topTile.bounds.bottom * h);
+      transform.mapRect(drawBounds);
+      if (drawBounds.left <= 0f
+          && drawBounds.top <= 0f
+          && drawBounds.right >= vw
+          && drawBounds.bottom >= vh) {
+        canvas.drawBitmap(topTile.bitmap, null, drawBounds, detailPaint);
+        return;
+      }
     }
-    if (detailOpaque) {
-      // Opaque detail tile: draw directly on top to avoid stencil clipOutRect and 1px seams.
+    if (allOpaque) {
+      // Opaque detail tiles: draw directly on top to avoid stencil clipOutRect and 1px seams.
       super.onDraw(canvas);
-      canvas.drawBitmap(detail, null, r, detailPaint);
-      return;
+    } else {
+      int save = canvas.save();
+      for (int i = 0; i < tileCount; i++) {
+        DetailTile t = detailTiles.get(i);
+        if (t.bitmap.isRecycled()) continue;
+        drawBounds.set(
+            t.bounds.left * w, t.bounds.top * h, t.bounds.right * w, t.bounds.bottom * h);
+        transform.mapRect(drawBounds);
+        if (drawBounds.right > 0f && drawBounds.bottom > 0f && drawBounds.left < vw && drawBounds.top < vh) {
+          canvas.clipOutRect(drawBounds);
+        }
+      }
+      super.onDraw(canvas);
+      canvas.restoreToCount(save);
     }
-    int save = canvas.save();
-    canvas.clipOutRect(r);
-    super.onDraw(canvas);
-    canvas.restoreToCount(save);
-    canvas.drawBitmap(detail, null, r, detailPaint);
+    for (int i = 0; i < tileCount; i++) {
+      DetailTile t = detailTiles.get(i);
+      if (t.bitmap.isRecycled()) continue;
+      drawBounds.set(
+          t.bounds.left * w, t.bounds.top * h, t.bounds.right * w, t.bounds.bottom * h);
+      transform.mapRect(drawBounds);
+      if (drawBounds.right > 0f && drawBounds.bottom > 0f && drawBounds.left < vw && drawBounds.top < vh) {
+        canvas.drawBitmap(t.bitmap, null, drawBounds, detailPaint);
+      }
+    }
   }
 
   @Override

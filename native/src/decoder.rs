@@ -8,25 +8,33 @@ use serde::Serialize;
 use std::{
     fs::File,
     io::{BufRead, BufReader, Read, Write},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const MIB: usize = 1024 * 1024;
 const BASE_JXL_BUDGET_MIB: usize = 384;
-const MAX_JXL_BUDGET_MIB: usize = 768;
+const MAX_JXL_BUDGET_MIB: usize = 1536;
+const MIN_FG_JXL_BUDGET_MIB: usize = 768;
+const MAX_FG_JXL_BUDGET_MIB: usize = 2048;
+const HARD_CEILING_JXL_BUDGET_MIB: usize = 2560;
+const OOM_RETRY_STEP_MIB: usize = 512;
+const MIN_BAND_PIXELS: u64 = 2_000_000;
 const BASE_BAND_PIXELS: u64 = 8_000_000;
 const MAX_BAND_PIXELS: u64 = 24_000_000;
+const MAX_JXL_PIXELS: u64 = 250_000_000;
+const PREVIEW_READ_LIMIT: usize = 1024 * 1024;
 static POOL: OnceLock<JxlThreadPool> = OnceLock::new();
 static BUDGET: OnceLock<JxlBudget> = OnceLock::new();
 
 struct JxlBudget {
-    tracker: AllocTracker,
-    mib: usize,
+    bg_tracker: AllocTracker,
+    bg_mib: usize,
+    fg_mib: usize,
+    ceiling_mib: usize,
 }
 
-// Keep the cap shared across viewer and background decoders. A small compressed
-// lossless image can require several full-resolution sample buffers even for a tile.
+// Background thumbnail budget (shared across thumbnail threads).
 fn jxl_budget_mib(total_memory: u64, low_ram: bool, is_64_bit: bool) -> usize {
     if low_ram || !is_64_bit {
         return BASE_JXL_BUDGET_MIB;
@@ -37,13 +45,38 @@ fn jxl_budget_mib(total_memory: u64, low_ram: bool, is_64_bit: bool) -> usize {
     ) as usize
 }
 
+// Per-session foreground budget so concurrent thumbnails cannot starve viewer opens
+// and Modular+squeeze images (e.g. 4096x3072 RGBA needing ~600-900 MiB transiently) never fail.
+fn foreground_jxl_budget_mib(total_memory: u64, low_ram: bool, is_64_bit: bool) -> usize {
+    if low_ram || !is_64_bit {
+        return 512;
+    }
+    if total_memory == 0 {
+        return 1024;
+    }
+    (total_memory / (4 * MIB as u64)).clamp(
+        MIN_FG_JXL_BUDGET_MIB as u64,
+        MAX_FG_JXL_BUDGET_MIB as u64,
+    ) as usize
+}
+
+fn hard_ceiling_mib(total_memory: u64, low_ram: bool, is_64_bit: bool) -> usize {
+    if low_ram || !is_64_bit {
+        return 640;
+    }
+    if total_memory == 0 {
+        return 1536;
+    }
+    (total_memory / (3 * MIB as u64)).clamp(1024, HARD_CEILING_JXL_BUDGET_MIB as u64) as usize
+}
+
 fn band_pixel_budget(budget_mib: usize) -> u64 {
     if budget_mib <= BASE_JXL_BUDGET_MIB {
         BASE_BAND_PIXELS
-    } else if budget_mib >= MAX_JXL_BUDGET_MIB {
+    } else if budget_mib >= 768 {
         MAX_BAND_PIXELS
     } else {
-        let span_mib = (MAX_JXL_BUDGET_MIB - BASE_JXL_BUDGET_MIB) as u64;
+        let span_mib = (768 - BASE_JXL_BUDGET_MIB) as u64;
         BASE_BAND_PIXELS
             + (budget_mib - BASE_JXL_BUDGET_MIB) as u64 * (MAX_BAND_PIXELS - BASE_BAND_PIXELS)
                 / span_mib
@@ -52,28 +85,55 @@ fn band_pixel_budget(budget_mib: usize) -> u64 {
 
 pub(crate) fn configure_jxl_budget(total_memory: u64, low_ram: bool) {
     BUDGET.get_or_init(|| {
-        let mib = jxl_budget_mib(total_memory, low_ram, cfg!(target_pointer_width = "64"));
+        let is_64 = cfg!(target_pointer_width = "64");
+        let bg_mib = jxl_budget_mib(total_memory, low_ram, is_64);
+        let fg_mib = foreground_jxl_budget_mib(total_memory, low_ram, is_64);
+        let ceiling_mib = hard_ceiling_mib(total_memory, low_ram, is_64);
         JxlBudget {
-            tracker: AllocTracker::with_limit(mib * MIB),
-            mib,
+            bg_tracker: AllocTracker::with_limit(bg_mib * MIB),
+            bg_mib,
+            fg_mib,
+            ceiling_mib,
         }
     });
 }
 
 fn jxl_budget() -> &'static JxlBudget {
     // Android configures the tracker before opening the first native session.
-    // Keep a conservative fallback there; allow the larger cap in host tests.
+    // Keep a conservative fallback there; allow generous caps on 64-bit host tests.
     BUDGET.get_or_init(|| {
-        let mib = if cfg!(all(not(target_os = "android"), target_pointer_width = "64")) {
+        let host_64 = cfg!(all(not(target_os = "android"), target_pointer_width = "64"));
+        let bg_mib = if host_64 {
             MAX_JXL_BUDGET_MIB
         } else {
             BASE_JXL_BUDGET_MIB
         };
+        let fg_mib = if host_64 { MAX_FG_JXL_BUDGET_MIB } else { 1024 };
+        let ceiling_mib = if host_64 {
+            HARD_CEILING_JXL_BUDGET_MIB
+        } else {
+            1536
+        };
         JxlBudget {
-            tracker: AllocTracker::with_limit(mib * MIB),
-            mib,
+            bg_tracker: AllocTracker::with_limit(bg_mib * MIB),
+            bg_mib,
+            fg_mib,
+            ceiling_mib,
         }
     })
+}
+
+fn session_tracker(dedicated: bool) -> (AllocTracker, usize) {
+    let budget = jxl_budget();
+    if dedicated {
+        (AllocTracker::with_limit(budget.fg_mib * MIB), budget.fg_mib)
+    } else {
+        (budget.bg_tracker.clone(), budget.bg_mib)
+    }
+}
+
+fn is_alloc_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    err.to_string().contains("failed to allocate")
 }
 
 struct LimitedWriter {
@@ -113,6 +173,11 @@ pub struct Info {
     pub height: u32,
     pub output_width: u32,
     pub output_height: u32,
+    pub orientation: u32,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub preview_width: u32,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub preview_height: u32,
     pub space: &'static str,
     pub half_float: bool,
     pub frames: usize,
@@ -127,13 +192,39 @@ pub struct Info {
     pub gps: Option<[f64; 2]>,
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+struct PendingStream {
+    input: BufReader<File>,
+    chunk: Vec<u8>,
+    kept: usize,
+    total: usize,
+    edge: u32,
+    display: i32,
+    is_container: bool,
+}
+
+struct JxlState {
+    img: JxlImage,
+    preview: Option<Box<jxl_oxide::Render>>,
+    pending: Option<PendingStream>,
+    tracker: AllocTracker,
+    limit_mib: usize,
+    expanded: bool,
+    dedicated_tracker: bool,
+}
+
 enum Source {
-    Jxl(Box<Mutex<JxlImage>>, Option<Box<jxl_oxide::Render>>),
+    Jxl(Box<Mutex<JxlState>>),
     Pixels(image::RgbaImage, bool),
 }
 pub struct Photo {
     source: Source,
     pub(crate) gainmap: Option<Box<Photo>>,
+    deferred_gainmap: Mutex<Option<Arc<Photo>>>,
+    extra_info: Mutex<Option<Info>>,
     pub info: Info,
 }
 
@@ -177,74 +268,338 @@ fn to_u8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
-fn read_jxl(mut input: impl Read, preview: bool, first_frame: bool) -> Result<JxlImage> {
-    let pool = POOL.get_or_init(|| {
+fn read_retry(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        match reader.read(buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
+fn jxl_pool() -> &'static JxlThreadPool {
+    POOL.get_or_init(|| {
         JxlThreadPool::rayon(Some(
             std::thread::available_parallelism()
                 .map_or(2, |n| n.get())
-                .min(4),
+                .saturating_sub(1)
+                .clamp(2, 6),
         ))
-    });
-    let budget = &jxl_budget().tracker;
+    })
+}
+
+fn lf_sections_loaded(frame: &jxl_oxide::Frame) -> bool {
+    let Some(current) = frame.current_loading_group() else {
+        return false;
+    };
+    let lf_count = 1 + frame.header().num_lf_groups() as usize;
+    let mut loaded_count = 0usize;
+    let mut min_remaining = current.kind;
+    let mut seen_current = false;
+    for g in frame.toc().iter_bitstream_order() {
+        if !seen_current {
+            if g.kind == current.kind {
+                seen_current = true;
+            } else {
+                loaded_count += 1;
+            }
+        } else if g.kind < min_remaining {
+            min_remaining = g.kind;
+        }
+    }
+    if !seen_current || loaded_count < lf_count {
+        return false;
+    }
+    let mut lf_in_loaded = 0usize;
+    for g in frame.toc().iter_bitstream_order().take(loaded_count) {
+        if g.kind < min_remaining {
+            lf_in_loaded += 1;
+        }
+    }
+    lf_in_loaded >= lf_count
+}
+
+fn can_use_lf_thumbnail(image: &JxlImage, thumb_edge: u32, limit_mib: usize) -> bool {
+    if thumb_edge == 0 || image.num_loaded_keyframes() > 0 {
+        return false;
+    }
+    let meta = &image.image_header().metadata;
+    if meta.animation.is_some() || !meta.ec_info.is_empty() || image.hdr_type().is_some() {
+        return false;
+    }
+    if image.jpeg_reconstruction_status() == JpegReconstructionStatus::Available {
+        return false;
+    }
+    let Some(frame) = image.frame(0) else {
+        return false;
+    };
+    let fh = frame.header();
+    if fh.encoding != jxl_oxide::frame::Encoding::VarDct
+        || !fh.is_last
+        || !fh.frame_type.is_progressive_frame()
+        || fh.upsampling != 1
+        || frame.toc().is_single_entry()
+    {
+        return false;
+    }
+    let (w, h) = (image.width(), image.height());
+    if (w as u64) * (h as u64) > band_pixel_budget(limit_mib) {
+        return false;
+    }
+    let target_edge = tile_target_edge(w, h, thumb_edge);
+    let (out_w, out_h) = size(w, h, target_edge);
+    // LF is 1/8 resolution: use LF-only decode when LF provides at least 75% of the requested
+    // thumbnail pixels in both dimensions (source >= 6x target).
+    (w as u64) >= (out_w as u64) * 6 && (h as u64) >= (out_h as u64) * 6 && lf_sections_loaded(frame)
+}
+
+fn can_pause_for_lf_preview(image: &JxlImage, limit_mib: usize) -> bool {
+    if image.num_loaded_keyframes() > 0 {
+        return false;
+    }
+    let meta = &image.image_header().metadata;
+    if meta.animation.is_some() {
+        return false;
+    }
+    if image.jpeg_reconstruction_status() == JpegReconstructionStatus::Available {
+        return false;
+    }
+    let Some(frame) = image.frame(0) else {
+        return false;
+    };
+    let fh = frame.header();
+    if fh.encoding != jxl_oxide::frame::Encoding::VarDct
+        || !fh.is_last
+        || !fh.frame_type.is_progressive_frame()
+        || fh.upsampling != 1
+        || frame.toc().is_single_entry()
+    {
+        return false;
+    }
+    let (w, h) = (image.width(), image.height());
+    w.max(h) >= 1024
+        && (w as u64) * (h as u64) <= band_pixel_budget(limit_mib)
+        && lf_sections_loaded(frame)
+}
+
+fn read_jxl(input: impl Read, preview: bool, first_frame: bool) -> Result<JxlImage> {
+    let (tracker, limit_mib) = session_tracker(true);
+    read_jxl_with_tracker(input, preview, first_frame, 0, &tracker, limit_mib).map(|(img, _)| img)
+}
+
+fn init_jxl_header(
+    input: &mut impl Read,
+    tracker: &AllocTracker,
+    chunk: &mut [u8],
+    kept: &mut usize,
+    total: &mut usize,
+) -> Result<(JxlImage, bool)> {
+    let pool = jxl_pool();
     let mut decoder = JxlImage::builder()
         .pool(pool.clone())
-        .alloc_tracker(budget.clone())
+        .alloc_tracker(tracker.clone())
         .build_uninit();
-    // Container headers may straddle reads. Keep the unconsumed suffix when
-    // extending the buffer, including after the final codestream frame.
-    let mut chunk = [0u8; 65536];
-    let mut kept = 0;
-    let mut total = 0;
-    let mut image = loop {
-        let n = input.read(&mut chunk[kept..])?;
+    let image = loop {
+        let n = read_retry(input, &mut chunk[*kept..])?;
         if n == 0 {
             return Err("Incomplete JPEG XL header".into());
         }
-        total += n;
-        if total > 256 * MIB {
+        *total += n;
+        if *total > 256 * MIB {
             return Err("File exceeds the decoder input budget".into());
         }
-        let used = decoder.feed_bytes(&chunk[..kept + n])?;
-        chunk.copy_within(used..kept + n, 0);
-        kept = kept + n - used;
+        let used = match decoder.feed_bytes(&chunk[..*kept + n]) {
+            Ok(used) => used,
+            Err(err) => {
+                // If a trailing auxiliary box in the same read chunk is malformed after a complete
+                // codestream, finish initializing the already-buffered valid codestream.
+                if let Ok(InitializeResult::Initialized(image)) = decoder.try_init()
+                    && image.is_loading_done()
+                    && image.num_loaded_keyframes() > 0
+                {
+                    if image.width() as u64 * image.height() as u64 > MAX_JXL_PIXELS {
+                        return Err("Image exceeds the decoder pixel budget".into());
+                    }
+                    *kept = 0;
+                    return Ok((image, true));
+                }
+                return Err(err);
+            }
+        };
+        if used == 0 && *kept + n == chunk.len() {
+            return Err("Incomplete JPEG XL header".into());
+        }
+        chunk.copy_within(used..*kept + n, 0);
+        *kept = *kept + n - used;
         match decoder.try_init()? {
             InitializeResult::NeedMoreData(next) => decoder = next,
             InitializeResult::Initialized(image) => break image,
         }
     };
-    if image.width() as u64 * image.height() as u64 > 160_000_000 {
+    if image.width() as u64 * image.height() as u64 > MAX_JXL_PIXELS {
         return Err("Image exceeds the decoder pixel budget".into());
     }
+    Ok((image, false))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_jxl_reading(
+    image: &mut JxlImage,
+    input: &mut impl Read,
+    chunk: &mut [u8],
+    kept: &mut usize,
+    total: &mut usize,
+    preview: bool,
+    first_frame: bool,
+    thumb_edge: u32,
+    limit_mib: usize,
+) -> Result<Option<Box<jxl_oxide::Render>>> {
+    let mut tried_lf_thumb = false;
     loop {
         if first_frame
             && image.num_loaded_keyframes() > 0
             && (image.image_header().metadata.animation.is_some()
                 || image.jpeg_reconstruction_status() != JpegReconstructionStatus::NeedMoreData)
         {
-            return Ok(image);
+            return Ok(None);
         }
-        let n = input.read(&mut chunk[kept..])?;
-        if n == 0 && kept == 0 {
+        if preview
+            && image.num_loaded_keyframes() == 0
+            && image.frame(0).is_some_and(|f| {
+                f.header().encoding == jxl_oxide::frame::Encoding::VarDct
+                    && f.header().frame_type.is_progressive_frame()
+                    && !f.toc().is_single_entry()
+                    && lf_sections_loaded(f)
+            })
+        {
+            return Ok(None);
+        }
+        if first_frame && !tried_lf_thumb && can_use_lf_thumbnail(image, thumb_edge, limit_mib) {
+            tried_lf_thumb = true;
+            let intent = RenderingIntent::Relative;
+            let encoding = if image.image_header().metadata.grayscale() {
+                Encoding::gray_srgb(intent)
+            } else {
+                Encoding::srgb(intent)
+            };
+            image.request_color_encoding(encoding);
+            if let Ok(lf_render) = image.render_loading_frame() {
+                return Ok(Some(Box::new(lf_render)));
+            }
+        }
+        let n = read_retry(input, &mut chunk[*kept..])?;
+        if n == 0 && *kept == 0 {
             break;
         }
-        total += n;
-        if total > 256 * MIB {
+        *total += n;
+        if *total > 256 * MIB {
             return Err("File exceeds the decoder input budget".into());
         }
-        let used = image.feed_bytes(&chunk[..kept + n])?;
-        if used == 0 && (n == 0 || n + kept == chunk.len()) {
+        let used = match image.feed_bytes(&chunk[..*kept + n]) {
+            Ok(used) => used,
+            Err(_) if image.is_loading_done() && image.num_loaded_keyframes() > 0 => {
+                // Ignore corrupt trailing auxiliary boxes once the image codestream is complete.
+                break;
+            }
+            Err(err) => return Err(err),
+        };
+        if used == 0 && (n == 0 || n + *kept == chunk.len()) {
+            if image.is_loading_done() && image.num_loaded_keyframes() > 0 {
+                // Ignore trailing padding bytes after the final box.
+                break;
+            }
             return Err("Incomplete JPEG XL container".into());
         }
-        chunk.copy_within(used..kept + n, 0);
-        kept = kept + n - used;
+        chunk.copy_within(used..*kept + n, 0);
+        *kept = *kept + n - used;
     }
     if !preview {
-        image.finalize()?;
+        if let Err(err) = image.finalize()
+            && !(image.is_loading_done() && image.num_loaded_keyframes() > 0)
+        {
+            return Err(err);
+        }
         if !image.is_loading_done() || image.num_loaded_keyframes() == 0 {
             return Err("Incomplete JPEG XL image".into());
         }
     }
-    Ok(image)
+    Ok(None)
+}
+
+fn read_jxl_with_tracker(
+    mut input: impl Read,
+    preview: bool,
+    first_frame: bool,
+    thumb_edge: u32,
+    tracker: &AllocTracker,
+    limit_mib: usize,
+) -> Result<(JxlImage, Option<Box<jxl_oxide::Render>>)> {
+    // Container headers may straddle reads. Keep the unconsumed suffix when
+    // extending the buffer, including after the final codestream frame.
+    let mut chunk = vec![0u8; 128 * 1024];
+    let mut kept = 0;
+    let mut total = 0;
+    let (mut image, done) =
+        init_jxl_header(&mut input, tracker, &mut chunk, &mut kept, &mut total)?;
+    if done {
+        return Ok((image, None));
+    }
+    let lf = finish_jxl_reading(
+        &mut image,
+        &mut input,
+        &mut chunk,
+        &mut kept,
+        &mut total,
+        preview,
+        first_frame,
+        thumb_edge,
+        limit_mib,
+    )?;
+    Ok((image, lf))
+}
+
+fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 1 < bytes.len() {
+        while i < bytes.len() && bytes[i] != 0xff {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i] == 0xff {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+        if marker == 0xd9 || marker == 0xda {
+            break;
+        }
+        if matches!(marker, 0x01 | 0xd0..=0xd8) {
+            continue;
+        }
+        if i + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            break;
+        }
+        let is_sof = matches!(
+            marker,
+            0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf
+        );
+        if is_sof && seg_len >= 7 {
+            let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+            let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+            return (w > 0 && h > 0).then_some((w, h));
+        }
+        i += seg_len;
+    }
+    None
 }
 
 fn embedded_jpeg_thumbnail(image: &JxlImage) -> Option<Vec<u8>> {
@@ -437,55 +792,181 @@ fn extract_gps(exif: &exif::Exif) -> Option<[f64; 2]> {
     ((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)).then_some([lat, lon])
 }
 
-fn render_full_frame(
+fn render_frame_resilient(
     img: &mut JxlImage,
     index: usize,
-    full_region: jxl_oxide::CropInfo,
+    region: jxl_oxide::CropInfo,
 ) -> jxl_oxide::Result<jxl_oxide::Render> {
-    if img.current_image_region() != full_region {
-        img.set_image_region(full_region);
-        return img.render_frame_cropped(index);
+    if img.current_image_region() != region {
+        img.set_image_region(region);
     }
     match img.render_frame_cropped(index) {
         Ok(render) => Ok(render),
         Err(err) => {
-            // Long animations keep previously rendered keyframes cached in jxl-oxide.
+            // Fall back to NullCms once if an embedded ICC profile fails external CMS transform.
+            if img.original_icc().is_some() {
+                img.set_cms(jxl_oxide::NullCms);
+            }
             // Reset the cache once to reclaim budget and retry before propagating.
-            img.set_image_region(full_region);
+            img.set_image_region(region);
             img.render_frame_cropped(index).or(Err(err))
         }
     }
 }
 
+fn render_full_frame(
+    img: &mut JxlImage,
+    index: usize,
+    full_region: jxl_oxide::CropInfo,
+) -> jxl_oxide::Result<jxl_oxide::Render> {
+    render_frame_resilient(img, index, full_region)
+}
+
 impl Photo {
     pub fn open(file: File, name: &str, edge: u32, display: i32) -> Result<Self> {
+        Self::open_inner(file, name, edge, display, false)
+    }
+
+    pub fn open_progressive(file: File, name: &str, edge: u32, display: i32) -> Result<Self> {
+        Self::open_inner(file, name, edge, display, true)
+    }
+
+    fn open_inner(
+        file: File,
+        name: &str,
+        edge: u32,
+        display: i32,
+        progressive: bool,
+    ) -> Result<Self> {
         let mut input = BufReader::new(file);
+        loop {
+            match input.fill_buf() {
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
         let signature = input.fill_buf()?;
         if signature.starts_with(&[0xff, 0x0a])
             || signature.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n")
         {
+            let is_container = signature.starts_with(b"\0\0\0\x0c");
             let preview = display == -1;
-            let limit = if preview { 128 * 1024 } else { 256 * MIB + 1 };
-            let bundle = if display == 2 && signature.starts_with(b"\0\0\0\x0c") {
+            let is_thumb = display == -2 || display == -3;
+            // Dedicated per-session tracker for foreground viewer opens (display >= 0) and
+            // serialized thumbnail retries (display == -3) so background work cannot cause OOM.
+            let dedicated = display >= 0 || display == -3;
+            let (tracker, limit_mib) = session_tracker(dedicated);
+
+            if progressive && display >= 0 && display != 4 {
+                let mut chunk = vec![0u8; 128 * 1024];
+                let mut kept = 0;
+                let mut total = 0;
+                let (mut image, header_done) =
+                    init_jxl_header(&mut input, &tracker, &mut chunk, &mut kept, &mut total)?;
+                let mut paused = false;
+                if !header_done {
+                    loop {
+                        if can_pause_for_lf_preview(&image, limit_mib) {
+                            paused = true;
+                            break;
+                        }
+                        let n = read_retry(&mut input, &mut chunk[kept..])?;
+                        if n == 0 && kept == 0 {
+                            break;
+                        }
+                        total += n;
+                        if total > 256 * MIB {
+                            return Err("File exceeds the decoder input budget".into());
+                        }
+                        let used = match image.feed_bytes(&chunk[..kept + n]) {
+                            Ok(used) => used,
+                            Err(_) if image.is_loading_done() && image.num_loaded_keyframes() > 0 => {
+                                break;
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        if used == 0 && (n == 0 || n + kept == chunk.len()) {
+                            if image.is_loading_done() && image.num_loaded_keyframes() > 0 {
+                                break;
+                            }
+                            return Err("Incomplete JPEG XL container".into());
+                        }
+                        chunk.copy_within(used..kept + n, 0);
+                        kept = kept + n - used;
+                    }
+                    if !paused {
+                        if let Err(err) = image.finalize()
+                            && !(image.is_loading_done() && image.num_loaded_keyframes() > 0)
+                        {
+                            return Err(err);
+                        }
+                        if !image.is_loading_done() || image.num_loaded_keyframes() == 0 {
+                            return Err("Incomplete JPEG XL image".into());
+                        }
+                    }
+                }
+                if paused {
+                    let pending = PendingStream {
+                        input,
+                        chunk,
+                        kept,
+                        total,
+                        edge,
+                        display,
+                        is_container,
+                    };
+                    return Self::jxl_progressive(image, pending, tracker, limit_mib, dedicated);
+                }
+                let bundle = if display == 2 && is_container {
+                    crate::gainmap::bundle(input.get_ref()).ok().flatten()
+                } else {
+                    None
+                };
+                let mut photo = Self::jxl_with_state(
+                    image,
+                    None,
+                    None,
+                    edge,
+                    display,
+                    tracker,
+                    limit_mib,
+                    dedicated,
+                )?;
+                Self::attach_gainmap(&mut photo, bundle.as_deref(), edge);
+                return Ok(photo);
+            }
+
+            let limit = if preview {
+                PREVIEW_READ_LIMIT
+            } else {
+                256 * MIB + 1
+            };
+            let bundle = if display == 2 && is_container {
                 crate::gainmap::bundle(input.get_ref()).ok().flatten()
             } else {
                 None
             };
-            let image = read_jxl(input.take(limit as u64), preview, display == -2)?;
-            let mut photo = Self::jxl(image, edge, display)?;
-            if let Some((mut metadata, data)) = bundle.as_deref().and_then(crate::gainmap::parse)
-                && let Ok(map) =
-                    read_jxl(data, false, false).and_then(|image| Self::jxl(image, edge, 4))
-            {
-                metadata.width = map.info.output_width;
-                metadata.height = map.info.output_height;
-                photo.info.gainmap = Some(metadata);
-                photo.gainmap = Some(Box::new(map));
-                photo
-                    .info
-                    .details
-                    .push(("HDR".into(), "ISO 21496-1 gain map".into()));
-            }
+            let thumb_edge = if is_thumb { edge } else { 0 };
+            let (image, lf_render) = read_jxl_with_tracker(
+                input.take(limit as u64),
+                preview,
+                is_thumb,
+                thumb_edge,
+                &tracker,
+                limit_mib,
+            )?;
+            let mut photo = Self::jxl_with_state(
+                image,
+                lf_render,
+                None,
+                edge,
+                display,
+                tracker,
+                limit_mib,
+                dedicated,
+            )?;
+            Self::attach_gainmap(&mut photo, bundle.as_deref(), edge);
             return Ok(photo);
         }
         let is_jp2 = signature.starts_with(b"\0\0\0\x0cjP  \r\n\x87\n")
@@ -550,7 +1031,7 @@ impl Photo {
             (image, w, h, format!("{format:?}"))
         };
         let opaque = !image.color().has_alpha();
-        let target_edge = if display == -2 {
+        let target_edge = if display == -2 || display == -3 {
             tile_target_edge(width, height, edge)
         } else {
             edge
@@ -577,12 +1058,17 @@ impl Photo {
         }
         Ok(Self {
             gainmap: None,
+            deferred_gainmap: Mutex::new(None),
+            extra_info: Mutex::new(None),
             source: Source::Pixels(image.into_rgba8(), opaque),
             info: Info {
                 width,
                 height,
                 output_width,
                 output_height,
+                orientation: 1,
+                preview_width: 0,
+                preview_height: 0,
                 space: "SRGB",
                 half_float: false,
                 frames: 1,
@@ -601,10 +1087,32 @@ impl Photo {
         })
     }
 
-    fn jxl(mut image: JxlImage, edge: u32, display: i32) -> Result<Self> {
+    fn attach_gainmap(photo: &mut Self, bundle: Option<&[u8]>, edge: u32) {
+        if let Some((mut metadata, data)) = bundle.and_then(crate::gainmap::parse)
+            && let Ok(map) =
+                read_jxl(data, false, false).and_then(|image| Self::jxl(image, edge, 4))
+        {
+            metadata.width = map.info.output_width;
+            metadata.height = map.info.output_height;
+            photo.info.gainmap = Some(metadata);
+            photo.gainmap = Some(Box::new(map));
+            photo
+                .info
+                .details
+                .push(("HDR".into(), "ISO 21496-1 gain map".into()));
+        }
+    }
+
+    fn build_jxl_info(
+        image: &JxlImage,
+        edge: u32,
+        display: i32,
+        preview_dims: (u32, u32),
+    ) -> (Info, Encoding) {
         let hdr = image.hdr_type();
         let intent = RenderingIntent::Relative;
         let meta = &image.image_header().metadata;
+        let orientation = meta.orientation;
         let grayscale = meta.grayscale();
         let native_srgb = meta.colour_encoding.is_srgb();
         let (space, encoding) = match (display, hdr) {
@@ -614,8 +1122,10 @@ impl Photo {
             (1 | 2, _) if !native_srgb => ("DISPLAY_P3", Encoding::display_p3(intent)),
             _ => ("SRGB", Encoding::srgb(intent)),
         };
-        let half_float =
-            (1..=3).contains(&display) && (space != "SRGB" || meta.bit_depth.bits_per_sample() > 8);
+        // Android natively renders 8-bit Display P3 in ARGB_8888; reserve RGBA_F16 for
+        // HDR transfer functions (PQ/HLG) and >8-bit sources.
+        let half_float = (1..=3).contains(&display)
+            && (space.starts_with("BT2020") || meta.bit_depth.bits_per_sample() > 8);
         let width = image.width();
         let height = image.height();
         let frames = image.num_loaded_keyframes();
@@ -639,7 +1149,7 @@ impl Photo {
                     "Bit depth".into(),
                     format!("{} bits per sample", meta.bit_depth.bits_per_sample()),
                 ),
-                ("Frames".into(), frames.to_string()),
+                ("Frames".into(), frames.max(1).to_string()),
                 (
                     "Color encoding".into(),
                     format!("{:?}", meta.colour_encoding),
@@ -698,48 +1208,274 @@ impl Photo {
             ))
         }
         let reconstruct = image.jpeg_reconstruction_status() == JpegReconstructionStatus::Available;
-        let edge = if display == -2 {
+        let edge = if display == -2 || display == -3 {
             tile_target_edge(width, height, edge)
         } else {
             edge
         };
         let (output_width, output_height) = size(width, height, edge);
-        if display != 4 {
+        let info = Info {
+            width,
+            height,
+            output_width,
+            output_height,
+            orientation,
+            preview_width: preview_dims.0,
+            preview_height: preview_dims.1,
+            space,
+            half_float,
+            frames: frames.max(1),
+            loops,
+            channels,
+            gainmap: None,
+            reconstruct,
+            details,
+            camera_summary,
+            gps,
+        };
+        (info, encoding)
+    }
+
+    fn jxl(image: JxlImage, edge: u32, display: i32) -> Result<Self> {
+        let (tracker, limit_mib) = session_tracker(display >= 0 || display == -3);
+        Self::jxl_with_state(
+            image,
+            None,
+            None,
+            edge,
+            display,
+            tracker,
+            limit_mib,
+            display >= 0 || display == -3,
+        )
+    }
+
+    fn jxl_progressive(
+        mut image: JxlImage,
+        pending: PendingStream,
+        tracker: AllocTracker,
+        limit_mib: usize,
+        dedicated: bool,
+    ) -> Result<Self> {
+        let w = image.width();
+        let h = image.height();
+        let lf_edge = (w.max(h) / 8).clamp(384, 1024).min(pending.edge);
+        let preview_dims = size(w, h, lf_edge);
+        let (info, encoding) =
+            Self::build_jxl_info(&image, pending.edge, pending.display, preview_dims);
+        if pending.display != 4 {
             image.request_color_encoding(encoding);
         }
-        let preview = if frames == 0 {
+        Ok(Self {
+            gainmap: None,
+            deferred_gainmap: Mutex::new(None),
+            extra_info: Mutex::new(None),
+            source: Source::Jxl(Box::new(Mutex::new(JxlState {
+                img: image,
+                preview: None,
+                pending: Some(pending),
+                tracker,
+                limit_mib,
+                expanded: false,
+                dedicated_tracker: dedicated,
+            }))),
+            info,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn jxl_with_state(
+        mut image: JxlImage,
+        pre_rendered: Option<Box<jxl_oxide::Render>>,
+        pending: Option<PendingStream>,
+        edge: u32,
+        display: i32,
+        tracker: AllocTracker,
+        limit_mib: usize,
+        dedicated: bool,
+    ) -> Result<Self> {
+        let frames = image.num_loaded_keyframes();
+        let (info, encoding) = Self::build_jxl_info(&image, edge, display, (0, 0));
+        if pre_rendered.is_none() && display != 4 {
+            image.request_color_encoding(encoding);
+        }
+        let preview = if pre_rendered.is_some() {
+            pre_rendered
+        } else if frames == 0 && pending.is_none() {
             Some(Box::new(image.render_loading_frame()?))
         } else {
             None
         };
         Ok(Self {
             gainmap: None,
-            source: Source::Jxl(Box::new(Mutex::new(image)), preview),
-            info: Info {
-                width,
-                height,
-                output_width,
-                output_height,
-                space,
-                half_float,
-                frames: frames.max(1),
-                loops,
-                channels,
-                gainmap: None,
-                reconstruct,
-                details,
-                camera_summary,
-                gps,
-            },
+            deferred_gainmap: Mutex::new(None),
+            extra_info: Mutex::new(None),
+            source: Source::Jxl(Box::new(Mutex::new(JxlState {
+                img: image,
+                preview,
+                pending,
+                tracker,
+                limit_mib,
+                expanded: false,
+                dedicated_tracker: dedicated,
+            }))),
+            info,
         })
     }
 
+    pub fn info_json(&self) -> Result<String> {
+        let guard = self.extra_info.lock().unwrap_or_else(|e| e.into_inner());
+        let info = guard.as_ref().unwrap_or(&self.info);
+        Ok(serde_json::to_string(info)?)
+    }
+
+    pub fn gainmap_photo(&self) -> Option<Arc<Photo>> {
+        self.deferred_gainmap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn effective_frames(&self) -> usize {
+        self.extra_info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(self.info.frames, |i| i.frames)
+    }
+
+    fn effective_reconstruct(&self) -> bool {
+        self.extra_info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(self.info.reconstruct, |i| i.reconstruct)
+    }
+
+    fn has_gainmap(&self) -> bool {
+        self.gainmap.is_some()
+            || self
+                .deferred_gainmap
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+    }
+
+    fn finish_loading_locked(&self, state: &mut JxlState) -> Result<bool> {
+        let Some(mut pending) = state.pending.take() else {
+            return Ok(false);
+        };
+        finish_jxl_reading(
+            &mut state.img,
+            &mut pending.input,
+            &mut pending.chunk,
+            &mut pending.kept,
+            &mut pending.total,
+            false,
+            false,
+            0,
+            state.limit_mib,
+        )?;
+        let bundle = if pending.display == 2 && pending.is_container {
+            crate::gainmap::bundle(pending.input.get_ref()).ok().flatten()
+        } else {
+            None
+        };
+        let (mut full_info, _) =
+            Self::build_jxl_info(&state.img, pending.edge, pending.display, (0, 0));
+        if let Some((mut metadata, data)) = bundle.as_deref().and_then(crate::gainmap::parse)
+            && let Ok(map) =
+                read_jxl(data, false, false).and_then(|image| Self::jxl(image, pending.edge, 4))
+        {
+            metadata.width = map.info.output_width;
+            metadata.height = map.info.output_height;
+            full_info.gainmap = Some(metadata);
+            full_info
+                .details
+                .push(("HDR".into(), "ISO 21496-1 gain map".into()));
+            *self
+                .deferred_gainmap
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(map));
+        }
+        *self.extra_info.lock().unwrap_or_else(|e| e.into_inner()) = Some(full_info);
+        Ok(true)
+    }
+
+    pub fn finish_loading(&self) -> Result<bool> {
+        let Source::Jxl(state) = &self.source else {
+            return Ok(false);
+        };
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        self.finish_loading_locked(&mut state)
+    }
+
+    pub fn render_fast_preview(&self, out: &mut [u8], pitch: usize) -> Result<bool> {
+        let pw = self.info.preview_width as usize;
+        let ph = self.info.preview_height as usize;
+        if pw == 0 || ph == 0 {
+            return Ok(false);
+        }
+        let wide = self.info.half_float;
+        let stride = if wide { 8 } else { 4 };
+        if pw.checked_mul(stride).is_none_or(|min_pitch| pitch < min_pitch)
+            || pitch.checked_mul(ph).is_none_or(|len| out.len() != len)
+        {
+            return Err("Preview buffer size is invalid".into());
+        }
+        let Source::Jxl(state) = &self.source else {
+            return Ok(false);
+        };
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.pending.is_none() {
+            return Ok(false);
+        }
+        let rendered = match state.img.render_loading_frame() {
+            Ok(r) => r,
+            Err(_) => {
+                if state.img.original_icc().is_some() {
+                    state.img.set_cms(jxl_oxide::NullCms);
+                    match state.img.render_loading_frame() {
+                        Ok(r) => r,
+                        Err(_) => return Ok(false),
+                    }
+                } else {
+                    return Ok(false);
+                }
+            }
+        };
+        let associated = state
+            .img
+            .image_header()
+            .metadata
+            .ec_info
+            .iter()
+            .find_map(|ec| ec.alpha_associated())
+            .unwrap_or(false);
+        if !self.try_write_direct_f32(&state.img, 0, &rendered, associated, [pw, ph], out, pitch) {
+            let mut scratch = RowScratch::default();
+            self.write_rows(
+                [pw, ph, rendered.stream().height() as usize],
+                &rendered,
+                associated,
+                false,
+                0,
+                0,
+                out,
+                pitch,
+                &mut scratch,
+            )?;
+        }
+        Ok(true)
+    }
+
     pub fn exif_bytes(&self) -> Option<Vec<u8>> {
-        let Source::Jxl(image, _) = &self.source else {
+        let Source::Jxl(state) = &self.source else {
             return None;
         };
-        let image = image.lock().unwrap_or_else(|e| e.into_inner());
-        let AuxBoxData::Data(raw) = image.aux_boxes().first_exif().ok()? else {
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.finish_loading_locked(&mut state);
+        let AuxBoxData::Data(raw) = state.img.aux_boxes().first_exif().ok()? else {
             return None;
         };
         let tiff = raw.payload().get(raw.tiff_header_offset() as usize..)?;
@@ -751,36 +1487,84 @@ impl Photo {
 
     pub fn export(&self, writer: impl Write) -> Result<()> {
         match &self.source {
-            Source::Jxl(img, _) => img
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .reconstruct_jpeg(writer),
+            Source::Jxl(state) => {
+                let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+                self.finish_loading_locked(&mut state)?;
+                state.img.reconstruct_jpeg(writer)
+            }
             _ => Err("No JPEG reconstruction data".into()),
         }
     }
 
-    // A reconstructed camera JPEG can use Android's subsampled IDCT. Keep
-    // other orientations, HDR and extra channels on the JPEG XL renderer.
+    // A reconstructed camera JPEG can use Android's hardware/NEON subsampled IDCT.
+    // Keep HDR and extra-channel images on the JPEG XL renderer.
     pub fn thumbnail_jpeg(&self) -> Option<Vec<u8>> {
-        if self.info.frames != 1 || !self.info.channels.is_empty() {
+        if self.effective_frames() != 1 || !self.info.channels.is_empty() {
             return None;
         }
-        let Source::Jxl(image, _) = &self.source else {
+        let Source::Jxl(state) = &self.source else {
             return None;
         };
-        let image = image.lock().ok()?;
-        if image.image_header().metadata.orientation != 1 || image.hdr_type().is_some() {
+        let mut state = state.lock().ok()?;
+        let _ = self.finish_loading_locked(&mut state);
+        if state.img.hdr_type().is_some() {
             return None;
         }
-        if let Some(preview) = embedded_jpeg_thumbnail(&image) {
+        let orientation = state.img.image_header().metadata.orientation;
+        if orientation == 1
+            && let Some(preview) = embedded_jpeg_thumbnail(&state.img)
+            && let Some((pw, ph)) = jpeg_dimensions(&preview)
+            && pw >= self.info.output_width
+            && ph >= self.info.output_height
+        {
             return Some(preview);
         }
-        if !self.info.reconstruct {
+        if !self.effective_reconstruct() {
             return None;
         }
-        let mut writer = LimitedWriter::new(64 * 1024, 12 * MIB);
-        image.reconstruct_jpeg(&mut writer).ok()?;
+        let mut writer = LimitedWriter::new(64 * 1024, 16 * MIB);
+        state.img.reconstruct_jpeg(&mut writer).ok()?;
         Some(writer.buf)
+    }
+
+    // Full lossless reconstructed JPEG for fast hardware-accelerated full-screen opening
+    // on SDR 8-bit single-frame JXL files that carry a jbrd box.
+    pub fn reconstructed_jpeg(&self) -> Option<Vec<u8>> {
+        let Source::Jxl(state) = &self.source else {
+            return None;
+        };
+        let mut state = state.lock().ok()?;
+        let _ = self.finish_loading_locked(&mut state);
+        if !self.effective_reconstruct()
+            || self.effective_frames() != 1
+            || !self.info.channels.is_empty()
+            || self.info.half_float
+            || self.has_gainmap()
+        {
+            return None;
+        }
+        if state.img.hdr_type().is_some() {
+            return None;
+        }
+        let mut writer = LimitedWriter::new(128 * 1024, 24 * MIB);
+        state.img.reconstruct_jpeg(&mut writer).ok()?;
+        Some(writer.buf)
+    }
+
+    fn try_expand_tracker(state: &mut JxlState) -> bool {
+        if !state.dedicated_tracker || state.expanded {
+            return false;
+        }
+        let ceiling = jxl_budget().ceiling_mib;
+        if state.limit_mib >= ceiling {
+            return false;
+        }
+        state.img.set_image_region(jxl_oxide::CropInfo::default());
+        let extra = (ceiling - state.limit_mib).min(OOM_RETRY_STEP_MIB);
+        state.tracker.expand_limit(extra * MIB);
+        state.limit_mib += extra;
+        state.expanded = true;
+        true
     }
 
     pub fn render(&self, index: usize, channel: i32, out: &mut [u8], pitch: usize) -> Result<i64> {
@@ -790,12 +1574,14 @@ impl Photo {
         let stride = if wide { 8 } else { 4 };
         if w.checked_mul(stride).is_none_or(|min_pitch| pitch < min_pitch)
             || pitch.checked_mul(h).is_none_or(|len| out.len() != len)
-            || index >= self.info.frames
         {
             return Err("Frame buffer size or index is invalid".into());
         }
-        let (img, preview) = match &self.source {
+        let state_mutex = match &self.source {
             Source::Pixels(bitmap, opaque) => {
+                if index >= self.info.frames {
+                    return Err("Frame buffer size or index is invalid".into());
+                }
                 let raw = bitmap.as_raw();
                 if *opaque {
                     if pitch == w * 4 {
@@ -827,28 +1613,35 @@ impl Photo {
                 }
                 return Ok(0);
             }
-            Source::Jxl(img, preview) => (img, preview),
+            Source::Jxl(state) => state,
         };
-        let mut img = img.lock().unwrap_or_else(|e| e.into_inner());
-        let sw = img.width() as usize;
-        let sh = img.height() as usize;
-        let meta = &img.image_header().metadata;
+        let mut state = state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        self.finish_loading_locked(&mut state)?;
+        let frames = self.effective_frames();
+        if index >= frames {
+            return Err("Frame buffer size or index is invalid".into());
+        }
+        let sw = state.img.width() as usize;
+        let sh = state.img.height() as usize;
+        let meta = &state.img.image_header().metadata;
         let associated = meta
             .ec_info
             .iter()
             .find_map(|ec| ec.alpha_associated())
             .unwrap_or(false);
         let modular_8bit = meta.bit_depth.bits_per_sample() == 8
-            && img
+            && state
+                .img
                 .frame_header(index)
                 .is_some_and(|fh| fh.encoding == jxl_oxide::frame::Encoding::Modular);
-        let band_pixels = band_pixel_budget(jxl_budget().mib);
+        let band_pixels = band_pixel_budget(state.limit_mib);
+        let has_preview = state.preview.is_some();
         // A tile-sized output alone doesn't reduce the full-resolution
         // decoder buffers. Limit working memory for large single-frame images
         // without invalidating inter-frame caches on animations.
-        let use_bands = preview.is_none()
+        let use_bands = !has_preview
             && channel < 0
-            && self.info.frames == 1
+            && frames == 1
             && (sw as u64 * sh as u64) > band_pixels;
         let full_region = jxl_oxide::CropInfo {
             left: 0,
@@ -857,8 +1650,8 @@ impl Photo {
             height: sh as u32,
         };
         let frame_duration = if use_bands {
-            self.render_banded_with_fallback(
-                &mut img,
+            match self.render_banded_with_fallback(
+                &mut state.img,
                 index,
                 [w, h, sw, sh],
                 associated,
@@ -866,58 +1659,96 @@ impl Photo {
                 band_pixels,
                 out,
                 pitch,
-            )?
-        } else if let Some(partial) = preview {
-            if channel >= 0 {
-                return self.render_extra_channel(&img, partial, channel as usize, out, pitch);
+            ) {
+                Ok(dur) => dur,
+                Err(err) if is_alloc_error(&*err) && Self::try_expand_tracker(&mut state) => self
+                    .render_banded_with_fallback(
+                        &mut state.img,
+                        index,
+                        [w, h, sw, sh],
+                        associated,
+                        modular_8bit,
+                        band_pixels,
+                        out,
+                        pitch,
+                    )
+                    .map_err(|_| err)?,
+                Err(err) => return Err(err),
             }
-            let mut scratch = RowScratch::default();
-            self.write_rows(
-                [w, h, partial.stream().height() as usize],
-                partial,
-                associated,
-                modular_8bit,
-                0,
-                0,
-                out,
-                pitch,
-                &mut scratch,
-            )?;
+        } else if has_preview {
+            let JxlState { img, preview, .. } = &*state;
+            let partial = preview.as_ref().unwrap();
+            if channel >= 0 {
+                return self.render_extra_channel(img, partial, channel as usize, out, pitch);
+            }
+            if !self.try_write_direct_f32(img, index, partial, associated, [w, h], out, pitch) {
+                let mut scratch = RowScratch::default();
+                self.write_rows(
+                    [w, h, partial.stream().height() as usize],
+                    partial,
+                    associated,
+                    modular_8bit,
+                    0,
+                    0,
+                    out,
+                    pitch,
+                    &mut scratch,
+                )?;
+            }
             partial.duration()
         } else {
-            match render_full_frame(&mut img, index, full_region) {
+            let full_res = match render_full_frame(&mut state.img, index, full_region) {
+                Ok(full) => Ok(full),
+                Err(err) if is_alloc_error(&*err) && Self::try_expand_tracker(&mut state) => {
+                    render_full_frame(&mut state.img, index, full_region).or(Err(err))
+                }
+                Err(err) => Err(err),
+            };
+            match full_res {
                 Ok(full) => {
                     if channel >= 0 {
                         return self.render_extra_channel(
-                            &img,
+                            &state.img,
                             &full,
                             channel as usize,
                             out,
                             pitch,
                         );
                     }
-                    let mut scratch = RowScratch::default();
-                    self.write_rows(
-                        [w, h, full.stream().height() as usize],
+                    if !self.try_write_direct_f32(
+                        &state.img,
+                        index,
                         &full,
                         associated,
-                        modular_8bit,
-                        0,
-                        0,
+                        [w, h],
                         out,
                         pitch,
-                        &mut scratch,
-                    )?;
+                    ) {
+                        let mut scratch = RowScratch::default();
+                        self.write_rows(
+                            [w, h, full.stream().height() as usize],
+                            &full,
+                            associated,
+                            modular_8bit,
+                            0,
+                            0,
+                            out,
+                            pitch,
+                            &mut scratch,
+                        )?;
+                    }
                     full.duration()
                 }
-                Err(err) if channel < 0 && (sw as u64 * sh as u64) > BASE_BAND_PIXELS => self
+                Err(err) if channel < 0 && (sw as u64 * sh as u64) > MIN_BAND_PIXELS => self
                     .render_banded_with_fallback(
-                        &mut img,
+                        &mut state.img,
                         index,
                         [w, h, sw, sh],
                         associated,
                         modular_8bit,
-                        BASE_BAND_PIXELS,
+                        BASE_BAND_PIXELS
+                            .min((sw as u64 * sh as u64) / 2)
+                            .max(MIN_BAND_PIXELS),
                         out,
                         pitch,
                     )
@@ -925,7 +1756,8 @@ impl Photo {
                 Err(err) => return Err(err),
             }
         };
-        let delay = img
+        let delay = state
+            .img
             .image_header()
             .metadata
             .animation
@@ -935,6 +1767,11 @@ impl Photo {
                     / a.tps_numerator.max(1) as f64)
                     .round() as i64
             });
+        // Release full-resolution cached grids immediately after single-frame renders so
+        // open viewer sessions don't pin 150-400 MiB of decoded planes in native RAM.
+        if frames == 1 && channel < 0 && !has_preview {
+            state.img.set_image_region(jxl_oxide::CropInfo::default());
+        }
         Ok(delay)
     }
 
@@ -1010,6 +1847,7 @@ impl Photo {
                 Ok(duration) => return Ok(duration),
                 Err(_) if budget > BASE_BAND_PIXELS => budget = BASE_BAND_PIXELS,
                 Err(_) if budget > BASE_BAND_PIXELS / 2 => budget = BASE_BAND_PIXELS / 2,
+                Err(_) if budget > MIN_BAND_PIXELS => budget = MIN_BAND_PIXELS,
                 Err(err) => return Err(err),
             }
         }
@@ -1027,6 +1865,39 @@ impl Photo {
         out: &mut [u8],
         pitch: usize,
     ) -> Result<u32> {
+        self.render_banded_crop(
+            img,
+            index,
+            jxl_oxide::CropInfo {
+                left: 0,
+                top: 0,
+                width: sw as u32,
+                height: sh as u32,
+            },
+            [w, h],
+            associated,
+            modular_8bit,
+            band_pixels,
+            out,
+            pitch,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_banded_crop(
+        &self,
+        img: &mut JxlImage,
+        index: usize,
+        crop: jxl_oxide::CropInfo,
+        [w, h]: [usize; 2],
+        associated: bool,
+        modular_8bit: bool,
+        band_pixels: u64,
+        out: &mut [u8],
+        pitch: usize,
+    ) -> Result<u32> {
+        let sw = crop.width as usize;
+        let sh = crop.height as usize;
         let max_src_rows = (band_pixels / sw.max(1) as u64).max(1) as usize;
         let group_dim = img
             .frame_header(index)
@@ -1039,23 +1910,21 @@ impl Photo {
             let top = sample_coord(y, sh, h);
             let mut target_bottom = (top + max_src_rows).min(sh);
             if target_bottom < sh {
-                let aligned = (target_bottom / group_dim) * group_dim;
-                if aligned > top {
-                    target_bottom = aligned;
+                let abs_bottom = crop.top as usize + target_bottom;
+                let aligned_abs = (abs_bottom / group_dim) * group_dim;
+                if aligned_abs > crop.top as usize + top {
+                    target_bottom = aligned_abs - crop.top as usize;
                 }
             }
             let end = band_end_row(y, h, sh, target_bottom);
             let bottom = sample_coord(end - 1, sh, h) + 1;
             let region = jxl_oxide::CropInfo {
-                left: 0,
-                top: top as u32,
-                width: sw as u32,
+                left: crop.left,
+                top: crop.top + top as u32,
+                width: crop.width,
                 height: (bottom - top) as u32,
             };
-            if img.current_image_region() != region {
-                img.set_image_region(region);
-            }
-            let render = img.render_frame_cropped(index)?;
+            let render = render_frame_resilient(img, index, region)?;
             self.write_rows(
                 [w, h, sh],
                 &render,
@@ -1080,10 +1949,11 @@ impl Photo {
         out: &mut [u8],
         pitch: usize,
     ) -> Result<()> {
-        let Source::Jxl(img, _) = &self.source else {
+        let Source::Jxl(state) = &self.source else {
             return Err("Region decode requires JPEG XL".into());
         };
-        let mut img = img.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        self.finish_loading_locked(&mut state)?;
         let stride = if self.info.half_float { 8 } else { 4 };
         if output.contains(&0)
             || crop.width == 0
@@ -1091,11 +1961,11 @@ impl Photo {
             || crop
                 .left
                 .checked_add(crop.width)
-                .is_none_or(|x| x > img.width())
+                .is_none_or(|x| x > state.img.width())
             || crop
                 .top
                 .checked_add(crop.height)
-                .is_none_or(|y| y > img.height())
+                .is_none_or(|y| y > state.img.height())
             || output[0] > crop.width as usize
             || output[1] > crop.height as usize
             || output[0]
@@ -1107,32 +1977,276 @@ impl Photo {
         {
             return Err("Invalid detail region".into());
         }
-        let meta = &img.image_header().metadata;
+        let meta = &state.img.image_header().metadata;
         let associated = meta
             .ec_info
             .iter()
             .find_map(|ec| ec.alpha_associated())
             .unwrap_or(false);
         let modular_8bit = meta.bit_depth.bits_per_sample() == 8
-            && img
+            && state
+                .img
                 .frame_header(0)
                 .is_some_and(|fh| fh.encoding == jxl_oxide::frame::Encoding::Modular);
-        if img.current_image_region() != crop {
-            img.set_image_region(crop);
+        let crop_pixels = crop.width as u64 * crop.height as u64;
+        let band_pixels = band_pixel_budget(state.limit_mib);
+        if crop_pixels > band_pixels {
+            return self
+                .render_banded_crop(
+                    &mut state.img,
+                    0,
+                    crop,
+                    output,
+                    associated,
+                    modular_8bit,
+                    band_pixels,
+                    out,
+                    pitch,
+                )
+                .map(|_| ());
         }
-        let frame = img.render_frame_cropped(0)?;
-        let mut scratch = RowScratch::default();
-        self.write_rows(
-            [output[0], output[1], crop.height as usize],
-            &frame,
-            associated,
-            modular_8bit,
-            0,
-            0,
-            out,
-            pitch,
-            &mut scratch,
-        )
+        let frame_res = match render_frame_resilient(&mut state.img, 0, crop) {
+            Ok(frame) => Ok(frame),
+            Err(err) if is_alloc_error(&*err) && Self::try_expand_tracker(&mut state) => {
+                render_frame_resilient(&mut state.img, 0, crop).or(Err(err))
+            }
+            Err(err) => Err(err),
+        };
+        match frame_res {
+            Ok(frame) => {
+                let mut scratch = RowScratch::default();
+                self.write_rows(
+                    [output[0], output[1], crop.height as usize],
+                    &frame,
+                    associated,
+                    modular_8bit,
+                    0,
+                    0,
+                    out,
+                    pitch,
+                    &mut scratch,
+                )
+            }
+            Err(err) if crop_pixels > MIN_BAND_PIXELS => self
+                .render_banded_crop(
+                    &mut state.img,
+                    0,
+                    crop,
+                    output,
+                    associated,
+                    modular_8bit,
+                    BASE_BAND_PIXELS.min(crop_pixels / 2).max(MIN_BAND_PIXELS),
+                    out,
+                    pitch,
+                )
+                .map(|_| ())
+                .map_err(|_| err),
+            Err(err) => Err(err),
+        }
+    }
+
+    // Direct planar F32 sampling for full-frame renders: skips ImageStream per-sample dispatch
+    // and untouched rows/columns (up to ~100x less work when downscaling 12-48 MP photos).
+    #[allow(clippy::too_many_arguments)]
+    fn try_write_direct_f32(
+        &self,
+        img: &JxlImage,
+        index: usize,
+        render: &jxl_oxide::Render,
+        associated: bool,
+        [w, h]: [usize; 2],
+        out: &mut [u8],
+        pitch: usize,
+    ) -> bool {
+        let orientation = render.orientation();
+        if !(1..=8).contains(&orientation) {
+            return false;
+        }
+        let header = img.image_header();
+        let orig_w = header.size.width as usize;
+        let orig_h = header.size.height as usize;
+        let sw = img.width() as usize;
+        let sh = img.height() as usize;
+        let Some(fh) = img
+            .frame_header(index)
+            .or_else(|| img.frame(0).map(|f| f.header()))
+        else {
+            return false;
+        };
+        if fh.have_crop
+            || fh.x0 != 0
+            || fh.y0 != 0
+            || fh.width as usize != orig_w
+            || fh.height as usize != orig_h
+            || fh.upsampling != 1
+        {
+            return false;
+        }
+        let (ec_defs, ec_bufs) = render.extra_channels();
+        let mut alpha_plane: Option<&jxl_oxide::AlignedGrid<f32>> = None;
+        for (ec_idx, ec) in ec_defs.iter().enumerate() {
+            if ec.is_black() || (img.render_spot_color() && ec.is_spot_colour()) {
+                return false;
+            }
+            if ec.is_alpha() && alpha_plane.is_none() {
+                if header.metadata.ec_info.get(ec_idx).is_none_or(|i| i.dim_shift != 0)
+                    || fh.ec_upsampling.get(ec_idx).copied().unwrap_or(1) != 1
+                {
+                    return false;
+                }
+                let Some(grid) = ec_bufs.get(ec_idx).and_then(|b| b.as_float()) else {
+                    return false;
+                };
+                if grid.width() < orig_w || grid.height() < orig_h {
+                    return false;
+                }
+                alpha_plane = Some(grid);
+            }
+        }
+        let color = render.color_channels();
+        let planes: [&[f32]; 4];
+        let plane_w: usize;
+        let channels: usize;
+        match color {
+            [c0] => {
+                let Some(g0) = c0.as_float() else {
+                    return false;
+                };
+                if g0.width() < orig_w || g0.height() < orig_h {
+                    return false;
+                }
+                plane_w = g0.width();
+                if let Some(ga) = alpha_plane {
+                    if ga.width() != plane_w {
+                        return false;
+                    }
+                    planes = [g0.buf(), ga.buf(), &[], &[]];
+                    channels = 2;
+                } else {
+                    planes = [g0.buf(), &[], &[], &[]];
+                    channels = 1;
+                }
+            }
+            [c0, c1, c2] => {
+                let (Some(g0), Some(g1), Some(g2)) = (c0.as_float(), c1.as_float(), c2.as_float())
+                else {
+                    return false;
+                };
+                plane_w = g0.width();
+                if plane_w < orig_w
+                    || g0.height() < orig_h
+                    || g1.width() != plane_w
+                    || g1.height() < orig_h
+                    || g2.width() != plane_w
+                    || g2.height() < orig_h
+                {
+                    return false;
+                }
+                if let Some(ga) = alpha_plane {
+                    if ga.width() != plane_w {
+                        return false;
+                    }
+                    planes = [g0.buf(), g1.buf(), g2.buf(), ga.buf()];
+                    channels = 4;
+                } else {
+                    planes = [g0.buf(), g1.buf(), g2.buf(), &[]];
+                    channels = 3;
+                }
+            }
+            _ => return false,
+        }
+
+        let wide = self.info.half_float;
+        let x_map: Vec<usize> = if orientation <= 4 {
+            (0..w)
+                .map(|x| {
+                    let sx = sample_coord(x, sw, w);
+                    if orientation == 2 || orientation == 3 {
+                        sw - sx - 1
+                    } else {
+                        sx
+                    }
+                })
+                .collect()
+        } else {
+            (0..w)
+                .map(|x| {
+                    let sx = sample_coord(x, sw, w);
+                    let oy = if orientation == 6 || orientation == 7 {
+                        sw - sx - 1
+                    } else {
+                        sx
+                    };
+                    oy * plane_w
+                })
+                .collect()
+        };
+
+        let render_stripe = |start_y: usize, stripe: &mut [u8]| {
+            let mut rgba_row = if wide { vec![0.0f32; w * 4] } else { Vec::new() };
+            let mut f16_row = if wide {
+                vec![f16::ZERO; w * 4]
+            } else {
+                Vec::new()
+            };
+            for (local_y, dst_row) in stripe.chunks_exact_mut(pitch).enumerate() {
+                let sy = sample_coord(start_y + local_y, sh, h);
+                if orientation <= 4 {
+                    let oy = if orientation == 3 || orientation == 4 {
+                        sh - sy - 1
+                    } else {
+                        sy
+                    };
+                    let row_off = oy * plane_w;
+                    pack_direct_f32_row(
+                        dst_row,
+                        w,
+                        planes,
+                        channels,
+                        associated,
+                        wide,
+                        &x_map,
+                        row_off,
+                        false,
+                        &mut rgba_row,
+                        &mut f16_row,
+                    );
+                } else {
+                    let ox = if orientation == 7 || orientation == 8 {
+                        sh - sy - 1
+                    } else {
+                        sy
+                    };
+                    pack_direct_f32_row(
+                        dst_row,
+                        w,
+                        planes,
+                        channels,
+                        associated,
+                        wide,
+                        &x_map,
+                        ox,
+                        true,
+                        &mut rgba_row,
+                        &mut f16_row,
+                    );
+                }
+            }
+        };
+
+        if w * h >= 200_000 && h >= 64 && img.pool().is_multithreaded() {
+            let stripe_rows = h.div_ceil(8).max(16);
+            let tasks: Vec<(usize, &mut [u8])> = out
+                .chunks_mut(stripe_rows * pitch)
+                .enumerate()
+                .map(|(idx, chunk)| (idx * stripe_rows, chunk))
+                .collect();
+            img.pool()
+                .for_each_vec(tasks, |(start_y, chunk)| render_stripe(start_y, chunk));
+        } else {
+            render_stripe(0, out);
+        }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1272,6 +2386,136 @@ fn write_f16_row(dest: &mut [u8], rgba_row: &[f32], f16_row: &mut [f16]) {
         .zip(f16_row.reinterpret_cast())
     {
         *dst = bits.to_ne_bytes();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_direct_f32_row(
+    dst_row: &mut [u8],
+    w: usize,
+    planes: [&[f32]; 4],
+    channels: usize,
+    associated: bool,
+    wide: bool,
+    x_map: &[usize],
+    base: usize,
+    _transposed: bool,
+    rgba_row: &mut [f32],
+    f16_row: &mut [f16],
+) {
+    if !wide {
+        let dst_px = dst_row[..w * 4].as_chunks_mut::<4>().0;
+        match (channels, associated) {
+            (3, _) => {
+                let (p0, p1, p2) = (planes[0], planes[1], planes[2]);
+                for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
+                    let idx = base + xm;
+                    *dst = [to_u8(p0[idx]), to_u8(p1[idx]), to_u8(p2[idx]), 255];
+                }
+            }
+            (4, true) => {
+                let (p0, p1, p2, p3) = (planes[0], planes[1], planes[2], planes[3]);
+                for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
+                    let idx = base + xm;
+                    *dst = [
+                        to_u8(p0[idx]),
+                        to_u8(p1[idx]),
+                        to_u8(p2[idx]),
+                        to_u8(p3[idx]),
+                    ];
+                }
+            }
+            (4, false) => {
+                let (p0, p1, p2, p3) = (planes[0], planes[1], planes[2], planes[3]);
+                for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
+                    let idx = base + xm;
+                    let a = p3[idx];
+                    *dst = [
+                        to_u8(p0[idx] * a),
+                        to_u8(p1[idx] * a),
+                        to_u8(p2[idx] * a),
+                        to_u8(a),
+                    ];
+                }
+            }
+            (1, _) => {
+                let p0 = planes[0];
+                for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
+                    let c = to_u8(p0[base + xm]);
+                    *dst = [c, c, c, 255];
+                }
+            }
+            (2, true) => {
+                let (p0, p1) = (planes[0], planes[1]);
+                for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
+                    let idx = base + xm;
+                    let c = to_u8(p0[idx]);
+                    *dst = [c, c, c, to_u8(p1[idx])];
+                }
+            }
+            (2, false) => {
+                let (p0, p1) = (planes[0], planes[1]);
+                for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
+                    let idx = base + xm;
+                    let a = p1[idx];
+                    let c = to_u8(p0[idx] * a);
+                    *dst = [c, c, c, to_u8(a)];
+                }
+            }
+            _ => unreachable!(),
+        }
+    } else {
+        let dst_px = rgba_row[..w * 4].as_chunks_mut::<4>().0;
+        match (channels, associated) {
+            (3, _) => {
+                let (p0, p1, p2) = (planes[0], planes[1], planes[2]);
+                for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
+                    let idx = base + xm;
+                    *dst = [p0[idx], p1[idx], p2[idx], 1.0];
+                }
+            }
+            (4, true) => {
+                let (p0, p1, p2, p3) = (planes[0], planes[1], planes[2], planes[3]);
+                for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
+                    let idx = base + xm;
+                    *dst = [p0[idx], p1[idx], p2[idx], p3[idx]];
+                }
+            }
+            (4, false) => {
+                let (p0, p1, p2, p3) = (planes[0], planes[1], planes[2], planes[3]);
+                for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
+                    let idx = base + xm;
+                    let a = p3[idx];
+                    *dst = [p0[idx] * a, p1[idx] * a, p2[idx] * a, a];
+                }
+            }
+            (1, _) => {
+                let p0 = planes[0];
+                for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
+                    let v = p0[base + xm];
+                    *dst = [v, v, v, 1.0];
+                }
+            }
+            (2, true) => {
+                let (p0, p1) = (planes[0], planes[1]);
+                for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
+                    let idx = base + xm;
+                    let v = p0[idx];
+                    *dst = [v, v, v, p1[idx]];
+                }
+            }
+            (2, false) => {
+                let (p0, p1) = (planes[0], planes[1]);
+                for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
+                    let idx = base + xm;
+                    let a = p1[idx];
+                    let v = p0[idx] * a;
+                    *dst = [v, v, v, a];
+                }
+            }
+            _ => unreachable!(),
+        }
+        write_f16_row(&mut dst_row[..w * 8], rgba_row, f16_row);
     }
 }
 
@@ -1509,9 +2753,20 @@ mod tests {
         assert_eq!(jxl_budget_mib(0, false, true), 384);
         assert_eq!(jxl_budget_mib(2 * gib, false, true), 512);
         assert_eq!(jxl_budget_mib(3 * gib, false, true), 768);
-        assert_eq!(jxl_budget_mib(16 * gib, false, true), 768);
+        assert_eq!(jxl_budget_mib(8 * gib, false, true), 1536);
+        assert_eq!(jxl_budget_mib(16 * gib, false, true), 1536);
         assert_eq!(jxl_budget_mib(16 * gib, true, true), 384);
         assert_eq!(jxl_budget_mib(16 * gib, false, false), 384);
+
+        assert_eq!(foreground_jxl_budget_mib(0, false, true), 1024);
+        assert_eq!(foreground_jxl_budget_mib(4 * gib, false, true), 1024);
+        assert_eq!(foreground_jxl_budget_mib(12 * gib, false, true), 2048);
+        assert_eq!(foreground_jxl_budget_mib(16 * gib, false, true), 2048);
+        assert_eq!(foreground_jxl_budget_mib(16 * gib, true, true), 512);
+        assert_eq!(foreground_jxl_budget_mib(16 * gib, false, false), 512);
+
+        assert_eq!(hard_ceiling_mib(12 * gib, false, true), 2560);
+        assert_eq!(hard_ceiling_mib(16 * gib, true, true), 640);
     }
     #[test]
     fn lossless_alpha_and_extra_channel() {
@@ -1674,12 +2929,12 @@ mod tests {
             let p = open("bands.jxl", edge, 0);
             let (w, h) = (p.info.output_width as usize, p.info.output_height as usize);
             let mut pixels = vec![0; w * h * 4];
-            let Source::Jxl(img, _) = &p.source else {
+            let Source::Jxl(state) = &p.source else {
                 panic!("expected JXL");
             };
-            let mut img = img.lock().unwrap();
-            let (sw, sh) = (img.width() as usize, img.height() as usize);
-            p.render_banded(&mut img, 0, [w, h, sw, sh], false, true, budget, &mut pixels, w * 4)
+            let mut state = state.lock().unwrap();
+            let (sw, sh) = (state.img.width() as usize, state.img.height() as usize);
+            p.render_banded(&mut state.img, 0, [w, h, sw, sh], false, true, budget, &mut pixels, w * 4)
                 .unwrap();
             for (i, px) in pixels.as_chunks::<4>().0.iter().enumerate() {
                 let x = sample_coord(i % w, 2051, w);
@@ -1711,10 +2966,10 @@ mod tests {
             assert_eq!(p.render(1, -1, &mut bytes, 16).unwrap(), 250);
             assert_eq!(&bytes[..4], &[0, 0, 255, 255]);
         }
-        let Source::Jxl(img, _) = &p.source else {
+        let Source::Jxl(state) = &p.source else {
             panic!("expected JXL");
         };
-        assert_eq!(img.lock().unwrap().current_image_region(), full);
+        assert_eq!(state.lock().unwrap().img.current_image_region(), full);
     }
 
     #[test]
@@ -1825,11 +3080,16 @@ mod tests {
         let make_photo = |img: image::RgbaImage, opaque: bool| Photo {
             source: Source::Pixels(img, opaque),
             gainmap: None,
+            deferred_gainmap: Mutex::new(None),
+            extra_info: Mutex::new(None),
             info: Info {
                 width: 2,
                 height: 2,
                 output_width: 2,
                 output_height: 2,
+                orientation: 1,
+                preview_width: 0,
+                preview_height: 0,
                 space: "SRGB",
                 half_float: false,
                 frames: 1,
@@ -2294,5 +3554,151 @@ mod tests {
         // JXL without EXIF box and non-JXL images return None.
         assert!(open("alpha.jxl", 64, 0).exif_bytes().is_none());
         assert!(open("lossless.jp2", 64, 0).exif_bytes().is_none());
+    }
+
+    #[test]
+    fn trailing_padding_and_corrupt_aux_box_after_codestream_still_decode() {
+        let base = wrap_jxl_with_exif(
+            include_bytes!("../tests/fixtures/alpha.jxl"),
+            &build_exif_raw(&[ascii_field(exif::Tag::Make, b"Test")]),
+        );
+
+        // Trailing 3 padding bytes after final box.
+        let mut padded = base.clone();
+        padded.extend_from_slice(&[0u8, 0u8, 0u8]);
+        let padded_file = TempTestFile::new("jxl", &padded);
+        let p = Photo::open(padded_file.open_file(), "padded.jxl", 64, 0).unwrap();
+        assert_eq!((p.info.width, p.info.height), (10, 6));
+        let mut out = vec![0u8; 10 * 6 * 4];
+        p.render(0, -1, &mut out, 40).unwrap();
+        assert_eq!(&out[..8], &[0, 255, 30, 255, 128, 0, 0, 128]);
+
+        // Corrupt trailing brob box (too small: 2-byte payload < 4-byte brob type header).
+        let mut corrupt_aux = base;
+        corrupt_aux.extend_from_slice(&10u32.to_be_bytes());
+        corrupt_aux.extend_from_slice(b"brob");
+        corrupt_aux.extend_from_slice(&[0xde, 0xad]);
+        let aux_file = TempTestFile::new("jxl", &corrupt_aux);
+        let p2 = Photo::open(aux_file.open_file(), "corrupt_aux.jxl", 64, -2).unwrap();
+        let mut out2 = vec![0u8; p2.info.output_width as usize * p2.info.output_height as usize * 4];
+        p2.render(0, -1, &mut out2, p2.info.output_width as usize * 4)
+            .unwrap();
+    }
+
+    #[test]
+    fn jpeg_dimensions_parses_sof_and_reconstructed_jpeg_works() {
+        let original = include_bytes!("../tests/fixtures/original.jpg");
+        let dims = jpeg_dimensions(original).expect("valid JPEG dimensions");
+        assert!(dims.0 > 0 && dims.1 > 0);
+        assert!(jpeg_dimensions(&[]).is_none());
+        assert!(jpeg_dimensions(&[0xff, 0xd8, 0xff, 0xd9]).is_none());
+
+        let jxl_view = open("jpeg.jxl", 100, 1);
+        assert!(!jxl_view.info.half_float);
+        assert_eq!(
+            jxl_view.reconstructed_jpeg().as_deref(),
+            Some(original.as_slice())
+        );
+        assert!(open("alpha.jxl", 100, 1).reconstructed_jpeg().is_none());
+        assert!(open("pq.jxl", 4, 2).reconstructed_jpeg().is_none());
+        assert!(open("gainmap.jxl", 32, 2).reconstructed_jpeg().is_none());
+    }
+
+    #[test]
+    fn direct_f32_path_matches_image_stream_bit_exact() {
+        for (fixture, edge, display) in [
+            ("jpeg.jxl", 100, 1),
+            ("jpeg.jxl", 4, -2),
+            ("pq.jxl", 4, 2),
+            ("hlg.jxl", 4, 2),
+            ("alpha.jxl", 10, 0),
+        ] {
+            let p = open(fixture, edge, display);
+            let w = p.info.output_width as usize;
+            let h = p.info.output_height as usize;
+            let stride = if p.info.half_float { 8 } else { 4 };
+            let pitch = w * stride;
+            let mut via_render = vec![0u8; pitch * h];
+            p.render(0, -1, &mut via_render, pitch).unwrap();
+
+            let Source::Jxl(state) = &p.source else {
+                panic!("expected JXL");
+            };
+            let mut state = state.lock().unwrap();
+            let full_region = jxl_oxide::CropInfo {
+                left: 0,
+                top: 0,
+                width: state.img.width(),
+                height: state.img.height(),
+            };
+            let rendered = render_full_frame(&mut state.img, 0, full_region).unwrap();
+            let associated = state
+                .img
+                .image_header()
+                .metadata
+                .ec_info
+                .iter()
+                .find_map(|ec| ec.alpha_associated())
+                .unwrap_or(false);
+            let mut via_stream = vec![0u8; pitch * h];
+            let mut scratch = RowScratch::default();
+            p.write_rows(
+                [w, h, rendered.stream().height() as usize],
+                &rendered,
+                associated,
+                false,
+                0,
+                0,
+                &mut via_stream,
+                pitch,
+                &mut scratch,
+            )
+            .unwrap();
+            assert_eq!(via_render, via_stream, "mismatch for {fixture} edge={edge} display={display}");
+        }
+    }
+
+    #[test]
+    fn banded_crop_matches_single_shot_render_region() {
+        let p = open("bands.jxl", 2051, 0);
+        let crop = jxl_oxide::CropInfo {
+            left: 120,
+            top: 210,
+            width: 900,
+            height: 700,
+        };
+        let output = [300usize, 233usize];
+        let pitch = output[0] * 4;
+        let mut single = vec![0u8; pitch * output[1]];
+        p.render_region(crop, output, &mut single, pitch).unwrap();
+
+        let Source::Jxl(state) = &p.source else {
+            panic!("expected JXL");
+        };
+        let mut state = state.lock().unwrap();
+        let mut banded = vec![0u8; pitch * output[1]];
+        p.render_banded_crop(&mut state.img, 0, crop, output, false, true, 150_000, &mut banded, pitch)
+            .unwrap();
+        assert_eq!(single, banded);
+    }
+
+    #[test]
+    fn single_frame_render_releases_cached_region_and_progressive_open_works() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join("metadata.jxl");
+        let p = Photo::open_progressive(File::open(&path).unwrap(), "metadata.jxl", 128, 1).unwrap();
+        let mut pixels = vec![0u8; p.info.output_width as usize * p.info.output_height as usize * 4];
+        p.render(0, -1, &mut pixels, p.info.output_width as usize * 4)
+            .unwrap();
+        let json = p.info_json().unwrap();
+        assert!(json.contains("Rosper test camera"));
+        let Source::Jxl(state) = &p.source else {
+            panic!("expected JXL");
+        };
+        assert_eq!(
+            state.lock().unwrap().img.current_image_region(),
+            jxl_oxide::CropInfo::default()
+        );
     }
 }

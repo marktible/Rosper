@@ -1004,12 +1004,15 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     h.image = new ImageView(a);
     h.image.setScaleType(ImageView.ScaleType.CENTER_CROP);
     tile.addView(h.image, -1, -1);
-    h.fallback = Ui.label(a, "", 12, mutedColor);
+    h.fallback = Ui.label(a, "", 11, mutedColor);
     h.fallback.setGravity(Gravity.CENTER);
-    h.fallback.setPadding(pad8, 0, pad8, 0);
+    h.fallback.setMaxLines(2);
+    h.fallback.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+    h.fallback.setAlpha(0.75f);
+    h.fallback.setPadding(pad8, a.dp(24), pad8, a.dp(28));
     h.fallback.setVisibility(View.GONE);
     h.fallback.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-    tile.addView(h.fallback, -1, -1);
+    tile.addView(h.fallback, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
     h.badge = Ui.label(a, "", 11, 0xffffffff);
     h.badge.setBackground(Ui.shape(NORMAL_BADGE_COLOR, badgeRadius));
     h.badge.setPadding(pad7, pad3, pad7, pad3);
@@ -1440,6 +1443,10 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     }
     if (h.expiry != null) h.expiry.setVisibility(View.GONE);
     if (h.favHeart != null) h.favHeart.setVisibility(View.GONE);
+    if (h.fallback != null) {
+      h.fallback.setVisibility(View.GONE);
+      h.fallback.setText("");
+    }
     if (h.hasStateDescription) {
       ViewCompat.setStateDescription(h.itemView, null);
       h.hasStateDescription = false;

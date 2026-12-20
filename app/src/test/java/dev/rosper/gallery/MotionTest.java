@@ -3,6 +3,7 @@ package dev.rosper.gallery;
 import static org.junit.Assert.*;
 
 import android.view.animation.Interpolator;
+import androidx.exifinterface.media.ExifInterface;
 import org.junit.Test;
 
 public class MotionTest {
@@ -229,16 +230,21 @@ public class MotionTest {
   }
 
   @Test
-  public void viewerPagingChromeCurvesHitBoundariesAndMidpoint() {
+  public void viewerPagingChromeCurvesHitBoundariesAndNeverOverlap() {
     assertEquals(1f, Viewer.headerOutgoingAlpha(-0.2f), 0f);
     assertEquals(1f, Viewer.headerOutgoingAlpha(0f), 0f);
-    assertEquals(0f, Viewer.headerOutgoingAlpha(0.58f), 0f);
+    assertEquals(0f, Viewer.headerOutgoingAlpha(0.42f), 0f);
     assertEquals(0f, Viewer.headerOutgoingAlpha(1f), 0f);
 
     assertEquals(0f, Viewer.headerIncomingAlpha(0f), 0f);
-    assertEquals(0f, Viewer.headerIncomingAlpha(0.28f), 0f);
+    assertEquals(0f, Viewer.headerIncomingAlpha(0.48f), 0f);
     assertEquals(1f, Viewer.headerIncomingAlpha(0.90f), 1e-6f);
     assertEquals(1f, Viewer.headerIncomingAlpha(1f), 0f);
+
+    assertEquals(1f, Viewer.chromeHeaderCrossOutAlpha(0f), 0f);
+    assertEquals(0f, Viewer.chromeHeaderCrossOutAlpha(0.40f), 0f);
+    assertEquals(0f, Viewer.chromeHeaderCrossInAlpha(0.46f), 0f);
+    assertEquals(1f, Viewer.chromeHeaderCrossInAlpha(1f), 0f);
 
     assertEquals(1f, Viewer.chromeExitAlpha(0f), 0f);
     assertEquals(0f, Viewer.chromeExitAlpha(0.58f), 0f);
@@ -252,14 +258,157 @@ public class MotionTest {
 
     float prevOut = 2f;
     float prevIn = -1f;
-    for (int i = 0; i <= 20; i++) {
-      float p = i / 20f;
+    float prevCrossOut = 2f;
+    float prevCrossIn = -1f;
+    for (int i = 0; i <= 100; i++) {
+      float p = i / 100f;
       float o = Viewer.headerOutgoingAlpha(p);
       float in = Viewer.headerIncomingAlpha(p);
       assertTrue(o >= 0f && o <= 1f && o <= prevOut);
       assertTrue(in >= 0f && in <= 1f && in >= prevIn);
+      assertEquals("Header outgoing and incoming must never overlap at p=" + p, 0f, o * in, 0f);
+
+      float co = Viewer.chromeHeaderCrossOutAlpha(p);
+      float ci = Viewer.chromeHeaderCrossInAlpha(p);
+      assertTrue(co >= 0f && co <= 1f && co <= prevCrossOut);
+      assertTrue(ci >= 0f && ci <= 1f && ci >= prevCrossIn);
+      assertEquals("Crossfade header out/in must never overlap at p=" + p, 0f, co * ci, 0f);
+
       prevOut = o;
       prevIn = in;
+      prevCrossOut = co;
+      prevCrossIn = ci;
     }
+  }
+
+  @Test
+  public void detailSampleSizeAndRegionForExtremeAspectPhotos() {
+    // 1272x24901 tall screenshot zoomed to fill screen width (scale ~0.85, visible ~1272x2824).
+    assertEquals(1, Viewer.detailSampleSize(1272, 2824, 0.85f, 4096));
+    // Very tall visible area exceeding 4096px bumps sample cleanly to power of 2 instead of failing.
+    assertEquals(2, Viewer.detailSampleSize(1272, 5600, 0.85f, 4096));
+    assertEquals(4, Viewer.detailSampleSize(1272, 12000, 0.85f, 4096));
+    assertEquals(2, Viewer.detailSampleSize(2000, 2000, 0.40f, 4096));
+
+    // Scroll downward on 1272x24901 -> expanded region biases downward and stays within 4096px & 6M px.
+    float top = 6000f / 24901f;
+    float bottom = 8824f / 24901f;
+    int[] rDown =
+        Viewer.computeDetailRegionBounds(0f, top, 1f, bottom, 1272, 24901, 0.85f, 0f, 0.05f);
+    assertEquals(0, rDown[0]);
+    assertEquals(1272, rDown[2]);
+    assertTrue("Must contain visible top", rDown[1] <= 6000);
+    assertTrue("Must contain visible bottom", rDown[3] >= 8824);
+    int hDown = rDown[3] - rDown[1];
+    assertTrue("Height within 4096 max edge: " + hDown, hDown <= 4096);
+    assertTrue("Pixels within 6M budget", 1272L * hDown <= 6_000_000L);
+    int padTop = 6000 - rDown[1];
+    int padBottom = rDown[3] - 8824;
+    assertTrue("Downward scroll biases extra margin below viewport", padBottom > padTop);
+
+    // Wide panorama 24901x1272 scrolling right biases rightward and stays within budget.
+    float left = 5000f / 24901f;
+    float right = 7800f / 24901f;
+    int[] rRight =
+        Viewer.computeDetailRegionBounds(left, 0f, right, 1f, 24901, 1272, 0.85f, 0.05f, 0f);
+    assertEquals(0, rRight[1]);
+    assertEquals(1272, rRight[3]);
+    assertTrue(rRight[0] <= 5000 && rRight[2] >= 7800);
+    int wRight = rRight[2] - rRight[0];
+    assertTrue("Width within 4096 max edge: " + wRight, wRight <= 4096);
+    assertTrue((rRight[2] - 7800) > (5000 - rRight[0]));
+  }
+
+  @Test
+  public void exifOrientationMappingCoversAllEightOrientations() {
+    assertFalse(Viewer.isExifTransposed(ExifInterface.ORIENTATION_NORMAL));
+    assertFalse(Viewer.isExifTransposed(ExifInterface.ORIENTATION_FLIP_HORIZONTAL));
+    assertFalse(Viewer.isExifTransposed(ExifInterface.ORIENTATION_ROTATE_180));
+    assertFalse(Viewer.isExifTransposed(ExifInterface.ORIENTATION_FLIP_VERTICAL));
+    assertTrue(Viewer.isExifTransposed(ExifInterface.ORIENTATION_TRANSPOSE));
+    assertTrue(Viewer.isExifTransposed(ExifInterface.ORIENTATION_ROTATE_90));
+    assertTrue(Viewer.isExifTransposed(ExifInterface.ORIENTATION_TRANSVERSE));
+    assertTrue(Viewer.isExifTransposed(ExifInterface.ORIENTATION_ROTATE_270));
+
+    // Display dimensions sw=3000, sh=4000, crop top-left (100, 200, 500, 900).
+    assertArrayEquals(
+        new int[] {100, 200, 500, 900},
+        Viewer.mapOrientedBoundsToRaw(100, 200, 500, 900, 3000, 4000, ExifInterface.ORIENTATION_NORMAL));
+    assertArrayEquals(
+        new int[] {2500, 200, 2900, 900},
+        Viewer.mapOrientedBoundsToRaw(
+            100, 200, 500, 900, 3000, 4000, ExifInterface.ORIENTATION_FLIP_HORIZONTAL));
+    assertArrayEquals(
+        new int[] {2500, 3100, 2900, 3800},
+        Viewer.mapOrientedBoundsToRaw(
+            100, 200, 500, 900, 3000, 4000, ExifInterface.ORIENTATION_ROTATE_180));
+    assertArrayEquals(
+        new int[] {100, 3100, 500, 3800},
+        Viewer.mapOrientedBoundsToRaw(
+            100, 200, 500, 900, 3000, 4000, ExifInterface.ORIENTATION_FLIP_VERTICAL));
+    assertArrayEquals(
+        new int[] {200, 100, 900, 500},
+        Viewer.mapOrientedBoundsToRaw(
+            100, 200, 500, 900, 3000, 4000, ExifInterface.ORIENTATION_TRANSPOSE));
+    // 90 deg CW: raw is 4000x3000; display (100..500, 200..900) maps to raw (200..900, 2500..2900).
+    assertArrayEquals(
+        new int[] {200, 2500, 900, 2900},
+        Viewer.mapOrientedBoundsToRaw(
+            100, 200, 500, 900, 3000, 4000, ExifInterface.ORIENTATION_ROTATE_90));
+    assertArrayEquals(
+        new int[] {3100, 2500, 3800, 2900},
+        Viewer.mapOrientedBoundsToRaw(
+            100, 200, 500, 900, 3000, 4000, ExifInterface.ORIENTATION_TRANSVERSE));
+    // 270 deg CCW: raw is 4000x3000; display (100..500, 200..900) maps to raw (3100..3800, 100..500).
+    assertArrayEquals(
+        new int[] {3100, 100, 3800, 500},
+        Viewer.mapOrientedBoundsToRaw(
+            100, 200, 500, 900, 3000, 4000, ExifInterface.ORIENTATION_ROTATE_270));
+  }
+
+  @Test
+  public void zoomImageMultiTileCoverageHandlesStripsAndRejectsGaps() {
+    float[][] verticalStrips = {
+      {0f, 0.0f, 1f, 0.20f},
+      {0f, 0.18f, 1f, 0.40f},
+      {0f, 0.39f, 1f, 0.60f}
+    };
+    assertTrue(ZoomImage.boundsCover(0f, 0.05f, 1f, 0.15f, verticalStrips, 3));
+    assertTrue(ZoomImage.boundsCover(0f, 0.10f, 1f, 0.35f, verticalStrips, 3));
+    assertTrue(ZoomImage.boundsCover(0f, 0.15f, 1f, 0.55f, verticalStrips, 3));
+    assertFalse(ZoomImage.boundsCover(0f, 0.15f, 1f, 0.65f, verticalStrips, 3));
+
+    // Gap between 0.20 and 0.25 must not report covered.
+    float[][] gapped = {
+      {0f, 0.0f, 1f, 0.20f},
+      {0f, 0.25f, 1f, 0.50f}
+    };
+    assertFalse(ZoomImage.boundsCover(0f, 0.10f, 1f, 0.35f, gapped, 2));
+
+    // Horizontal panorama strips.
+    float[][] horizontalStrips = {
+      {0.0f, 0f, 0.30f, 1f},
+      {0.28f, 0f, 0.60f, 1f}
+    };
+    assertTrue(ZoomImage.boundsCover(0.10f, 0f, 0.55f, 1f, horizontalStrips, 2));
+    assertFalse(ZoomImage.boundsCover(0.10f, 0f, 0.65f, 1f, horizontalStrips, 2));
+  }
+
+  @Test
+  public void jxlCacheReuseAndFastPreviewThresholds() {
+    assertTrue(Viewer.canReuseCachedJxl(1, 0));
+    assertFalse(Viewer.canReuseCachedJxl(2, 0));
+    assertFalse(Viewer.canReuseCachedJxl(1, 1));
+
+    // Cold open (cachedMaxEdge == 0): always request LF preview regardless of file size.
+    assertTrue(Viewer.shouldRequestJxlFastPreview(0, 4000, 3240));
+    assertTrue(Viewer.shouldRequestJxlFastPreview(0, 1200, 3240));
+    // Grid thumbnail (256px) on a 4000px JXL -> LF (~500px) is meaningfully sharper, so upgrade.
+    assertTrue(Viewer.shouldRequestJxlFastPreview(256, 4000, 3240));
+    // Small JXL (800px -> LF 100px) already has 256px grid thumbnail -> skip downgrade.
+    assertFalse(Viewer.shouldRequestJxlFastPreview(256, 800, 3240));
+    // Already have a large preview (~1800px) on 4000px JXL -> skip LF.
+    assertFalse(Viewer.shouldRequestJxlFastPreview(1800, 4000, 3240));
+    assertFalse(Viewer.shouldRequestJxlFastPreview(0, 0, 3240));
   }
 }

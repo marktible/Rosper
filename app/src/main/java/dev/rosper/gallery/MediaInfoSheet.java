@@ -17,14 +17,17 @@ import android.os.Handler;
 import android.text.format.DateUtils;
 import android.text.format.Formatter;
 import android.view.View;
+import android.view.ViewGroup;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.TextView;
+import androidx.core.widget.NestedScrollView;
 import androidx.exifinterface.media.ExifInterface;
 import androidx.media3.common.C;
 import androidx.media3.common.ColorInfo;
 import androidx.media3.common.Format;
 import androidx.media3.exoplayer.ExoPlayer;
+import com.google.android.material.bottomsheet.BottomSheetBehavior;
 import com.google.android.material.bottomsheet.BottomSheetDialog;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import java.io.IOException;
@@ -64,12 +67,22 @@ final class MediaInfoSheet {
       Handler main,
       IntConsumer onSelectChannel) {
     BottomSheetDialog dialog = new BottomSheetDialog(a);
-    ScrollView scroll = new ScrollView(a);
+    NestedScrollView scroll = new NestedScrollView(a);
+    scroll.setNestedScrollingEnabled(true);
     DisplayRefresh.requestHighFrameRate(scroll);
     LinearLayout list = Ui.column(a);
     Ui.pad(list, 24, 20, 24, 28);
-    scroll.addView(list);
+    scroll.addView(
+        list,
+        new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     dialog.setContentView(scroll);
+    // Skip collapsed state and expand smoothly so tall EXIF sheets scroll cleanly; nested
+    // scrolling ensures drag-to-dismiss only engages when NestedScrollView reaches scrollY == 0.
+    BottomSheetBehavior<FrameLayout> behavior = dialog.getBehavior();
+    behavior.setDraggable(true);
+    behavior.setSkipCollapsed(true);
+    behavior.setState(BottomSheetBehavior.STATE_EXPANDED);
     DisplayRefresh.applyWindow(dialog.getWindow(), a);
     // Track detachment on the content view rather than dialog.setOnDismissListener, which
     // Viewer.trackDialog() overwrites after create() returns.

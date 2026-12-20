@@ -6,10 +6,35 @@
         android:layout_height="wrap_content"
         android:orientation="vertical">
         <LinearLayout
+            android:id="@+id/video_timeline_row"
             android:layout_width="match_parent"
             android:layout_height="48dp"
             android:gravity="center_vertical"
             android:layoutDirection="ltr">
+            <ImageButton
+                android:id="@+id/live_play_pause"
+                style="@style/Widget.Rosper.VideoButton"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:src="@drawable/ic_video_pause"
+                android:contentDescription="@string/video_play_pause"
+                android:visibility="gone" />
+            <TextView
+                android:id="@+id/live_badge"
+                android:layout_width="wrap_content"
+                android:layout_height="20dp"
+                android:layout_marginStart="2dp"
+                android:layout_marginEnd="4dp"
+                android:paddingHorizontal="7dp"
+                android:gravity="center"
+                android:text="@string/live_badge"
+                android:textSize="11sp"
+                android:textStyle="bold"
+                android:letterSpacing="0.06"
+                android:textColor="#32170C"
+                android:includeFontPadding="false"
+                android:importantForAccessibility="no"
+                android:visibility="gone" />
             <TextView android:id="@id/exo_position" style="@style/Widget.Rosper.VideoTime" />
             <androidx.media3.ui.DefaultTimeBar
                 android:id="@id/exo_progress"
@@ -27,8 +52,17 @@
                 app:scrubber_enabled_size="12dp"
                 app:scrubber_dragged_size="18dp" />
             <TextView android:id="@id/exo_duration" style="@style/Widget.Rosper.VideoTime" />
+            <ImageButton
+                android:id="@+id/live_mute"
+                style="@style/Widget.Rosper.VideoButton"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:src="@drawable/ic_volume_on"
+                android:contentDescription="@string/video_mute"
+                android:visibility="gone" />
         </LinearLayout>
         <LinearLayout
+            android:id="@+id/video_buttons_row"
             android:layout_width="match_parent"
             android:layout_height="56dp"
             android:gravity="center_vertical">

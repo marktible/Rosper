@@ -30,7 +30,13 @@ final class Native {
 
   static native long open(int fd, String name, int edge, int display) throws IOException;
 
+  static native long openProgressive(int fd, String name, int edge, int display) throws IOException;
+
+  static native boolean finishLoading(long id) throws IOException;
+
   static native String info(long id) throws IOException;
+
+  static native boolean fastPreview(long id, Bitmap out) throws IOException;
 
   static native long frame(long id, int index, int channel, Bitmap out) throws IOException;
 
@@ -41,6 +47,8 @@ final class Native {
   static native void gainmap(long id, Bitmap out) throws IOException;
 
   static native byte[] thumbnailJpeg(long id) throws IOException;
+
+  static native byte[] reconstructJpeg(long id) throws IOException;
 
   static native byte[] exifBytes(long id) throws IOException;
 

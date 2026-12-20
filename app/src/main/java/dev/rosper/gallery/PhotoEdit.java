@@ -8,10 +8,13 @@ import android.graphics.ColorMatrixColorFilter;
 import android.graphics.ColorSpace;
 import android.graphics.Matrix;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.RadialGradient;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.os.Build;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 
 /** Non-destructive photo edit parameters, pure geometry/color transforms, and export renderer. */
@@ -64,8 +67,63 @@ final class PhotoEdit {
   float tint = 0f;
   float fade = 0f;
   float vignette = 0f;
+  /** Freehand markup stroke in normalized oriented frame coordinates {@code [0, 1]^2}. */
+  static final class Stroke {
+    final int color;
+    final float widthFrac;
+    final float[] points; // flat pairs: [x0, y0, x1, y1, ...]
+
+    Stroke(int color, float widthFrac, float[] points) {
+      this.color = color;
+      this.widthFrac = Math.max(0.001f, Math.min(0.12f, widthFrac));
+      this.points = points == null ? new float[0] : points.clone();
+    }
+
+    Stroke copy() {
+      return new Stroke(color, widthFrac, points);
+    }
+
+    boolean equalsStroke(Stroke o) {
+      if (o == null) return false;
+      if (color != o.color || Math.abs(widthFrac - o.widthFrac) > 0.0001f) return false;
+      if (points.length != o.points.length) return false;
+      for (int i = 0; i < points.length; i++) {
+        if (Math.abs(points[i] - o.points[i]) > 0.0001f) return false;
+      }
+      return true;
+    }
+
+    Stroke rotate90() {
+      float[] next = new float[points.length];
+      for (int i = 0; i + 1 < points.length; i += 2) {
+        next[i] = 1f - points[i + 1];
+        next[i + 1] = points[i];
+      }
+      return new Stroke(color, widthFrac, next);
+    }
+
+    Stroke flipHorizontal() {
+      float[] next = new float[points.length];
+      for (int i = 0; i + 1 < points.length; i += 2) {
+        next[i] = 1f - points[i];
+        next[i + 1] = points[i + 1];
+      }
+      return new Stroke(color, widthFrac, next);
+    }
+
+    Stroke flipVertical() {
+      float[] next = new float[points.length];
+      for (int i = 0; i + 1 < points.length; i += 2) {
+        next[i] = points[i];
+        next[i + 1] = 1f - points[i + 1];
+      }
+      return new Stroke(color, widthFrac, next);
+    }
+  }
+
   Filter filter = Filter.ORIGINAL;
   float filterStrength = 1f;
+  final List<Stroke> strokes = new ArrayList<>();
 
   PhotoEdit copy() {
     PhotoEdit out = new PhotoEdit();
@@ -87,6 +145,9 @@ final class PhotoEdit {
     out.vignette = vignette;
     out.filter = filter;
     out.filterStrength = filterStrength;
+    for (Stroke s : strokes) {
+      out.strokes.add(s.copy());
+    }
     return out;
   }
 
@@ -110,10 +171,18 @@ final class PhotoEdit {
     vignette = other.vignette;
     filter = other.filter;
     filterStrength = other.filterStrength;
+    strokes.clear();
+    for (Stroke s : other.strokes) {
+      strokes.add(s.copy());
+    }
   }
 
   boolean equalsEdit(PhotoEdit o) {
     if (o == null) return false;
+    if (strokes.size() != o.strokes.size()) return false;
+    for (int i = 0; i < strokes.size(); i++) {
+      if (!strokes.get(i).equalsStroke(o.strokes.get(i))) return false;
+    }
     return rotationDegrees == o.rotationDegrees
         && flipHorizontal == o.flipHorizontal
         && flipVertical == o.flipVertical
@@ -153,6 +222,7 @@ final class PhotoEdit {
     vignette = 0f;
     filter = Filter.ORIGINAL;
     filterStrength = 1f;
+    strokes.clear();
   }
 
   boolean hasCropOrOrientationEdits() {
@@ -181,8 +251,17 @@ final class PhotoEdit {
     return vignette > 0.002f;
   }
 
+  boolean hasMarkup() {
+    return !strokes.isEmpty();
+  }
+
   boolean hasEdits() {
-    return hasCropOrOrientationEdits() || hasColorEdits() || hasVignette();
+    return hasCropOrOrientationEdits() || hasColorEdits() || hasVignette() || hasMarkup();
+  }
+
+  /** Returns true when a bipolar slider transition lands on or crosses zero. */
+  static boolean crossedZero(int prev, int next) {
+    return prev != next && (next == 0 || (prev < 0 && next > 0) || (prev > 0 && next < 0));
   }
 
   void rotate90() {
@@ -202,6 +281,9 @@ final class PhotoEdit {
     cropTop = clamped[1];
     cropRight = clamped[2];
     cropBottom = clamped[3];
+    for (int i = 0; i < strokes.size(); i++) {
+      strokes.set(i, strokes.get(i).rotate90());
+    }
   }
 
   void toggleFlipHorizontal() {
@@ -214,6 +296,9 @@ final class PhotoEdit {
     cropTop = clamped[1];
     cropRight = clamped[2];
     cropBottom = clamped[3];
+    for (int i = 0; i < strokes.size(); i++) {
+      strokes.set(i, strokes.get(i).flipHorizontal());
+    }
   }
 
   void toggleFlipVertical() {
@@ -226,6 +311,9 @@ final class PhotoEdit {
     cropTop = clamped[1];
     cropRight = clamped[2];
     cropBottom = clamped[3];
+    for (int i = 0; i < strokes.size(); i++) {
+      strokes.set(i, strokes.get(i).flipVertical());
+    }
   }
 
   /**
@@ -740,9 +828,53 @@ final class PhotoEdit {
         vigPaint.setShader(buildVignetteShader(bounds, edit.vignette));
         canvas.drawRect(bounds, vigPaint);
       }
+      if (edit.hasMarkup()) {
+        drawStrokesOnCanvas(
+            canvas, edit.strokes, orientedW, orientedH, -cl, -ct, Math.min(orientedW, orientedH));
+      }
       return out;
     } finally {
       if (copiedHardware) drawSource.recycle();
+    }
+  }
+
+  static void drawStrokesOnCanvas(
+      Canvas canvas,
+      List<Stroke> strokes,
+      float orientedW,
+      float orientedH,
+      float offsetX,
+      float offsetY,
+      float widthRefPx) {
+    if (strokes == null || strokes.isEmpty() || orientedW <= 0f || orientedH <= 0f) return;
+    Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+    p.setStyle(Paint.Style.STROKE);
+    p.setStrokeCap(Paint.Cap.ROUND);
+    p.setStrokeJoin(Paint.Join.ROUND);
+    Path path = new Path();
+    for (Stroke s : strokes) {
+      if (s == null || s.points.length < 2) continue;
+      p.setColor(s.color);
+      p.setStrokeWidth(Math.max(1f, s.widthFrac * widthRefPx));
+      float x0 = s.points[0] * orientedW + offsetX;
+      float y0 = s.points[1] * orientedH + offsetY;
+      if (s.points.length == 2) {
+        canvas.drawPoint(x0, y0, p);
+        continue;
+      }
+      path.rewind();
+      path.moveTo(x0, y0);
+      float prevX = x0;
+      float prevY = y0;
+      for (int i = 2; i + 1 < s.points.length; i += 2) {
+        float x = s.points[i] * orientedW + offsetX;
+        float y = s.points[i + 1] * orientedH + offsetY;
+        path.quadTo(prevX, prevY, (prevX + x) * 0.5f, (prevY + y) * 0.5f);
+        prevX = x;
+        prevY = y;
+      }
+      path.lineTo(prevX, prevY);
+      canvas.drawPath(path, p);
     }
   }
 

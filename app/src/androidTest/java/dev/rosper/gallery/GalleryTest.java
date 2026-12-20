@@ -459,6 +459,7 @@ public class GalleryTest {
     try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
       openFromOptions(activity, "Settings");
       await(activity, GalleryTest::settingsOpen);
+      openSettingsCategory(activity, "Library & storage", "View Trash");
       activity.onActivity(
           a -> {
             assertEquals(1, a.settings.trashDays());
@@ -471,10 +472,12 @@ public class GalleryTest {
       tapText("7 days");
       await(activity, a -> a.settings.trashDays() == 7);
       activity.recreate();
-      await(activity, GalleryTest::settingsOpen);
+      await(activity, a -> described(a.getWindow().getDecorView(), "Auto-delete after") != null);
       activity.onActivity(a -> assertEquals(7, a.settings.trashDays()));
       appearance.edit().putInt("trashAutoDelete", 1).commit();
 
+      activity.onActivity(a -> a.getOnBackPressedDispatcher().onBackPressed());
+      await(activity, a -> described(a.getWindow().getDecorView(), "Library & storage") != null);
       activity.onActivity(a -> a.getOnBackPressedDispatcher().onBackPressed());
       await(activity, a -> !settingsOpen(a));
       await(activity, a -> described(a.getWindow().getDecorView(), label) != null);
@@ -517,6 +520,7 @@ public class GalleryTest {
   }
 
   private static androidx.core.widget.NestedScrollView findScrollView(View view) {
+    if (view.getVisibility() != View.VISIBLE) return null;
     if (view instanceof androidx.core.widget.NestedScrollView scroll) return scroll;
     if (view instanceof ViewGroup group) {
       for (int i = 0; i < group.getChildCount(); i++) {
@@ -525,6 +529,14 @@ public class GalleryTest {
       }
     }
     return null;
+  }
+
+  private static void openSettingsCategory(
+      ActivityScenario<MainActivity> activity, String categoryTitle, String expectedRow)
+      throws Exception {
+    await(activity, a -> described(a.getWindow().getDecorView(), categoryTitle) != null);
+    tapText(categoryTitle);
+    await(activity, a -> described(a.getWindow().getDecorView(), expectedRow) != null);
   }
 
   @Test
@@ -1060,22 +1072,29 @@ public class GalleryTest {
     try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
       openFromOptions(activity, "Settings");
       await(activity, GalleryTest::settingsOpen);
+      openSettingsCategory(activity, "Grid & layout", "Keep scrollbar visible");
       activity.onActivity(
           a -> {
             View root = a.getWindow().getDecorView();
             var scrollbar =
                 (android.widget.CompoundButton) described(root, "Keep scrollbar visible");
-            var animations = (android.widget.CompoundButton) described(root, "Animate transitions");
             scrollbar.performClick();
-            animations.performClick();
             assertTrue(scrollbar.isChecked());
+          });
+      activity.onActivity(a -> a.getOnBackPressedDispatcher().onBackPressed());
+      openSettingsCategory(activity, "Viewer & playback", "Animate transitions");
+      activity.onActivity(
+          a -> {
+            View root = a.getWindow().getDecorView();
+            var animations = (android.widget.CompoundButton) described(root, "Animate transitions");
+            animations.performClick();
             assertFalse(animations.isChecked());
             assertTrue(((View) described(root, "Double-tap zoom").getParent()).performClick());
           });
       tapText("4×");
       await(activity, a -> a.settings.zoom() == 4f);
       activity.recreate();
-      await(activity, GalleryTest::settingsOpen);
+      await(activity, a -> described(a.getWindow().getDecorView(), "4×") != null);
       activity.onActivity(
           a -> {
             assertFalse(pager(a).isShown());
@@ -1291,6 +1310,7 @@ public class GalleryTest {
     try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
       openFromOptions(activity, "Settings");
       await(activity, GalleryTest::settingsOpen);
+      openSettingsCategory(activity, "Appearance", "Theme");
       activity.onActivity(
           a -> {
             var page = a.getWindow().getDecorView();
@@ -1321,7 +1341,7 @@ public class GalleryTest {
           activity,
           a -> night(a) == android.content.res.Configuration.UI_MODE_NIGHT_YES && settingsOpen(a));
       activity.recreate();
-      await(activity, GalleryTest::settingsOpen);
+      await(activity, a -> described(a.getWindow().getDecorView(), "Theme") != null);
       activity.onActivity(
           a -> {
             assertEquals(android.content.res.Configuration.UI_MODE_NIGHT_YES, night(a));
@@ -1335,6 +1355,8 @@ public class GalleryTest {
       await(
           activity,
           a -> night(a) == android.content.res.Configuration.UI_MODE_NIGHT_NO && settingsOpen(a));
+      activity.onActivity(a -> click(a, "Back to library"));
+      await(activity, a -> described(a.getWindow().getDecorView(), "Appearance") != null);
       activity.onActivity(a -> click(a, "Back to library"));
       await(
           activity,
@@ -1357,7 +1379,9 @@ public class GalleryTest {
   }
 
   private static boolean settingsOpen(MainActivity a) {
-    return described(a.getWindow().getDecorView(), "Keep scrollbar visible") != null;
+    View root = a.getWindow().getDecorView();
+    return described(root, "Sharing & formats") != null
+        || a.settings.currentCategory() != GallerySettings.Category.HOME && !pager(a).isShown();
   }
 
   private static void assertPreference(
@@ -2061,6 +2085,7 @@ public class GalleryTest {
     try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
       openFromOptions(activity, "Settings");
       await(activity, GalleryTest::settingsOpen);
+      openSettingsCategory(activity, "Viewer & playback", "Animation speed");
       activity.onActivity(
           a -> {
             assertEquals(1.0f, a.settings.animationSpeed(), .0001f);
@@ -2072,7 +2097,7 @@ public class GalleryTest {
       tapText("2× (Snappy)");
       await(activity, a -> a.settings.animationSpeed() == 2.0f && a.settings.duration(200) == 100);
       activity.recreate();
-      await(activity, GalleryTest::settingsOpen);
+      await(activity, a -> described(a.getWindow().getDecorView(), "2× (Snappy)") != null);
       activity.onActivity(
           a -> {
             assertEquals(2.0f, a.settings.animationSpeed(), .0001f);

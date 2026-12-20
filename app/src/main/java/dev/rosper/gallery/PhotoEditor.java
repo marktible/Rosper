@@ -11,14 +11,21 @@ import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.ColorFilter;
 import android.graphics.ColorMatrix;
 import android.graphics.ColorMatrixColorFilter;
 import android.graphics.ColorSpace;
 import android.graphics.ImageDecoder;
 import android.graphics.Matrix;
 import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
+import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Environment;
@@ -26,18 +33,22 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.provider.MediaStore;
+import android.text.TextUtils;
 import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewOutlineProvider;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.SeekBar;
+import android.widget.ProgressBar;
 import android.widget.TextView;
+import androidx.core.content.ContextCompat;
 import androidx.core.graphics.Insets;
 import androidx.exifinterface.media.ExifInterface;
 import com.google.android.material.button.MaterialButton;
@@ -48,17 +59,24 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
 
-/** Non-destructive photo editor supporting 8-handle crop, straighten, rotate/flip, adjustments, filters, undo/redo, inspect zoom, and EXIF-preserving copy export. */
+/**
+ * Non-destructive Material 3 studio photo editor supporting 8-handle crop, straighten,
+ * rotate/flip, adjustments, filters with strength, freehand markup, undo/redo, hold-to-compare,
+ * inspect zoom, and EXIF-preserving copy export.
+ */
 final class PhotoEditor {
   private static final int TAB_CROP = 0;
   private static final int TAB_ADJUST = 1;
   private static final int TAB_FILTER = 2;
+  private static final int TAB_MARKUP = 3;
+  private static final int TAB_COUNT = 4;
 
   private static final int HANDLE_NONE = PhotoEdit.HANDLE_NONE;
   private static final int HANDLE_TL = PhotoEdit.HANDLE_TL;
@@ -79,6 +97,18 @@ final class PhotoEditor {
   private static final String[] ADJUST_LABELS = {
     "Exposure", "Brightness", "Contrast", "Saturation", "Warmth", "Tint", "Fade", "Vignette"
   };
+  private static final int[] MARKUP_COLORS = {
+    0xFFFFFFFF,
+    0xFF1F1A17,
+    0xFFC86A3B,
+    0xFFE05252,
+    0xFFE8A838,
+    0xFF4E9A6F,
+    0xFF4A8FE7,
+    0xFF8B6CE0
+  };
+  private static final float MIN_BRUSH_FRAC = 0.004f;
+  private static final float MAX_BRUSH_FRAC = 0.036f;
 
   final FrameLayout view;
   private final MainActivity a;
@@ -93,20 +123,49 @@ final class PhotoEditor {
   private final Object chromeLockToken = new Object();
   private final Object canvasLockToken = new Object();
 
-  private final int surfaceColor, tileColor, inkColor, mutedColor, primaryColor, onPrimaryColor;
-  private final LinearLayout toolbar, bottomDock, cropPanel, adjustPanel, filterPanel;
-  private final ImageButton undoButton, redoButton;
+  private final int surfaceColor,
+      previewBgColor,
+      dockColor,
+      tabTrackColor,
+      outlineVariantColor,
+      tileColor,
+      selectedColor,
+      inkColor,
+      mutedColor,
+      primaryColor,
+      onPrimaryColor;
+  private final Typeface mediumTypeface = Typeface.create("sans-serif-medium", Typeface.NORMAL);
+  private final Typeface regularTypeface = Typeface.create("sans-serif", Typeface.NORMAL);
+
+  private final LinearLayout toolbar, bottomDock, cropPanel, adjustPanel, filterPanel, markupPanel;
+  private final FrameLayout panelContainer, modeBarWrap;
+  private final View tabIndicator;
+  private final ImageButton closeButton, undoButton, redoButton, compareButton;
   private final MaterialButton resetButton, saveButton;
-  private final TextView beforeBadge, dimsBadge, compareButton;
+  private final TextView beforeBadge, dimsBadge;
+  private final LinearLayout savingPill;
   private final EditorCanvas canvasView;
-  private final TextView[] modeTabs = new TextView[3];
+  private final TextView[] modeTabs = new TextView[TAB_COUNT];
   private final List<TextView> aspectChips = new ArrayList<>();
+  private final List<LinearLayout> filterCards = new ArrayList<>();
   private final List<ImageView> filterThumbViews = new ArrayList<>();
-  private final List<View> filterCardBorders = new ArrayList<>();
+  private final List<FrameLayout> filterCardBorders = new ArrayList<>();
   private final List<TextView> filterLabels = new ArrayList<>();
   private final List<TextView> adjustToolChips = new ArrayList<>();
-  private TextView autoChip, straightenLabel, straightenValue, adjustActiveLabel, adjustActiveValue, filterStrengthLabel, filterStrengthValue;
-  private SeekBar straightenBar, adjustActiveBar, filterStrengthBar;
+  private final List<View> adjustToolDots = new ArrayList<>();
+  private final List<FrameLayout> markupSwatchViews = new ArrayList<>();
+  private HorizontalScrollView filterScroll;
+
+  private TextView autoChip,
+      straightenLabel,
+      straightenValue,
+      adjustActiveLabel,
+      adjustActiveValue,
+      filterStrengthLabel,
+      filterStrengthValue,
+      markupClearButton;
+  private View markupBrushDot;
+  private StudioSlider straightenBar, adjustActiveBar, filterStrengthBar, markupSizeBar;
   private LinearLayout filterStrengthRow;
 
   private Bitmap filterThumb;
@@ -117,11 +176,16 @@ final class PhotoEditor {
   private int activeAdjustTool = 0;
   private int selectedAspectIdx = 0; // 0=Free, 1=Original, 2=1:1, 3=4:5, 4=4:3, 5=3:2, 6=16:9
   private boolean aspectPortrait;
+  private int markupColorIndex = 2; // Terracotta default
+  private int markupSizeProgress = 28; // 0..100
   private boolean showingBefore, autoApplied, saving;
   private volatile boolean closed;
   private boolean forceClosed;
   private boolean entryAnimating, exitAnimating, tabAnimating, chromeLockHeld;
   private boolean draggingSlider;
+  private int tabAnimGen;
+  private float tabIndicatorPos = 0f;
+  private ValueAnimator tabIndicatorAnim;
   private HistoryState sliderStartSnapshot;
   private android.app.Dialog discardDialog;
 
@@ -143,7 +207,12 @@ final class PhotoEditor {
     }
 
     surfaceColor = a.color(R.color.surface);
+    previewBgColor = a.color(R.color.surface_container_low);
+    dockColor = a.color(R.color.surface_container);
+    tabTrackColor = a.color(R.color.surface_container_high);
+    outlineVariantColor = a.color(R.color.outline_variant);
     tileColor = a.color(R.color.tile);
+    selectedColor = a.color(R.color.selected);
     inkColor = a.color(R.color.ink);
     mutedColor = a.color(R.color.muted);
     primaryColor = a.color(R.color.primary);
@@ -157,128 +226,227 @@ final class PhotoEditor {
     LinearLayout rootCol = Ui.column(a);
     view.addView(rootCol, -1, -1);
 
+    // ── Studio Top Bar ───────────────────────────────────────────────────────────────────────────
     toolbar = Ui.row(a);
+    toolbar.setBackgroundColor(surfaceColor);
     toolbar.setGravity(Gravity.CENTER_VERTICAL);
-    Ui.pad(toolbar, 4, 4, 10, 4);
-    toolbar.addView(
-        Ui.icon(a, R.drawable.ic_back, "Close editor", inkColor, this::requestClose),
-        a.dp(44),
-        a.dp(44));
-    TextView title = Ui.label(a, a.getString(R.string.editor_title), 19, inkColor);
-    title.setTypeface(
-        android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
-    Ui.pad(title, 4, 0, 4, 0);
-    toolbar.addView(title, Ui.weight());
+    Ui.pad(toolbar, 6, 4, 10, 4);
+
+    closeButton =
+        Ui.icon(a, R.drawable.ic_clear, "Close editor", inkColor, this::requestClose);
+    closeButton.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+    toolbar.addView(closeButton, a.dp(40), a.dp(40));
+
+    toolbar.addView(new View(a), Ui.weight());
 
     undoButton =
         Ui.icon(a, R.drawable.ic_undo, a.getString(R.string.editor_undo), inkColor, this::undo);
-    toolbar.addView(undoButton, a.dp(40), a.dp(40));
+    toolbar.addView(undoButton, a.dp(38), a.dp(38));
 
     redoButton =
         Ui.icon(a, R.drawable.ic_redo, a.getString(R.string.editor_redo), inkColor, this::redo);
-    toolbar.addView(redoButton, a.dp(40), a.dp(40));
+    var redoLp = new LinearLayout.LayoutParams(a.dp(38), a.dp(38));
+    redoLp.setMarginEnd(a.dp(2));
+    toolbar.addView(redoButton, redoLp);
 
-    resetButton =
-        new MaterialButton(
-            a, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
-    resetButton.setText(R.string.editor_reset);
-    resetButton.setMinimumWidth(0);
-    resetButton.setMinWidth(0);
-    resetButton.setPadding(a.dp(10), 0, a.dp(10), 0);
-    resetButton.setStrokeColor(ColorStateList.valueOf(mutedColor));
-    resetButton.setTextColor(inkColor);
-    resetButton.setOnClickListener(v -> resetAllEdits());
-    var resetLp = new LinearLayout.LayoutParams(-2, a.dp(36));
-    resetLp.setMargins(a.dp(4), 0, a.dp(6), 0);
-    toolbar.addView(resetButton, resetLp);
-
-    saveButton = Ui.button(a, a.getString(R.string.editor_save_copy), this::saveCopy);
-    saveButton.setBackgroundTintList(ColorStateList.valueOf(primaryColor));
-    saveButton.setTextColor(onPrimaryColor);
-    toolbar.addView(saveButton, -2, -2);
-    rootCol.addView(toolbar, -1, a.dp(56));
-
-    FrameLayout previewWrap = new FrameLayout(a);
-    canvasView = new EditorCanvas(a);
-    DisplayRefresh.requestHighFrameRate(canvasView);
-    previewWrap.addView(canvasView, -1, -1);
-
-    dimsBadge = Ui.label(a, "", 11, 0xFFFFFFFF);
-    dimsBadge.setBackground(Ui.shape(0x99221C18, a.dp(10)));
-    Ui.pad(dimsBadge, 9, 4, 9, 4);
-    dimsBadge.setVisibility(View.GONE);
-    dimsBadge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-    var dimsLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
-    dimsLp.setMargins(a.dp(12), a.dp(10), 0, 0);
-    previewWrap.addView(dimsBadge, dimsLp);
-
-    beforeBadge = Ui.label(a, a.getString(R.string.editor_original), 12, 0xFFFFFFFF);
-    beforeBadge.setBackground(Ui.shape(0xB8221C18, a.dp(12)));
-    Ui.pad(beforeBadge, 10, 4, 10, 4);
-    beforeBadge.setVisibility(View.GONE);
-    beforeBadge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-    var badgeLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-    badgeLp.topMargin = a.dp(10);
-    previewWrap.addView(beforeBadge, badgeLp);
-
-    compareButton = Ui.label(a, a.getString(R.string.editor_compare), 12, 0xFFFFFFFF);
-    compareButton.setTypeface(
-        android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
-    compareButton.setBackground(Ui.shape(0x99221C18, a.dp(12)));
-    Ui.pad(compareButton, 10, 5, 10, 5);
-    compareButton.setVisibility(View.GONE);
+    compareButton = new ImageButton(a);
+    compareButton.setImageDrawable(new CompareIconDrawable(inkColor, a.dp(20)));
+    compareButton.setContentDescription(a.getString(R.string.editor_compare));
+    compareButton.setTooltipText("Hold to compare original");
+    compareButton.setBackground(Ui.shape(Color.TRANSPARENT, a.dp(19)));
     compareButton.setOnTouchListener(
         (v, ev) -> {
+          if (!compareButton.isEnabled()) return false;
           int action = ev.getActionMasked();
           if (action == MotionEvent.ACTION_DOWN) {
+            compareButton.setBackground(Ui.shape(selectedColor, a.dp(19)));
+            compareButton.setPressed(true);
             setShowingBefore(true);
+            a.haptic(compareButton, HapticFeedbackConstants.CLOCK_TICK);
             return true;
           } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            compareButton.setBackground(Ui.shape(Color.TRANSPARENT, a.dp(19)));
+            compareButton.setPressed(false);
             setShowingBefore(false);
             return true;
           }
           return true;
         });
-    var compareLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
-    compareLp.setMargins(0, a.dp(10), a.dp(12), 0);
-    previewWrap.addView(compareButton, compareLp);
+    var compareLp = new LinearLayout.LayoutParams(a.dp(38), a.dp(38));
+    compareLp.setMarginEnd(a.dp(4));
+    toolbar.addView(compareButton, compareLp);
+
+    resetButton =
+        new MaterialButton(
+            a, null, com.google.android.material.R.attr.materialButtonOutlinedStyle);
+    resetButton.setText(R.string.editor_reset);
+    resetButton.setAllCaps(false);
+    resetButton.setSingleLine(true);
+    resetButton.setTextSize(12);
+    resetButton.setTypeface(mediumTypeface);
+    resetButton.setCornerRadius(a.dp(18));
+    resetButton.setInsetTop(0);
+    resetButton.setInsetBottom(0);
+    resetButton.setMinimumWidth(0);
+    resetButton.setMinWidth(0);
+    resetButton.setMinimumHeight(0);
+    resetButton.setMinHeight(0);
+    resetButton.setPadding(a.dp(10), 0, a.dp(10), 0);
+    resetButton.setStrokeColor(ColorStateList.valueOf(outlineVariantColor));
+    resetButton.setStrokeWidth(a.dp(1));
+    resetButton.setTextColor(inkColor);
+    resetButton.setOnClickListener(v -> resetAllEdits());
+    var resetLp = new LinearLayout.LayoutParams(-2, a.dp(34));
+    resetLp.setMargins(a.dp(2), 0, a.dp(6), 0);
+    toolbar.addView(resetButton, resetLp);
+
+    saveButton = Ui.button(a, a.getString(R.string.editor_save_copy), this::saveCopy);
+    saveButton.setSingleLine(true);
+    saveButton.setEllipsize(TextUtils.TruncateAt.END);
+    saveButton.setTextSize(12);
+    saveButton.setTypeface(mediumTypeface);
+    saveButton.setCornerRadius(a.dp(18));
+    saveButton.setInsetTop(0);
+    saveButton.setInsetBottom(0);
+    saveButton.setMinimumWidth(0);
+    saveButton.setMinWidth(0);
+    saveButton.setMinimumHeight(0);
+    saveButton.setMinHeight(0);
+    saveButton.setPadding(a.dp(14), 0, a.dp(14), 0);
+    saveButton.setBackgroundTintList(ColorStateList.valueOf(primaryColor));
+    saveButton.setTextColor(onPrimaryColor);
+    toolbar.addView(saveButton, -2, a.dp(34));
+    rootCol.addView(toolbar, -1, a.dp(56));
+
+    // ── Preview Stage ────────────────────────────────────────────────────────────────────────────
+    FrameLayout previewWrap = new FrameLayout(a);
+    previewWrap.setBackgroundColor(previewBgColor);
+    canvasView = new EditorCanvas(a);
+    DisplayRefresh.requestHighFrameRate(canvasView);
+    previewWrap.addView(canvasView, -1, -1);
+
+    beforeBadge = Ui.label(a, a.getString(R.string.editor_original), 12, 0xFFFFFFFF);
+    beforeBadge.setTypeface(mediumTypeface);
+    GradientDrawable beforeBg = Ui.shape(0xCC1E1814, a.dp(14));
+    beforeBg.setStroke(Math.max(1, a.dp(0.75f)), 0x33FFFFFF);
+    beforeBadge.setBackground(beforeBg);
+    Ui.pad(beforeBadge, 14, 6, 14, 6);
+    beforeBadge.setVisibility(View.GONE);
+    beforeBadge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    var badgeLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+    badgeLp.topMargin = a.dp(12);
+    previewWrap.addView(beforeBadge, badgeLp);
+
+    savingPill = Ui.row(a);
+    savingPill.setGravity(Gravity.CENTER_VERTICAL);
+    GradientDrawable savePillBg = Ui.shape(0xD91E1814, a.dp(16));
+    savePillBg.setStroke(Math.max(1, a.dp(0.75f)), 0x33FFFFFF);
+    savingPill.setBackground(savePillBg);
+    Ui.pad(savingPill, 12, 6, 14, 6);
+    savingPill.setVisibility(View.GONE);
+    savingPill.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    ProgressBar spinner = new ProgressBar(a, null, android.R.attr.progressBarStyleSmall);
+    spinner.setIndeterminateTintList(ColorStateList.valueOf(0xFFFFFFFF));
+    var spinLp = new LinearLayout.LayoutParams(a.dp(14), a.dp(14));
+    spinLp.setMarginEnd(a.dp(8));
+    savingPill.addView(spinner, spinLp);
+    TextView savingText = Ui.label(a, "Saving copy…", 12, 0xFFFFFFFF);
+    savingText.setTypeface(mediumTypeface);
+    savingPill.addView(savingText, -2, -2);
+    var savePillLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+    savePillLp.topMargin = a.dp(12);
+    previewWrap.addView(savingPill, savePillLp);
+
+    dimsBadge = Ui.label(a, "", 11, 0xFFFFFFFF);
+    dimsBadge.setTypeface(mediumTypeface);
+    dimsBadge.setFontFeatureSettings("tnum");
+    GradientDrawable dimsBg = Ui.shape(0xA61E1814, a.dp(12));
+    dimsBg.setStroke(Math.max(1, a.dp(0.75f)), 0x26FFFFFF);
+    dimsBadge.setBackground(dimsBg);
+    Ui.pad(dimsBadge, 10, 4, 10, 4);
+    dimsBadge.setVisibility(View.GONE);
+    dimsBadge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    var dimsLp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+    dimsLp.bottomMargin = a.dp(10);
+    previewWrap.addView(dimsBadge, dimsLp);
 
     rootCol.addView(previewWrap, new LinearLayout.LayoutParams(-1, 0, 1f));
 
+    // ── Bottom Studio Dock ───────────────────────────────────────────────────────────────────────
     bottomDock = Ui.column(a);
-    bottomDock.setBackgroundColor(surfaceColor);
-    Ui.pad(bottomDock, 0, 6, 0, 8);
+    GradientDrawable dockBg = new GradientDrawable();
+    dockBg.setColor(dockColor);
+    float dockRadius = a.dp(24);
+    dockBg.setCornerRadii(new float[] {dockRadius, dockRadius, dockRadius, dockRadius, 0, 0, 0, 0});
+    dockBg.setStroke(Math.max(1, a.dp(0.75f)), Color.argb(90, Color.red(outlineVariantColor),
+        Color.green(outlineVariantColor), Color.blue(outlineVariantColor)));
+    bottomDock.setBackground(dockBg);
+    Ui.pad(bottomDock, 0, 8, 0, 10);
     rootCol.addView(bottomDock, -1, -2);
 
+    panelContainer = new FrameLayout(a);
+    panelContainer.setMinimumHeight(a.dp(100));
     cropPanel = buildCropPanel();
     adjustPanel = buildAdjustPanel();
     filterPanel = buildFilterPanel();
-    bottomDock.addView(cropPanel, -1, -2);
-    bottomDock.addView(adjustPanel, -1, -2);
-    bottomDock.addView(filterPanel, -1, -2);
+    markupPanel = buildMarkupPanel();
+    panelContainer.addView(cropPanel, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL));
+    panelContainer.addView(adjustPanel, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL));
+    panelContainer.addView(filterPanel, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL));
+    panelContainer.addView(markupPanel, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL));
+    bottomDock.addView(panelContainer, -1, -2);
+
+    // ── Segmented Mode Pill Bar ──────────────────────────────────────────────────────────────────
+    final int tabBarHeight = a.dp(44);
+    final int barPad = a.dp(4);
+    final int tabPillHeight = tabBarHeight - barPad * 2;
+
+    modeBarWrap = new FrameLayout(a);
+    GradientDrawable trackBg = Ui.shape(tabTrackColor, tabBarHeight / 2);
+    modeBarWrap.setBackground(trackBg);
+    modeBarWrap.setPadding(barPad, barPad, barPad, barPad);
+
+    tabIndicator = new View(a);
+    tabIndicator.setBackground(Ui.shape(primaryColor, tabPillHeight / 2));
+    modeBarWrap.addView(
+        tabIndicator,
+        new FrameLayout.LayoutParams(0, tabPillHeight, Gravity.START | Gravity.CENTER_VERTICAL));
 
     LinearLayout modeRow = Ui.row(a);
     modeRow.setGravity(Gravity.CENTER);
-    Ui.pad(modeRow, 12, 8, 12, 4);
-    int[] tabRes = {R.string.editor_crop, R.string.editor_adjust, R.string.editor_filter};
-    for (int i = 0; i < 3; i++) {
+    String[] tabLabels = {
+      a.getString(R.string.editor_crop),
+      a.getString(R.string.editor_adjust),
+      "Filters",
+      "Markup"
+    };
+    for (int i = 0; i < TAB_COUNT; i++) {
       final int tabIndex = i;
-      TextView tab = Ui.label(a, a.getString(tabRes[i]), 14, inkColor);
-      tab.setTypeface(
-          android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+      TextView tab = Ui.label(a, tabLabels[i], 13, inkColor);
+      tab.setTypeface(mediumTypeface);
       tab.setGravity(Gravity.CENTER);
-      Ui.pad(tab, 18, 9, 18, 9);
+      tab.setSingleLine(true);
       tab.setOnClickListener(
           v -> {
-            selectTab(tabIndex);
-            a.haptic(tab, HapticFeedbackConstants.CLOCK_TICK);
+            if (activeTab != tabIndex) {
+              selectTab(tabIndex);
+              a.haptic(tab, HapticFeedbackConstants.CLOCK_TICK);
+            }
           });
       modeTabs[i] = tab;
-      var tabLp = new LinearLayout.LayoutParams(0, a.dp(40), 1f);
-      tabLp.setMargins(a.dp(4), 0, a.dp(4), 0);
-      modeRow.addView(tab, tabLp);
+      modeRow.addView(tab, new LinearLayout.LayoutParams(0, tabPillHeight, 1f));
     }
-    bottomDock.addView(modeRow, -1, -2);
+    modeBarWrap.addView(
+        modeRow, new FrameLayout.LayoutParams(-1, tabPillHeight, Gravity.CENTER_VERTICAL));
+    modeBarWrap.addOnLayoutChangeListener(
+        (v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+          if (right - left != oldRight - oldLeft) {
+            positionTabIndicator(tabIndicatorPos);
+          }
+        });
+    var modeWrapLp = new LinearLayout.LayoutParams(-1, tabBarHeight);
+    modeWrapLp.setMargins(a.dp(16), a.dp(8), a.dp(16), a.dp(2));
+    bottomDock.addView(modeBarWrap, modeWrapLp);
 
     syncAllControls();
     selectTab(TAB_CROP);
@@ -290,22 +458,89 @@ final class PhotoEditor {
     view.setPadding(safeArea.left, safeArea.top, safeArea.right, safeArea.bottom);
   }
 
+  private void positionTabIndicator(float indexPos) {
+    int innerW = modeBarWrap.getWidth() - modeBarWrap.getPaddingLeft() - modeBarWrap.getPaddingRight();
+    if (innerW <= 0) return;
+    int tabW = innerW / TAB_COUNT;
+    var lp = (FrameLayout.LayoutParams) tabIndicator.getLayoutParams();
+    if (lp.width != tabW) {
+      lp.width = tabW;
+      tabIndicator.setLayoutParams(lp);
+    }
+    tabIndicator.setTranslationX(indexPos * tabW);
+  }
+
+  private void animateTabIndicatorTo(int targetTab) {
+    cancelTabIndicatorAnim();
+    int dur = a.settings.duration(220);
+    if (dur <= 0 || modeBarWrap.getWidth() <= 0) {
+      tabIndicatorPos = targetTab;
+      positionTabIndicator(targetTab);
+      return;
+    }
+    final float start = tabIndicatorPos;
+    final float end = targetTab;
+    ValueAnimator anim = ValueAnimator.ofFloat(start, end);
+    anim.setDuration(dur);
+    anim.setInterpolator(Motion.EMPHASIZED_DECELERATE);
+    anim.addUpdateListener(
+        v -> {
+          tabIndicatorPos = (float) v.getAnimatedValue();
+          positionTabIndicator(tabIndicatorPos);
+          pulseChromeRefreshLock();
+        });
+    anim.addListener(
+        new AnimatorListenerAdapter() {
+          @Override
+          public void onAnimationEnd(Animator animation) {
+            if (tabIndicatorAnim == anim) {
+              tabIndicatorAnim = null;
+            }
+          }
+        });
+    tabIndicatorAnim = anim;
+    anim.start();
+  }
+
+  private void cancelTabIndicatorAnim() {
+    if (tabIndicatorAnim != null) {
+      ValueAnimator anim = tabIndicatorAnim;
+      tabIndicatorAnim = null;
+      anim.removeAllUpdateListeners();
+      anim.removeAllListeners();
+      anim.cancel();
+    }
+  }
+
   private void setShowingBefore(boolean before) {
     if (showingBefore == before) return;
     showingBefore = before;
     beforeBadge.animate().cancel();
-    int dur = a.settings.duration(120);
+    int dur = a.settings.duration(130);
     if (dur <= 0) {
       beforeBadge.setAlpha(before ? 1f : 0f);
+      beforeBadge.setScaleX(1f);
+      beforeBadge.setScaleY(1f);
       beforeBadge.setVisibility(before ? View.VISIBLE : View.GONE);
     } else if (before) {
       beforeBadge.setAlpha(0f);
+      beforeBadge.setScaleX(0.92f);
+      beforeBadge.setScaleY(0.92f);
       beforeBadge.setVisibility(View.VISIBLE);
-      beforeBadge.animate().alpha(1f).setDuration(dur).setInterpolator(Motion.DECELERATE).start();
+      beforeBadge
+          .animate()
+          .alpha(1f)
+          .scaleX(1f)
+          .scaleY(1f)
+          .setDuration(dur)
+          .setInterpolator(Motion.DECELERATE)
+          .start();
     } else {
       beforeBadge
           .animate()
           .alpha(0f)
+          .scaleX(0.94f)
+          .scaleY(0.94f)
           .setDuration(dur)
           .setInterpolator(Motion.EMPHASIZED_ACCELERATE)
           .withEndAction(
@@ -315,6 +550,38 @@ final class PhotoEditor {
           .start();
     }
     canvasView.invalidateFilterOnly();
+  }
+
+  private void setSavingIndicatorVisible(boolean visible) {
+    savingPill.animate().cancel();
+    int dur = a.settings.duration(150);
+    if (dur <= 0) {
+      savingPill.setAlpha(visible ? 1f : 0f);
+      savingPill.setVisibility(visible ? View.VISIBLE : View.GONE);
+    } else if (visible) {
+      savingPill.setAlpha(0f);
+      savingPill.setTranslationY(-a.dp(8));
+      savingPill.setVisibility(View.VISIBLE);
+      savingPill
+          .animate()
+          .alpha(1f)
+          .translationY(0f)
+          .setDuration(dur)
+          .setInterpolator(Motion.DECELERATE)
+          .start();
+    } else {
+      savingPill
+          .animate()
+          .alpha(0f)
+          .translationY(-a.dp(6))
+          .setDuration(dur)
+          .setInterpolator(Motion.EMPHASIZED_ACCELERATE)
+          .withEndAction(
+              () -> {
+                if (!saving) savingPill.setVisibility(View.GONE);
+              })
+          .start();
+    }
   }
 
   private View motionAnchor() {
@@ -351,6 +618,7 @@ final class PhotoEditor {
     tabAnimating = false;
     draggingSlider = false;
     chromeLockHeld = false;
+    cancelTabIndicatorAnim();
     a.motionRefreshLock.release(chromeLockToken);
     canvasView.releaseRefreshLock();
   }
@@ -470,7 +738,8 @@ final class PhotoEditor {
     toolbar.animate().setListener(null).setUpdateListener(null).cancel();
     bottomDock.animate().setListener(null).setUpdateListener(null).cancel();
     canvasView.animate().setListener(null).setUpdateListener(null).cancel();
-    for (LinearLayout panel : new LinearLayout[] {cropPanel, adjustPanel, filterPanel}) {
+    cancelTabIndicatorAnim();
+    for (LinearLayout panel : allPanels()) {
       panel.animate().setListener(null).setUpdateListener(null).cancel();
     }
     view.animate().setListener(null).setUpdateListener(null).cancel();
@@ -540,6 +809,10 @@ final class PhotoEditor {
         .start();
   }
 
+  private LinearLayout[] allPanels() {
+    return new LinearLayout[] {cropPanel, adjustPanel, filterPanel, markupPanel};
+  }
+
   private void disposeThumbnails() {
     for (ImageView iv : filterThumbViews) iv.setImageDrawable(null);
     if (filterThumb != null && !filterThumb.isRecycled()) {
@@ -553,7 +826,7 @@ final class PhotoEditor {
     final Context appCtx = a.getApplicationContext();
     final Library.Item sourceItem = this.item;
     final Bitmap initialPreview = this.preview;
-    final int thumbPx = a.dp(56);
+    final int thumbPx = a.dp(60);
     final boolean previewIsHardware =
         initialPreview != null
             && !initialPreview.isRecycled()
@@ -657,7 +930,7 @@ final class PhotoEditor {
                   if (exportW > 0 && exportH > 0) {
                     sourceExportWidth = exportW;
                     sourceExportHeight = exportH;
-                    updateDimsBadge();
+                    updateDimsBadge(false);
                   }
                 });
           });
@@ -758,8 +1031,7 @@ final class PhotoEditor {
       Matrix m = new Matrix();
       m.setScale(scale, scale);
       m.postTranslate(
-          (s - safeSrc.getWidth() * scale) * 0.5f,
-          (s - safeSrc.getHeight() * scale) * 0.5f);
+          (s - safeSrc.getWidth() * scale) * 0.5f, (s - safeSrc.getHeight() * scale) * 0.5f);
       c.drawBitmap(safeSrc, m, new Paint(Paint.FILTER_BITMAP_FLAG));
       return thumb;
     } finally {
@@ -785,52 +1057,76 @@ final class PhotoEditor {
     return PhotoEdit.computeAutoEnhance(hist, total);
   }
 
+  private TextView makeValuePill(String initial, int minWidthDp) {
+    TextView pill = Ui.label(a, initial, 11, mutedColor);
+    pill.setTypeface(mediumTypeface);
+    pill.setFontFeatureSettings("tnum");
+    pill.setGravity(Gravity.CENTER);
+    pill.setMinWidth(a.dp(minWidthDp));
+    Ui.pad(pill, 8, 4, 8, 4);
+    pill.setBackground(Ui.shape(tabTrackColor, a.dp(10)));
+    return pill;
+  }
+
+  private void styleValuePill(TextView pill, boolean active) {
+    pill.setTextColor(active ? primaryColor : mutedColor);
+    pill.setBackground(Ui.shape(active ? selectedColor : tabTrackColor, a.dp(10)));
+  }
+
   private LinearLayout buildCropPanel() {
     LinearLayout panel = Ui.column(a);
     Ui.pad(panel, 12, 2, 12, 2);
 
     LinearLayout strRow = Ui.row(a);
     strRow.setGravity(Gravity.CENTER_VERTICAL);
-    Ui.pad(strRow, 4, 0, 4, 2);
+    Ui.pad(strRow, 4, 0, 4, 4);
     straightenLabel = Ui.label(a, a.getString(R.string.editor_straighten), 12, inkColor);
-    straightenLabel.setTypeface(
-        android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+    straightenLabel.setTypeface(mediumTypeface);
+    straightenLabel.setMinWidth(a.dp(66));
     strRow.addView(straightenLabel, -2, -2);
 
-    straightenBar = new SeekBar(a);
-    straightenBar.setMin(-450);
-    straightenBar.setMax(450);
-    straightenBar.setProgress(0);
-    straightenBar.setProgressTintList(ColorStateList.valueOf(primaryColor));
-    straightenBar.setThumbTintList(ColorStateList.valueOf(primaryColor));
-    var strLp = new LinearLayout.LayoutParams(0, -2, 1f);
+    straightenBar = new StudioSlider(a, -450, 450, 0, true);
+    straightenBar.setContentDescription(a.getString(R.string.editor_straighten));
+    var strLp = new LinearLayout.LayoutParams(0, a.dp(34), 1f);
     strLp.setMargins(a.dp(6), 0, a.dp(6), 0);
     strRow.addView(straightenBar, strLp);
 
-    straightenValue = Ui.label(a, "", 12, mutedColor);
-    straightenValue.setGravity(Gravity.END);
-    straightenValue.setMinWidth(a.dp(46));
+    straightenValue = makeValuePill("0.0°", 50);
     strRow.addView(straightenValue, -2, -2);
 
-    straightenLabel.setOnClickListener(
-        v -> {
+    Runnable resetStraighten =
+        () -> {
           if (Math.abs(edit.straightenDegrees) > 0.05f) {
             HistoryState before = captureState();
             edit.straightenDegrees = 0f;
             pushHistory(before);
             syncCropControls();
             onEditMutated();
-            a.haptic(straightenLabel, HapticFeedbackConstants.CLOCK_TICK);
+            a.haptic(straightenValue, HapticFeedbackConstants.CLOCK_TICK);
           }
-        });
-    straightenBar.setOnSeekBarChangeListener(
-        new SeekBar.OnSeekBarChangeListener() {
+        };
+    straightenLabel.setOnClickListener(v -> resetStraighten.run());
+    straightenValue.setOnClickListener(v -> resetStraighten.run());
+    straightenBar.setListener(
+        new StudioSlider.Listener() {
           @Override
-          public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+          public void onStart() {
+            draggingSlider = true;
+            sliderStartSnapshot = captureState();
+            canvasView.setStraightenGrid(true, false);
+            canvasView.setRuleOfThirds(true, false);
+            canvasView.updateRefreshLock();
+          }
+
+          @Override
+          public void onChanged(int progress, boolean fromUser, boolean crossedZero) {
             float deg = progress / 10f;
             updateStraightenReadout(deg);
             if (fromUser) {
               edit.straightenDegrees = deg;
+              if (crossedZero) {
+                a.haptic(straightenBar, HapticFeedbackConstants.CLOCK_TICK);
+              }
               canvasView.pulseRefreshLock();
               updateToolbarButtons();
               canvasView.invalidate();
@@ -838,16 +1134,9 @@ final class PhotoEditor {
           }
 
           @Override
-          public void onStartTrackingTouch(SeekBar seekBar) {
-            draggingSlider = true;
-            sliderStartSnapshot = captureState();
-            canvasView.setStraightenGrid(true, false);
-            canvasView.updateRefreshLock();
-          }
-
-          @Override
-          public void onStopTrackingTouch(SeekBar seekBar) {
+          public void onStop() {
             canvasView.setStraightenGrid(false, true);
+            canvasView.setRuleOfThirds(false, true);
             draggingSlider = false;
             canvasView.updateRefreshLock();
             if (sliderStartSnapshot != null) {
@@ -856,17 +1145,22 @@ final class PhotoEditor {
               updateToolbarButtons();
             }
           }
+
+          @Override
+          public void onDoubleTapReset() {
+            resetStraighten.run();
+          }
         });
-    panel.addView(strRow, -1, a.dp(34));
+    panel.addView(strRow, -1, a.dp(38));
 
     HorizontalScrollView actionScroll = new HorizontalScrollView(a);
     actionScroll.setHorizontalScrollBarEnabled(false);
     DisplayRefresh.requestHighFrameRate(actionScroll);
     LinearLayout actionRow = Ui.row(a);
     actionRow.setGravity(Gravity.CENTER_VERTICAL);
-    Ui.pad(actionRow, 0, 4, 0, 4);
+    Ui.pad(actionRow, 2, 4, 2, 4);
 
-    TextView rotateChip = makeIconChip(R.drawable.ic_rotate, a.getString(R.string.editor_rotate));
+    TextView rotateChip = makeIconChip(R.drawable.ic_rotate, a.getString(R.string.editor_rotate), false);
     rotateChip.setOnClickListener(
         v -> {
           HistoryState before = captureState();
@@ -883,7 +1177,7 @@ final class PhotoEditor {
         });
     actionRow.addView(rotateChip, chipLayoutParams());
 
-    TextView flipHChip = makeIconChip(R.drawable.ic_flip, a.getString(R.string.editor_flip_h));
+    TextView flipHChip = makeIconChip(R.drawable.ic_flip, a.getString(R.string.editor_flip_h), false);
     flipHChip.setOnClickListener(
         v -> {
           HistoryState before = captureState();
@@ -897,7 +1191,7 @@ final class PhotoEditor {
         });
     actionRow.addView(flipHChip, chipLayoutParams());
 
-    TextView flipVChip = makeChip(a.getString(R.string.editor_flip_v), false);
+    TextView flipVChip = makeIconChip(R.drawable.ic_flip, a.getString(R.string.editor_flip_v), true);
     flipVChip.setOnClickListener(
         v -> {
           HistoryState before = captureState();
@@ -910,6 +1204,12 @@ final class PhotoEditor {
           a.haptic(flipVChip, HapticFeedbackConstants.CLOCK_TICK);
         });
     actionRow.addView(flipVChip, chipLayoutParams());
+
+    View divider = new View(a);
+    divider.setBackgroundColor(outlineVariantColor);
+    var divLp = new LinearLayout.LayoutParams(Math.max(1, a.dp(1)), a.dp(20));
+    divLp.setMargins(a.dp(2), 0, a.dp(9), 0);
+    actionRow.addView(divider, divLp);
 
     String[] aspectLabels = {"Free", "Original", "1:1", "4:5", "4:3", "3:2", "16:9"};
     for (int i = 0; i < aspectLabels.length; i++) {
@@ -987,34 +1287,27 @@ final class PhotoEditor {
 
   private LinearLayout buildAdjustPanel() {
     LinearLayout panel = Ui.column(a);
-    Ui.pad(panel, 12, 2, 12, 4);
+    Ui.pad(panel, 12, 2, 12, 2);
 
     LinearLayout activeRow = Ui.row(a);
     activeRow.setGravity(Gravity.CENTER_VERTICAL);
     Ui.pad(activeRow, 4, 0, 4, 4);
     adjustActiveLabel = Ui.label(a, ADJUST_LABELS[0], 13, inkColor);
-    adjustActiveLabel.setTypeface(
-        android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
-    adjustActiveLabel.setMinWidth(a.dp(76));
+    adjustActiveLabel.setTypeface(mediumTypeface);
+    adjustActiveLabel.setMinWidth(a.dp(74));
     activeRow.addView(adjustActiveLabel, -2, -2);
 
-    adjustActiveBar = new SeekBar(a);
-    adjustActiveBar.setMin(-100);
-    adjustActiveBar.setMax(100);
-    adjustActiveBar.setProgress(0);
-    adjustActiveBar.setProgressTintList(ColorStateList.valueOf(primaryColor));
-    adjustActiveBar.setThumbTintList(ColorStateList.valueOf(primaryColor));
-    var barLp = new LinearLayout.LayoutParams(0, -2, 1f);
+    adjustActiveBar = new StudioSlider(a, -100, 100, 0, true);
+    adjustActiveBar.setContentDescription(ADJUST_LABELS[0]);
+    var barLp = new LinearLayout.LayoutParams(0, a.dp(34), 1f);
     barLp.setMargins(a.dp(6), 0, a.dp(6), 0);
     activeRow.addView(adjustActiveBar, barLp);
 
-    adjustActiveValue = Ui.label(a, "", 12, mutedColor);
-    adjustActiveValue.setGravity(Gravity.END);
-    adjustActiveValue.setMinWidth(a.dp(38));
+    adjustActiveValue = makeValuePill("0", 44);
     activeRow.addView(adjustActiveValue, -2, -2);
 
-    adjustActiveLabel.setOnClickListener(
-        v -> {
+    Runnable resetActiveAdjust =
+        () -> {
           if (Math.abs(getAdjustValue(activeAdjustTool)) > 0.002f) {
             HistoryState before = captureState();
             setAdjustValue(activeAdjustTool, 0f);
@@ -1024,19 +1317,31 @@ final class PhotoEditor {
             syncAdjustControls();
             canvasView.invalidateFilterOnly();
             updateToolbarButtons();
-            a.haptic(adjustActiveLabel, HapticFeedbackConstants.CLOCK_TICK);
+            a.haptic(adjustActiveValue, HapticFeedbackConstants.CLOCK_TICK);
           }
-        });
+        };
+    adjustActiveLabel.setOnClickListener(v -> resetActiveAdjust.run());
+    adjustActiveValue.setOnClickListener(v -> resetActiveAdjust.run());
 
-    adjustActiveBar.setOnSeekBarChangeListener(
-        new SeekBar.OnSeekBarChangeListener() {
+    adjustActiveBar.setListener(
+        new StudioSlider.Listener() {
           @Override
-          public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+          public void onStart() {
+            draggingSlider = true;
+            sliderStartSnapshot = captureState();
+            canvasView.updateRefreshLock();
+          }
+
+          @Override
+          public void onChanged(int progress, boolean fromUser, boolean crossedZero) {
             updateAdjustReadout(progress);
             if (fromUser) {
               setAdjustValue(activeAdjustTool, progress / 100f);
               autoApplied = false;
               pendingAutoApply = false;
+              if (crossedZero) {
+                a.haptic(adjustActiveBar, HapticFeedbackConstants.CLOCK_TICK);
+              }
               canvasView.pulseRefreshLock();
               syncAdjustToolChips();
               canvasView.invalidateFilterOnly();
@@ -1045,14 +1350,7 @@ final class PhotoEditor {
           }
 
           @Override
-          public void onStartTrackingTouch(SeekBar seekBar) {
-            draggingSlider = true;
-            sliderStartSnapshot = captureState();
-            canvasView.updateRefreshLock();
-          }
-
-          @Override
-          public void onStopTrackingTouch(SeekBar seekBar) {
+          public void onStop() {
             draggingSlider = false;
             canvasView.updateRefreshLock();
             if (sliderStartSnapshot != null) {
@@ -1060,6 +1358,11 @@ final class PhotoEditor {
               sliderStartSnapshot = null;
               updateToolbarButtons();
             }
+          }
+
+          @Override
+          public void onDoubleTapReset() {
+            resetActiveAdjust.run();
           }
         });
     panel.addView(activeRow, -1, a.dp(38));
@@ -1069,9 +1372,9 @@ final class PhotoEditor {
     DisplayRefresh.requestHighFrameRate(toolScroll);
     LinearLayout toolRow = Ui.row(a);
     toolRow.setGravity(Gravity.CENTER_VERTICAL);
-    Ui.pad(toolRow, 0, 4, 0, 4);
+    Ui.pad(toolRow, 2, 4, 2, 4);
 
-    autoChip = makeIconChip(R.drawable.ic_auto_fix, a.getString(R.string.editor_auto));
+    autoChip = makeIconChip(R.drawable.ic_auto_fix, a.getString(R.string.editor_auto), false);
     autoChip.setOnClickListener(
         v -> {
           if (!autoEnhanceReady) {
@@ -1086,7 +1389,17 @@ final class PhotoEditor {
 
     for (int i = 0; i < ADJUST_LABELS.length; i++) {
       final int idx = i;
+      FrameLayout chipWrap = new FrameLayout(a);
       TextView chip = makeChip(ADJUST_LABELS[i], i == 0);
+      chipWrap.addView(chip, -2, -2);
+
+      View dot = new View(a);
+      dot.setBackground(Ui.shape(primaryColor, a.dp(3)));
+      dot.setVisibility(View.GONE);
+      var dotLp = new FrameLayout.LayoutParams(a.dp(5), a.dp(5), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+      dotLp.bottomMargin = a.dp(3);
+      chipWrap.addView(dot, dotLp);
+
       chip.setOnClickListener(
           v -> {
             activeAdjustTool = idx;
@@ -1094,7 +1407,8 @@ final class PhotoEditor {
             a.haptic(chip, HapticFeedbackConstants.CLOCK_TICK);
           });
       adjustToolChips.add(chip);
-      toolRow.addView(chip, chipLayoutParams());
+      adjustToolDots.add(dot);
+      toolRow.addView(chipWrap, chipLayoutParams());
     }
     toolScroll.addView(toolRow, -2, -2);
     panel.addView(toolScroll, -1, -2);
@@ -1103,36 +1417,52 @@ final class PhotoEditor {
 
   private LinearLayout buildFilterPanel() {
     LinearLayout panel = Ui.column(a);
-    Ui.pad(panel, 12, 2, 12, 4);
+    Ui.pad(panel, 12, 0, 12, 0);
 
     filterStrengthRow = Ui.row(a);
     filterStrengthRow.setGravity(Gravity.CENTER_VERTICAL);
-    Ui.pad(filterStrengthRow, 4, 0, 4, 2);
+    Ui.pad(filterStrengthRow, 4, 0, 4, 0);
     filterStrengthLabel = Ui.label(a, a.getString(R.string.editor_strength), 12, inkColor);
-    filterStrengthLabel.setTypeface(
-        android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+    filterStrengthLabel.setTypeface(mediumTypeface);
+    filterStrengthLabel.setMinWidth(a.dp(58));
     filterStrengthRow.addView(filterStrengthLabel, -2, -2);
 
-    filterStrengthBar = new SeekBar(a);
-    filterStrengthBar.setMin(0);
-    filterStrengthBar.setMax(100);
-    filterStrengthBar.setProgress(100);
-    filterStrengthBar.setProgressTintList(ColorStateList.valueOf(primaryColor));
-    filterStrengthBar.setThumbTintList(ColorStateList.valueOf(primaryColor));
-    var fLp = new LinearLayout.LayoutParams(0, -2, 1f);
+    filterStrengthBar = new StudioSlider(a, 0, 100, 100, false);
+    filterStrengthBar.setContentDescription(a.getString(R.string.editor_strength));
+    var fLp = new LinearLayout.LayoutParams(0, a.dp(30), 1f);
     fLp.setMargins(a.dp(6), 0, a.dp(6), 0);
     filterStrengthRow.addView(filterStrengthBar, fLp);
 
-    filterStrengthValue = Ui.label(a, "", 12, mutedColor);
-    filterStrengthValue.setGravity(Gravity.END);
-    filterStrengthValue.setMinWidth(a.dp(42));
+    filterStrengthValue = makeValuePill("100%", 46);
     filterStrengthRow.addView(filterStrengthValue, -2, -2);
 
-    filterStrengthBar.setOnSeekBarChangeListener(
-        new SeekBar.OnSeekBarChangeListener() {
+    Runnable resetStrength =
+        () -> {
+          if (edit.filter != PhotoEdit.Filter.ORIGINAL && edit.filterStrength < 0.998f) {
+            HistoryState before = captureState();
+            edit.filterStrength = 1f;
+            pushHistory(before);
+            syncFilterControls();
+            canvasView.invalidateFilterOnly();
+            updateToolbarButtons();
+            a.haptic(filterStrengthValue, HapticFeedbackConstants.CLOCK_TICK);
+          }
+        };
+    filterStrengthLabel.setOnClickListener(v -> resetStrength.run());
+    filterStrengthValue.setOnClickListener(v -> resetStrength.run());
+    filterStrengthBar.setListener(
+        new StudioSlider.Listener() {
           @Override
-          public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+          public void onStart() {
+            draggingSlider = true;
+            sliderStartSnapshot = captureState();
+            canvasView.updateRefreshLock();
+          }
+
+          @Override
+          public void onChanged(int progress, boolean fromUser, boolean crossedZero) {
             filterStrengthValue.setText(a.getString(R.string.editor_value_pct, progress));
+            styleValuePill(filterStrengthValue, edit.filter != PhotoEdit.Filter.ORIGINAL && progress < 100);
             if (fromUser) {
               edit.filterStrength = progress / 100f;
               canvasView.pulseRefreshLock();
@@ -1142,14 +1472,7 @@ final class PhotoEditor {
           }
 
           @Override
-          public void onStartTrackingTouch(SeekBar seekBar) {
-            draggingSlider = true;
-            sliderStartSnapshot = captureState();
-            canvasView.updateRefreshLock();
-          }
-
-          @Override
-          public void onStopTrackingTouch(SeekBar seekBar) {
+          public void onStop() {
             draggingSlider = false;
             canvasView.updateRefreshLock();
             if (sliderStartSnapshot != null) {
@@ -1158,21 +1481,26 @@ final class PhotoEditor {
               updateToolbarButtons();
             }
           }
+
+          @Override
+          public void onDoubleTapReset() {
+            resetStrength.run();
+          }
         });
     panel.addView(filterStrengthRow, -1, a.dp(32));
 
-    HorizontalScrollView scroll = new HorizontalScrollView(a);
-    scroll.setHorizontalScrollBarEnabled(false);
-    DisplayRefresh.requestHighFrameRate(scroll);
+    filterScroll = new HorizontalScrollView(a);
+    filterScroll.setHorizontalScrollBarEnabled(false);
+    DisplayRefresh.requestHighFrameRate(filterScroll);
     LinearLayout row = Ui.row(a);
-    Ui.pad(row, 0, 2, 0, 2);
-    int cardSize = a.dp(54);
+    Ui.pad(row, 2, 2, 2, 0);
+    int cardSize = a.dp(50);
     int borderPad = a.dp(2);
 
     for (PhotoEdit.Filter f : PhotoEdit.Filter.values()) {
       LinearLayout card = Ui.column(a);
       card.setGravity(Gravity.CENTER_HORIZONTAL);
-      Ui.pad(card, 3, 2, 3, 2);
+      Ui.pad(card, 2, 1, 2, 1);
 
       FrameLayout borderWrap = new FrameLayout(a);
       borderWrap.setPadding(borderPad, borderPad, borderPad, borderPad);
@@ -1191,10 +1519,10 @@ final class PhotoEditor {
       }
       thumb.setClipToOutline(true);
       thumb.setOutlineProvider(
-          new android.view.ViewOutlineProvider() {
+          new ViewOutlineProvider() {
             @Override
             public void getOutline(View v, android.graphics.Outline outline) {
-              outline.setRoundRect(0, 0, v.getWidth(), v.getHeight(), a.dp(8));
+              outline.setRoundRect(0, 0, v.getWidth(), v.getHeight(), a.dp(10));
             }
           });
       filterThumbViews.add(thumb);
@@ -1202,8 +1530,9 @@ final class PhotoEditor {
       card.addView(borderWrap, -2, -2);
 
       TextView label = Ui.label(a, f.label, 11, inkColor);
+      label.setTypeface(regularTypeface);
       label.setGravity(Gravity.CENTER);
-      Ui.pad(label, 0, 4, 0, 0);
+      Ui.pad(label, 0, 3, 0, 0);
       filterLabels.add(label);
       card.addView(label, -2, -2);
 
@@ -1217,24 +1546,176 @@ final class PhotoEditor {
               }
               pushHistory(before);
               syncFilterControls();
+              pulseCardSelection(card);
+              scrollFilterCardIntoView(card);
               canvasView.invalidateFilterOnly();
               updateToolbarButtons();
               a.haptic(card, HapticFeedbackConstants.CLOCK_TICK);
             }
           });
+      filterCards.add(card);
       var cardLp = new LinearLayout.LayoutParams(-2, -2);
       cardLp.setMarginEnd(a.dp(6));
       row.addView(card, cardLp);
     }
-    scroll.addView(row, -2, -2);
-    panel.addView(scroll, -1, -2);
+    filterScroll.addView(row, -2, -2);
+    panel.addView(filterScroll, -1, -2);
     return panel;
+  }
+
+  private LinearLayout buildMarkupPanel() {
+    LinearLayout panel = Ui.column(a);
+    Ui.pad(panel, 12, 2, 12, 2);
+
+    LinearLayout topRow = Ui.row(a);
+    topRow.setGravity(Gravity.CENTER_VERTICAL);
+    Ui.pad(topRow, 4, 0, 4, 4);
+
+    TextView sizeLabel = Ui.label(a, "Brush", 12, inkColor);
+    sizeLabel.setTypeface(mediumTypeface);
+    sizeLabel.setMinWidth(a.dp(44));
+    topRow.addView(sizeLabel, -2, -2);
+
+    markupSizeBar = new StudioSlider(a, 0, 100, markupSizeProgress, false);
+    markupSizeBar.setContentDescription("Brush size");
+    var sizeLp = new LinearLayout.LayoutParams(0, a.dp(34), 1f);
+    sizeLp.setMargins(a.dp(6), 0, a.dp(8), 0);
+    topRow.addView(markupSizeBar, sizeLp);
+
+    FrameLayout dotWrap = new FrameLayout(a);
+    markupBrushDot = new View(a);
+    dotWrap.addView(markupBrushDot, new FrameLayout.LayoutParams(a.dp(10), a.dp(10), Gravity.CENTER));
+    var dotWrapLp = new LinearLayout.LayoutParams(a.dp(28), a.dp(28));
+    dotWrapLp.setMarginEnd(a.dp(8));
+    topRow.addView(dotWrap, dotWrapLp);
+
+    markupClearButton = makeChip("Clear", false);
+    markupClearButton.setOnClickListener(
+        v -> {
+          if (!edit.hasMarkup() || saving || closed) return;
+          HistoryState before = captureState();
+          edit.strokes.clear();
+          pushHistory(before);
+          syncMarkupControls();
+          updateToolbarButtons();
+          canvasView.invalidate();
+          a.haptic(markupClearButton, HapticFeedbackConstants.CLOCK_TICK);
+        });
+    topRow.addView(markupClearButton, -2, a.dp(32));
+
+    markupSizeBar.setListener(
+        new StudioSlider.Listener() {
+          @Override
+          public void onStart() {
+            draggingSlider = true;
+            canvasView.updateRefreshLock();
+          }
+
+          @Override
+          public void onChanged(int progress, boolean fromUser, boolean crossedZero) {
+            markupSizeProgress = progress;
+            updateMarkupBrushDot();
+          }
+
+          @Override
+          public void onStop() {
+            draggingSlider = false;
+            canvasView.updateRefreshLock();
+          }
+
+          @Override
+          public void onDoubleTapReset() {
+            markupSizeProgress = 28;
+            markupSizeBar.setProgress(28);
+            updateMarkupBrushDot();
+            a.haptic(markupSizeBar, HapticFeedbackConstants.CLOCK_TICK);
+          }
+        });
+    panel.addView(topRow, -1, a.dp(38));
+
+    HorizontalScrollView swatchScroll = new HorizontalScrollView(a);
+    swatchScroll.setHorizontalScrollBarEnabled(false);
+    DisplayRefresh.requestHighFrameRate(swatchScroll);
+    LinearLayout swatchRow = Ui.row(a);
+    swatchRow.setGravity(Gravity.CENTER_VERTICAL);
+    Ui.pad(swatchRow, 4, 4, 4, 4);
+
+    int ringSize = a.dp(36);
+    int innerSize = a.dp(26);
+    for (int i = 0; i < MARKUP_COLORS.length; i++) {
+      final int idx = i;
+      int swatchColor = MARKUP_COLORS[i];
+      FrameLayout ring = new FrameLayout(a);
+      View dot = new View(a);
+      GradientDrawable dotBg = Ui.shape(swatchColor, innerSize / 2);
+      if (swatchColor == 0xFFFFFFFF || swatchColor == 0xFF1F1A17) {
+        dotBg.setStroke(Math.max(1, a.dp(1)), outlineVariantColor);
+      }
+      dot.setBackground(dotBg);
+      ring.addView(dot, new FrameLayout.LayoutParams(innerSize, innerSize, Gravity.CENTER));
+      ring.setOnClickListener(
+          v -> {
+            if (markupColorIndex != idx) {
+              markupColorIndex = idx;
+              syncMarkupControls();
+              pulseCardSelection(ring);
+              a.haptic(ring, HapticFeedbackConstants.CLOCK_TICK);
+            }
+          });
+      markupSwatchViews.add(ring);
+      var lp = new LinearLayout.LayoutParams(ringSize, ringSize);
+      lp.setMarginEnd(a.dp(8));
+      swatchRow.addView(ring, lp);
+    }
+    swatchScroll.addView(swatchRow, -2, -2);
+    panel.addView(swatchScroll, -1, -2);
+    return panel;
+  }
+
+  private float currentBrushWidthFrac() {
+    float t = Math.max(0f, Math.min(1f, markupSizeProgress / 100f));
+    return MIN_BRUSH_FRAC + (MAX_BRUSH_FRAC - MIN_BRUSH_FRAC) * t;
+  }
+
+  private void updateMarkupBrushDot() {
+    if (markupBrushDot == null) return;
+    int color = MARKUP_COLORS[markupColorIndex];
+    int px = Math.max(a.dp(4), Math.min(a.dp(22), a.dp(4 + (markupSizeProgress / 100f) * 18f)));
+    var lp = (FrameLayout.LayoutParams) markupBrushDot.getLayoutParams();
+    lp.width = px;
+    lp.height = px;
+    markupBrushDot.setLayoutParams(lp);
+    GradientDrawable bg = Ui.shape(color, px / 2);
+    if (color == 0xFFFFFFFF || color == 0xFF1F1A17) {
+      bg.setStroke(Math.max(1, a.dp(1)), outlineVariantColor);
+    }
+    markupBrushDot.setBackground(bg);
+  }
+
+  private void pulseCardSelection(View target) {
+    int dur = a.settings.duration(220);
+    if (dur <= 0) return;
+    target.animate().cancel();
+    target.setScaleX(0.92f);
+    target.setScaleY(0.92f);
+    target
+        .animate()
+        .scaleX(1f)
+        .scaleY(1f)
+        .setDuration(dur)
+        .setInterpolator(Motion.SPRING_POP)
+        .start();
+  }
+
+  private void scrollFilterCardIntoView(View card) {
+    if (filterScroll == null || filterScroll.getWidth() <= 0) return;
+    int targetX = card.getLeft() - (filterScroll.getWidth() - card.getWidth()) / 2;
+    filterScroll.smoothScrollTo(Math.max(0, targetX), 0);
   }
 
   private TextView makeChip(String text, boolean selected) {
     TextView chip = Ui.label(a, text, 12, selected ? onPrimaryColor : inkColor);
-    chip.setTypeface(
-        android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+    chip.setTypeface(mediumTypeface);
     chip.setGravity(Gravity.CENTER);
     Ui.pad(chip, 13, 7, 13, 7);
     chip.setMinHeight(a.dp(34));
@@ -1242,15 +1723,18 @@ final class PhotoEditor {
     return chip;
   }
 
-  private TextView makeIconChip(int iconRes, String text) {
+  private TextView makeIconChip(int iconRes, String text, boolean rotate90) {
     TextView chip = makeChip(text, false);
-    var drawable = androidx.core.content.ContextCompat.getDrawable(a, iconRes);
+    var drawable = ContextCompat.getDrawable(a, iconRes);
     if (drawable != null) {
+      Drawable icon = drawable.mutate();
       int size = a.dp(16);
-      drawable = drawable.mutate();
-      drawable.setBounds(0, 0, size, size);
-      drawable.setTint(inkColor);
-      chip.setCompoundDrawablesRelative(drawable, null, null, null);
+      if (rotate90) {
+        icon = new RotatedIconDrawable(icon, 90f, size);
+      }
+      icon.setBounds(0, 0, size, size);
+      icon.setTint(inkColor);
+      chip.setCompoundDrawablesRelative(icon, null, null, null);
       chip.setCompoundDrawablePadding(a.dp(5));
     }
     return chip;
@@ -1262,19 +1746,9 @@ final class PhotoEditor {
     return lp;
   }
 
-  private void styleChip(TextView chip, boolean selected, boolean dirty) {
+  private void styleChip(TextView chip, boolean selected) {
     chip.setTextColor(selected ? onPrimaryColor : inkColor);
-    if (selected) {
-      chip.setBackground(Ui.shape(primaryColor, a.dp(17)));
-    } else if (dirty) {
-      GradientDrawable bg = new GradientDrawable();
-      bg.setColor(tileColor);
-      bg.setCornerRadius(a.dp(17));
-      bg.setStroke(a.dp(1.5f), primaryColor);
-      chip.setBackground(bg);
-    } else {
-      chip.setBackground(Ui.shape(tileColor, a.dp(17)));
-    }
+    chip.setBackground(Ui.shape(selected ? primaryColor : tileColor, a.dp(17)));
     var compound = chip.getCompoundDrawablesRelative()[0];
     if (compound != null) compound.setTint(selected ? onPrimaryColor : inkColor);
   }
@@ -1303,25 +1777,30 @@ final class PhotoEditor {
   private void selectTab(int tab) {
     int prevTab = activeTab;
     activeTab = tab;
-    if (tab != TAB_CROP) {
+    if (prevTab == TAB_CROP && tab != TAB_CROP) {
       canvasView.cancelActiveCropDrag();
     }
-    LinearLayout[] panels = {cropPanel, adjustPanel, filterPanel};
-    int dur = a.settings.duration(170);
-    boolean startedPanelAnim = false;
-    for (int i = 0; i < 3; i++) {
+    if (prevTab == TAB_MARKUP && tab != TAB_MARKUP) {
+      canvasView.cancelActiveStroke();
+    }
+
+    LinearLayout[] panels = allPanels();
+    int dur = a.settings.duration(180);
+    int gen = ++tabAnimGen;
+    boolean animate = prevTab != tab && dur > 0;
+
+    for (int i = 0; i < TAB_COUNT; i++) {
       boolean active = i == tab;
+      modeTabs[i].setTextColor(active ? onPrimaryColor : inkColor);
       LinearLayout panel = panels[i];
       panel.animate().setListener(null).setUpdateListener(null).cancel();
+
       if (active) {
         panel.setVisibility(View.VISIBLE);
-        if (prevTab != tab && dur > 0) {
-          startedPanelAnim = true;
-          tabAnimating = true;
-          updateChromeRefreshLock();
+        if (animate) {
           float dir = tab > prevTab ? 1f : -1f;
           panel.setAlpha(0f);
-          panel.setTranslationX(dir * a.dp(14));
+          panel.setTranslationX(dir * a.dp(18));
           panel
               .animate()
               .alpha(1f)
@@ -1334,8 +1813,10 @@ final class PhotoEditor {
                     @Override
                     public void onAnimationEnd(Animator animation) {
                       panel.animate().setListener(null).setUpdateListener(null);
-                      tabAnimating = false;
-                      updateChromeRefreshLock();
+                      if (tabAnimGen == gen) {
+                        tabAnimating = false;
+                        updateChromeRefreshLock();
+                      }
                     }
                   })
               .start();
@@ -1343,21 +1824,52 @@ final class PhotoEditor {
           panel.setAlpha(1f);
           panel.setTranslationX(0f);
         }
+      } else if (animate && i == prevTab) {
+        final int panelIdx = i;
+        float dir = tab > prevTab ? -1f : 1f;
+        panel
+            .animate()
+            .alpha(0f)
+            .translationX(dir * a.dp(14))
+            .setDuration(Math.max(80, dur * 3 / 4))
+            .setInterpolator(Motion.EMPHASIZED_ACCELERATE)
+            .setListener(
+                new AnimatorListenerAdapter() {
+                  @Override
+                  public void onAnimationEnd(Animator animation) {
+                    panel.animate().setListener(null).setUpdateListener(null);
+                    if (activeTab != panelIdx) {
+                      panel.setVisibility(View.GONE);
+                      panel.setAlpha(1f);
+                      panel.setTranslationX(0f);
+                    }
+                  }
+                })
+            .start();
       } else {
         panel.setAlpha(1f);
         panel.setTranslationX(0f);
         panel.setVisibility(View.GONE);
       }
-      modeTabs[i].setTextColor(active ? onPrimaryColor : inkColor);
-      modeTabs[i].setBackground(Ui.shape(active ? primaryColor : tileColor, a.dp(20)));
     }
-    if (!startedPanelAnim) {
+
+    if (animate) {
+      tabAnimating = true;
+      updateChromeRefreshLock();
+      animateTabIndicatorTo(tab);
+    } else {
       tabAnimating = false;
       updateChromeRefreshLock();
+      cancelTabIndicatorAnim();
+      tabIndicatorPos = tab;
+      positionTabIndicator(tab);
     }
+
     canvasView.setCropModeAnimated(tab == TAB_CROP, prevTab != tab);
-    if (tab == TAB_CROP) canvasView.resetInspectZoomAnimated();
-    updateDimsBadge();
+    if (tab == TAB_CROP || tab == TAB_MARKUP) {
+      canvasView.resetInspectZoomAnimated();
+    }
+    updateDimsBadge(prevTab != tab);
   }
 
   private float originalOrientedAspect() {
@@ -1403,6 +1915,7 @@ final class PhotoEditor {
     adjustActiveValue.setText(
         a.getString(
             progress > 0 ? R.string.editor_value_signed : R.string.editor_value_int, progress));
+    styleValuePill(adjustActiveValue, progress != 0);
   }
 
   private void updateStraightenReadout(float deg) {
@@ -1410,9 +1923,10 @@ final class PhotoEditor {
     straightenValue.setText(
         a.getString(
             deg > 0.05f ? R.string.editor_value_deg_signed : R.string.editor_value_deg, deg));
+    styleValuePill(straightenValue, Math.abs(deg) > 0.05f);
   }
 
-  private void updateDimsBadge() {
+  private void updateDimsBadge(boolean animate) {
     int baseW =
         sourceExportWidth > 0
             ? sourceExportWidth
@@ -1421,21 +1935,42 @@ final class PhotoEditor {
         sourceExportHeight > 0
             ? sourceExportHeight
             : (preview != null && !preview.isRecycled() ? preview.getHeight() : 0);
-    if (activeTab != TAB_CROP || baseW <= 0 || baseH <= 0) {
-      dimsBadge.setVisibility(View.GONE);
-      return;
+    boolean show = activeTab == TAB_CROP && baseW > 0 && baseH > 0;
+    if (show) {
+      boolean swapped = edit.rotationDegrees % 180 != 0;
+      int ow = swapped ? baseH : baseW;
+      int oh = swapped ? baseW : baseH;
+      int cw = Math.max(1, Math.round((edit.cropRight - edit.cropLeft) * ow));
+      int ch = Math.max(1, Math.round((edit.cropBottom - edit.cropTop) * oh));
+      dimsBadge.setText(a.getString(R.string.editor_dims_format, cw, ch));
     }
-    boolean swapped = edit.rotationDegrees % 180 != 0;
-    int ow = swapped ? baseH : baseW;
-    int oh = swapped ? baseW : baseH;
-    int cw = Math.max(1, Math.round((edit.cropRight - edit.cropLeft) * ow));
-    int ch = Math.max(1, Math.round((edit.cropBottom - edit.cropTop) * oh));
-    dimsBadge.setText(a.getString(R.string.editor_dims_format, cw, ch));
-    dimsBadge.setVisibility(View.VISIBLE);
+    int dur = animate ? a.settings.duration(140) : 0;
+    dimsBadge.animate().cancel();
+    if (dur <= 0) {
+      dimsBadge.setAlpha(show ? 1f : 0f);
+      dimsBadge.setVisibility(show ? View.VISIBLE : View.GONE);
+    } else if (show) {
+      if (dimsBadge.getVisibility() != View.VISIBLE) {
+        dimsBadge.setAlpha(0f);
+        dimsBadge.setVisibility(View.VISIBLE);
+      }
+      dimsBadge.animate().alpha(1f).setDuration(dur).setInterpolator(Motion.DECELERATE).start();
+    } else {
+      dimsBadge
+          .animate()
+          .alpha(0f)
+          .setDuration(dur)
+          .setInterpolator(Motion.EMPHASIZED_ACCELERATE)
+          .withEndAction(
+              () -> {
+                if (activeTab != TAB_CROP) dimsBadge.setVisibility(View.GONE);
+              })
+          .start();
+    }
   }
 
   private void onEditMutated() {
-    updateDimsBadge();
+    updateDimsBadge(false);
     updateToolbarButtons();
     canvasView.invalidate();
   }
@@ -1443,25 +1978,37 @@ final class PhotoEditor {
   private void updateToolbarButtons() {
     boolean dirty = edit.hasEdits();
     boolean busy = saving || draggingSlider;
+
     resetButton.setEnabled(dirty && !saving);
-    resetButton.setAlpha(dirty && !saving ? 1f : 0.42f);
+    resetButton.setAlpha(dirty && !saving ? 1f : 0.36f);
+
     saveButton.setEnabled(dirty && !saving);
-    saveButton.setAlpha(dirty && !saving ? 1f : 0.42f);
-    compareButton.setVisibility(dirty && !saving ? View.VISIBLE : View.GONE);
+    saveButton.setAlpha(saving ? 0.72f : (dirty ? 1f : 0.38f));
+
+    boolean canCompare = dirty && !saving;
+    compareButton.setEnabled(canCompare);
+    compareButton.setAlpha(canCompare ? 1f : 0.30f);
 
     boolean canUndo = !undoStack.isEmpty() && !busy;
     undoButton.setEnabled(canUndo);
-    undoButton.setAlpha(canUndo ? 1f : 0.35f);
+    undoButton.setAlpha(canUndo ? 1f : 0.30f);
+
     boolean canRedo = !redoStack.isEmpty() && !busy;
     redoButton.setEnabled(canRedo);
-    redoButton.setAlpha(canRedo ? 1f : 0.35f);
+    redoButton.setAlpha(canRedo ? 1f : 0.30f);
+
+    if (markupClearButton != null) {
+      boolean hasMarkup = edit.hasMarkup() && !saving;
+      markupClearButton.setEnabled(hasMarkup);
+      markupClearButton.setAlpha(hasMarkup ? 1f : 0.36f);
+    }
   }
 
   private void syncAspectChips() {
     for (int i = 0; i < aspectChips.size(); i++) {
       TextView chip = aspectChips.get(i);
       chip.setText(aspectLabelFor(i));
-      styleChip(chip, i == selectedAspectIdx, false);
+      styleChip(chip, i == selectedAspectIdx);
     }
   }
 
@@ -1470,24 +2017,30 @@ final class PhotoEditor {
     straightenBar.setProgress(p);
     updateStraightenReadout(edit.straightenDegrees);
     syncAspectChips();
-    updateDimsBadge();
+    updateDimsBadge(false);
   }
 
   private void syncAdjustToolChips() {
-    if (autoChip != null) styleChip(autoChip, autoApplied, false);
+    if (autoChip != null) styleChip(autoChip, autoApplied);
     for (int i = 0; i < adjustToolChips.size(); i++) {
       boolean selected = i == activeAdjustTool;
       boolean modified = Math.abs(getAdjustValue(i)) > 0.002f;
-      styleChip(adjustToolChips.get(i), selected, modified);
+      styleChip(adjustToolChips.get(i), selected);
+      View dot = adjustToolDots.get(i);
+      dot.setVisibility(modified ? View.VISIBLE : View.GONE);
+      if (modified) {
+        dot.setBackground(Ui.shape(selected ? onPrimaryColor : primaryColor, a.dp(3)));
+      }
     }
   }
 
   private void syncAdjustControls() {
     adjustActiveLabel.setText(ADJUST_LABELS[activeAdjustTool]);
-    int min = isUnidirectionalTool(activeAdjustTool) ? 0 : -100;
+    adjustActiveBar.setContentDescription(ADJUST_LABELS[activeAdjustTool]);
+    boolean uni = isUnidirectionalTool(activeAdjustTool);
+    int min = uni ? 0 : -100;
     int val = Math.round(getAdjustValue(activeAdjustTool) * 100f);
-    adjustActiveBar.setMin(min);
-    adjustActiveBar.setMax(100);
+    adjustActiveBar.setRange(min, 100, !uni);
     adjustActiveBar.setProgress(Math.max(min, Math.min(100, val)));
     updateAdjustReadout(val);
     syncAdjustToolChips();
@@ -1497,7 +2050,7 @@ final class PhotoEditor {
     PhotoEdit.Filter[] values = PhotoEdit.Filter.values();
     boolean hasFilter = edit.filter != PhotoEdit.Filter.ORIGINAL;
     float targetAlpha = hasFilter ? 1f : 0f;
-    int dur = a.settings.duration(140);
+    int dur = a.settings.duration(150);
     filterStrengthRow.animate().cancel();
     if (dur > 0) {
       if (hasFilter) filterStrengthRow.setVisibility(View.VISIBLE);
@@ -1520,24 +2073,49 @@ final class PhotoEditor {
     int pct = Math.round(edit.filterStrength * 100f);
     filterStrengthBar.setProgress(pct);
     filterStrengthValue.setText(a.getString(R.string.editor_value_pct, pct));
+    styleValuePill(filterStrengthValue, hasFilter && pct < 100);
     for (int i = 0; i < values.length; i++) {
       boolean selected = values[i] == edit.filter;
       View border = filterCardBorders.get(i);
       if (selected) {
         GradientDrawable ring = new GradientDrawable();
         ring.setColor(0x00000000);
-        ring.setCornerRadius(a.dp(10));
+        ring.setCornerRadius(a.dp(12));
         ring.setStroke(a.dp(2), primaryColor);
         border.setBackground(ring);
       } else {
-        border.setBackground(null);
+        GradientDrawable ring = new GradientDrawable();
+        ring.setColor(0x00000000);
+        ring.setCornerRadius(a.dp(12));
+        ring.setStroke(Math.max(1, a.dp(0.75f)), Color.argb(60, Color.red(outlineVariantColor),
+            Color.green(outlineVariantColor), Color.blue(outlineVariantColor)));
+        border.setBackground(ring);
       }
       TextView label = filterLabels.get(i);
       label.setTextColor(selected ? primaryColor : inkColor);
-      label.setTypeface(
-          selected
-              ? android.graphics.Typeface.DEFAULT_BOLD
-              : android.graphics.Typeface.DEFAULT);
+      label.setTypeface(selected ? mediumTypeface : regularTypeface);
+    }
+  }
+
+  private void syncMarkupControls() {
+    for (int i = 0; i < markupSwatchViews.size(); i++) {
+      boolean selected = i == markupColorIndex;
+      FrameLayout ring = markupSwatchViews.get(i);
+      if (selected) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.TRANSPARENT);
+        bg.setCornerRadius(a.dp(18));
+        bg.setStroke(a.dp(2), primaryColor);
+        ring.setBackground(bg);
+      } else {
+        ring.setBackground(null);
+      }
+    }
+    updateMarkupBrushDot();
+    if (markupClearButton != null) {
+      boolean hasMarkup = edit.hasMarkup() && !saving;
+      markupClearButton.setEnabled(hasMarkup);
+      markupClearButton.setAlpha(hasMarkup ? 1f : 0.36f);
     }
   }
 
@@ -1545,6 +2123,7 @@ final class PhotoEditor {
     syncCropControls();
     syncAdjustControls();
     syncFilterControls();
+    syncMarkupControls();
     updateToolbarButtons();
     canvasView.invalidateFilterOnly();
   }
@@ -1553,6 +2132,7 @@ final class PhotoEditor {
     if (saving || closed || !edit.hasEdits() || a.ioExecutor.isShutdown()) return;
     saving = true;
     saveButton.setText(R.string.editor_saving);
+    setSavingIndicatorVisible(true);
     updateToolbarButtons();
     PhotoEdit snapshot = edit.copy();
     final Context appCtx = a.getApplicationContext();
@@ -1611,6 +2191,7 @@ final class PhotoEditor {
               main.post(
                   () -> {
                     saving = false;
+                    setSavingIndicatorVisible(false);
                     if (closed || forceClosed || a.isDestroyed()) return;
                     closed = true;
                     canvasView.stopAllAnimations();
@@ -1626,6 +2207,7 @@ final class PhotoEditor {
               main.post(
                   () -> {
                     saving = false;
+                    setSavingIndicatorVisible(false);
                     if (closed || forceClosed || a.isDestroyed()) return;
                     saveButton.setText(R.string.editor_save_copy);
                     updateToolbarButtons();
@@ -1642,6 +2224,7 @@ final class PhotoEditor {
           });
     } catch (RejectedExecutionException ignored) {
       saving = false;
+      setSavingIndicatorVisible(false);
       saveButton.setText(R.string.editor_save_copy);
       updateToolbarButtons();
     }
@@ -1804,12 +2387,17 @@ final class PhotoEditor {
     canvasView.stopAllAnimations();
     if (discardDialog != null && discardDialog.isShowing()) discardDialog.dismiss();
     discardDialog = null;
+    cancelTabIndicatorAnim();
     toolbar.animate().setListener(null).setUpdateListener(null).cancel();
     bottomDock.animate().setListener(null).setUpdateListener(null).cancel();
     canvasView.animate().setListener(null).setUpdateListener(null).cancel();
     beforeBadge.animate().setListener(null).setUpdateListener(null).cancel();
+    savingPill.animate().setListener(null).setUpdateListener(null).cancel();
+    dimsBadge.animate().setListener(null).setUpdateListener(null).cancel();
     filterStrengthRow.animate().setListener(null).setUpdateListener(null).cancel();
-    for (LinearLayout panel : new LinearLayout[] {cropPanel, adjustPanel, filterPanel}) {
+    for (LinearLayout card : filterCards) card.animate().cancel();
+    for (FrameLayout swatch : markupSwatchViews) swatch.animate().cancel();
+    for (LinearLayout panel : allPanels()) {
       panel.animate().setListener(null).setUpdateListener(null).cancel();
     }
     view.animate().setListener(null).setUpdateListener(null).cancel();
@@ -1824,16 +2412,379 @@ final class PhotoEditor {
     animateOut(onClose);
   }
 
+  /** Programmatic crisp before/after split icon for hold-to-compare in the top bar. */
+  private static final class CompareIconDrawable extends Drawable {
+    private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final int size;
+
+    CompareIconDrawable(int color, int size) {
+      this.size = size;
+      paint.setColor(color);
+    }
+
+    @Override
+    public int getIntrinsicWidth() {
+      return size;
+    }
+
+    @Override
+    public int getIntrinsicHeight() {
+      return size;
+    }
+
+    @Override
+    public void draw(Canvas canvas) {
+      Rect b = getBounds();
+      float cx = b.exactCenterX();
+      float cy = b.exactCenterY();
+      float half = Math.min(b.width(), b.height()) * 0.36f;
+      float r = half * 0.28f;
+      float stroke = Math.max(1.5f, half * 0.20f);
+
+      paint.setStyle(Paint.Style.STROKE);
+      paint.setStrokeWidth(stroke);
+      RectF frame = new RectF(cx - half, cy - half, cx + half, cy + half);
+      canvas.drawRoundRect(frame, r, r, paint);
+
+      paint.setStyle(Paint.Style.FILL);
+      canvas.save();
+      canvas.clipRect(cx, cy - half, cx + half, cy + half);
+      canvas.drawRoundRect(frame, r, r, paint);
+      canvas.restore();
+
+      // Center vertical divider extending slightly past frame
+      paint.setStyle(Paint.Style.STROKE);
+      paint.setStrokeWidth(stroke);
+      paint.setStrokeCap(Paint.Cap.ROUND);
+      canvas.drawLine(cx, cy - half * 1.28f, cx, cy + half * 1.28f, paint);
+    }
+
+    @Override
+    public void setAlpha(int alpha) {
+      paint.setAlpha(alpha);
+    }
+
+    @Override
+    public void setColorFilter(ColorFilter colorFilter) {
+      paint.setColorFilter(colorFilter);
+    }
+
+    @Override
+    public int getOpacity() {
+      return PixelFormat.TRANSLUCENT;
+    }
+  }
+
+  /** Lightweight rotated wrapper so Flip V shares ic_flip rotated 90° cleanly. */
+  private static final class RotatedIconDrawable extends Drawable {
+    private final Drawable inner;
+    private final float degrees;
+    private final int size;
+
+    RotatedIconDrawable(Drawable inner, float degrees, int size) {
+      this.inner = inner;
+      this.degrees = degrees;
+      this.size = size;
+    }
+
+    @Override
+    public int getIntrinsicWidth() {
+      return size;
+    }
+
+    @Override
+    public int getIntrinsicHeight() {
+      return size;
+    }
+
+    @Override
+    public void setBounds(int left, int top, int right, int bottom) {
+      super.setBounds(left, top, right, bottom);
+      inner.setBounds(left, top, right, bottom);
+    }
+
+    @Override
+    public void draw(Canvas canvas) {
+      Rect b = getBounds();
+      canvas.save();
+      canvas.rotate(degrees, b.exactCenterX(), b.exactCenterY());
+      inner.draw(canvas);
+      canvas.restore();
+    }
+
+    @Override
+    public void setTint(int tintColor) {
+      inner.setTint(tintColor);
+    }
+
+    @Override
+    public void setAlpha(int alpha) {
+      inner.setAlpha(alpha);
+    }
+
+    @Override
+    public void setColorFilter(ColorFilter colorFilter) {
+      inner.setColorFilter(colorFilter);
+    }
+
+    @Override
+    public int getOpacity() {
+      return PixelFormat.TRANSLUCENT;
+    }
+  }
+
+  /**
+   * Custom Material 3 studio slider supporting center-origin bipolar fill, zero-crossing haptics,
+   * animated thumb enlargement on drag, and double-tap reset.
+   */
+  @SuppressLint("ViewConstructor")
+  private final class StudioSlider extends View {
+    interface Listener {
+      void onStart();
+
+      void onChanged(int progress, boolean fromUser, boolean crossedZero);
+
+      void onStop();
+
+      void onDoubleTapReset();
+    }
+
+    private final Paint trackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint activePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint tickPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint haloPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint thumbPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final GestureDetector tapDetector;
+
+    private int min;
+    private int max;
+    private int progress;
+    private boolean bipolar;
+    private boolean dragging;
+    private boolean suppressDragAfterDoubleTap;
+    private float thumbScale = 1f;
+    private ValueAnimator thumbAnim;
+    private Listener listener;
+
+    private final float padH, trackHalfH, baseThumbR;
+
+    StudioSlider(Context c, int min, int max, int initial, boolean bipolar) {
+      super(c);
+      this.min = min;
+      this.max = max;
+      this.progress = Math.max(min, Math.min(max, initial));
+      this.bipolar = bipolar;
+      this.padH = a.dp(13);
+      this.trackHalfH = a.dp(1.75f);
+      this.baseThumbR = a.dp(7);
+      setFocusable(true);
+
+      trackPaint.setColor(outlineVariantColor);
+      activePaint.setColor(primaryColor);
+      tickPaint.setColor(mutedColor);
+      tickPaint.setAlpha(150);
+      tickPaint.setStrokeWidth(Math.max(1.5f, a.dp(1.25f)));
+      tickPaint.setStrokeCap(Paint.Cap.ROUND);
+      haloPaint.setColor(primaryColor);
+      thumbPaint.setColor(primaryColor);
+
+      tapDetector =
+          new GestureDetector(
+              c,
+              new GestureDetector.SimpleOnGestureListener() {
+                @Override
+                public boolean onDoubleTap(MotionEvent e) {
+                  suppressDragAfterDoubleTap = true;
+                  dragging = false;
+                  animateThumbScale(1f);
+                  if (listener != null) {
+                    listener.onDoubleTapReset();
+                  }
+                  return true;
+                }
+              });
+    }
+
+    void setListener(Listener listener) {
+      this.listener = listener;
+    }
+
+    void setRange(int min, int max, boolean bipolar) {
+      this.min = min;
+      this.max = max;
+      this.bipolar = bipolar;
+      this.progress = Math.max(min, Math.min(max, progress));
+      invalidate();
+    }
+
+    void setProgress(int value) {
+      int clamped = Math.max(min, Math.min(max, value));
+      if (clamped == progress) return;
+      progress = clamped;
+      invalidate();
+    }
+
+    private float fractionFor(int val) {
+      if (max <= min) return 0f;
+      return (val - min) / (float) (max - min);
+    }
+
+    private float xFor(int val) {
+      float usable = Math.max(1f, getWidth() - padH * 2f);
+      return padH + fractionFor(val) * usable;
+    }
+
+    private int valueForX(float x) {
+      float usable = Math.max(1f, getWidth() - padH * 2f);
+      float frac = Math.max(0f, Math.min(1f, (x - padH) / usable));
+      return min + Math.round(frac * (max - min));
+    }
+
+    private void animateThumbScale(float target) {
+      if (thumbAnim != null) {
+        thumbAnim.removeAllUpdateListeners();
+        thumbAnim.cancel();
+        thumbAnim = null;
+      }
+      int dur = a.settings.duration(130);
+      if (dur <= 0) {
+        thumbScale = target;
+        invalidate();
+        return;
+      }
+      ValueAnimator anim = ValueAnimator.ofFloat(thumbScale, target);
+      anim.setDuration(dur);
+      anim.setInterpolator(Motion.DECELERATE);
+      anim.addUpdateListener(
+          v -> {
+            thumbScale = (float) v.getAnimatedValue();
+            invalidate();
+          });
+      thumbAnim = anim;
+      anim.start();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+      if (thumbAnim != null) {
+        thumbAnim.removeAllUpdateListeners();
+        thumbAnim.cancel();
+        thumbAnim = null;
+      }
+      super.onDetachedFromWindow();
+    }
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+      float w = getWidth();
+      float cy = getHeight() * 0.5f;
+      float left = padH;
+      float right = w - padH;
+      if (right <= left) return;
+
+      canvas.drawRoundRect(left, cy - trackHalfH, right, cy + trackHalfH, trackHalfH, trackHalfH, trackPaint);
+
+      float thumbX = xFor(progress);
+      float originX = bipolar && min < 0 && max > 0 ? xFor(0) : left;
+      float actL = Math.min(originX, thumbX);
+      float actR = Math.max(originX, thumbX);
+      if (actR - actL > 0.5f) {
+        canvas.drawRoundRect(actL, cy - trackHalfH, actR, cy + trackHalfH, trackHalfH, trackHalfH, activePaint);
+      }
+
+      if (bipolar && min < 0 && max > 0) {
+        canvas.drawLine(originX, cy - a.dp(6), originX, cy + a.dp(6), tickPaint);
+      }
+
+      float haloFrac = Math.max(0f, Math.min(1f, (thumbScale - 1f) / 0.30f));
+      if (haloFrac > 0.02f) {
+        haloPaint.setAlpha(Math.round(52f * haloFrac));
+        canvas.drawCircle(thumbX, cy, baseThumbR * 1.95f * (0.85f + 0.15f * haloFrac), haloPaint);
+      }
+
+      float r = baseThumbR * thumbScale;
+      canvas.drawCircle(thumbX, cy, r, thumbPaint);
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    @Override
+    public boolean onTouchEvent(MotionEvent event) {
+      int action = event.getActionMasked();
+      if (action == MotionEvent.ACTION_DOWN) {
+        suppressDragAfterDoubleTap = false;
+      }
+      tapDetector.onTouchEvent(event);
+      if (suppressDragAfterDoubleTap) {
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+          suppressDragAfterDoubleTap = false;
+        }
+        return true;
+      }
+      switch (action) {
+        case MotionEvent.ACTION_DOWN -> {
+          if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+          dragging = true;
+          animateThumbScale(1.30f);
+          if (listener != null) listener.onStart();
+          int next = valueForX(event.getX());
+          if (next != progress) {
+            int prev = progress;
+            progress = next;
+            boolean crossed = bipolar && PhotoEdit.crossedZero(prev, next);
+            invalidate();
+            if (listener != null) listener.onChanged(next, true, crossed);
+          }
+          return true;
+        }
+        case MotionEvent.ACTION_MOVE -> {
+          if (!dragging) return false;
+          int next = valueForX(event.getX());
+          if (next != progress) {
+            int prev = progress;
+            progress = next;
+            boolean crossed = bipolar && PhotoEdit.crossedZero(prev, next);
+            invalidate();
+            if (listener != null) listener.onChanged(next, true, crossed);
+          }
+          return true;
+        }
+        case MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+          if (dragging) {
+            dragging = false;
+            animateThumbScale(1f);
+            if (listener != null) listener.onStop();
+          }
+          return true;
+        }
+        default -> {
+          return false;
+        }
+      }
+    }
+
+    @Override
+    public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
+      super.onInitializeAccessibilityNodeInfo(info);
+      info.setClassName(android.widget.SeekBar.class.getName());
+      info.setRangeInfo(AccessibilityNodeInfo.RangeInfo.obtain(
+          AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_INT, min, max, progress));
+    }
+  }
+
   /** Interactive preview canvas with unified nanosecond ValueAnimator engine. */
   @SuppressLint("ViewConstructor")
   private final class EditorCanvas extends View {
     private final Paint imagePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
     private final Paint vignettePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint scrimPaint = new Paint();
+    private final Paint borderShadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint gridPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint fineGridPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint handleShadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint handlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint liveStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Path liveStrokePath = new Path();
     private final Matrix drawMatrix = new Matrix();
     private final RectF displayRect = new RectF();
     private final RectF cropScreen = new RectF();
@@ -1848,7 +2799,16 @@ final class PhotoEditor {
     private int activePointerId = MotionEvent.INVALID_POINTER_ID;
     private float lastTouchX, lastTouchY;
     private float orientedScreenW, orientedScreenH;
+    private float lastFrameL, lastFrameT, lastFrameW = 1f, lastFrameH = 1f;
     private HistoryState cropStartSnapshot;
+
+    // Live markup stroke buffer (primitive array to avoid per-move allocations at 120 Hz)
+    private boolean drawingStroke;
+    private HistoryState strokeStartSnapshot;
+    private int activeStrokeColor;
+    private float activeStrokeWidthFrac;
+    private float[] activeStrokePoints = new float[256];
+    private int activeStrokeLen;
 
     private final GestureDetector inspectDetector;
     private ValueAnimator animDriver;
@@ -1900,22 +2860,38 @@ final class PhotoEditor {
     private int fineGridDurMs;
     private float fineGridFrom, fineGridTarget, fineGridAlpha;
 
+    // 7. Rule-of-thirds crop overlay fade (fades in smoothly while dragging handles/straightening)
+    private boolean thirdsAnimating;
+    private long thirdsStartNanos;
+    private int thirdsDurMs;
+    private float thirdsFrom, thirdsTarget, thirdsAlpha;
+
     EditorCanvas(MainActivity c) {
       super(c);
-      scrimPaint.setColor(0x99000000);
+      scrimPaint.setColor(0x9E000000);
+      borderShadowPaint.setColor(0x44000000);
+      borderShadowPaint.setStyle(Paint.Style.STROKE);
+      borderShadowPaint.setStrokeWidth(c.dp(2.5f));
       borderPaint.setColor(0xFFFFFFFF);
       borderPaint.setStyle(Paint.Style.STROKE);
-      borderPaint.setStrokeWidth(c.dp(1.5f));
-      gridPaint.setColor(0x66FFFFFF);
+      borderPaint.setStrokeWidth(c.dp(1.25f));
+      gridPaint.setColor(0xFFFFFFFF);
       gridPaint.setStyle(Paint.Style.STROKE);
       gridPaint.setStrokeWidth(Math.max(1f, c.dp(1)));
-      fineGridPaint.setColor(0x55FFFFFF);
+      fineGridPaint.setColor(0xFFFFFFFF);
       fineGridPaint.setStyle(Paint.Style.STROKE);
       fineGridPaint.setStrokeWidth(Math.max(1f, c.dp(0.75f)));
+      handleShadowPaint.setColor(0x52000000);
+      handleShadowPaint.setStyle(Paint.Style.STROKE);
+      handleShadowPaint.setStrokeCap(Paint.Cap.ROUND);
+      handleShadowPaint.setStrokeWidth(c.dp(5.5f));
       handlePaint.setColor(0xFFFFFFFF);
       handlePaint.setStyle(Paint.Style.STROKE);
       handlePaint.setStrokeCap(Paint.Cap.ROUND);
       handlePaint.setStrokeWidth(c.dp(3.5f));
+      liveStrokePaint.setStyle(Paint.Style.STROKE);
+      liveStrokePaint.setStrokeCap(Paint.Cap.ROUND);
+      liveStrokePaint.setStrokeJoin(Paint.Join.ROUND);
       handleLen = c.dp(18);
       midBarLen = c.dp(20);
       cornerHitRadius = c.dp(28);
@@ -1979,13 +2955,18 @@ final class PhotoEditor {
           || cropRectAnimating
           || cropModeAnimating
           || inspectAnimating
-          || fineGridAnimating;
+          || fineGridAnimating
+          || thirdsAnimating;
     }
 
     void updateRefreshLock() {
       boolean active =
           !forceClosed
-              && (hasActiveCanvasAnimations() || draggingCrop || draggingInspect || draggingSlider);
+              && (hasActiveCanvasAnimations()
+                  || draggingCrop
+                  || draggingInspect
+                  || draggingSlider
+                  || drawingStroke);
       if (active && (!canvasLockHeld || !a.motionRefreshLock.hasHolder(canvasLockToken))) {
         canvasLockHeld = true;
         a.motionRefreshLock.acquire(canvasLockToken, motionAnchor());
@@ -2008,6 +2989,7 @@ final class PhotoEditor {
     void releaseRefreshLock() {
       draggingCrop = false;
       draggingInspect = false;
+      drawingStroke = false;
       canvasLockHeld = false;
       a.motionRefreshLock.release(canvasLockToken);
     }
@@ -2017,12 +2999,44 @@ final class PhotoEditor {
       activeHandle = HANDLE_NONE;
       activePointerId = MotionEvent.INVALID_POINTER_ID;
       draggingCrop = false;
+      setRuleOfThirds(false, true);
       if (cropStartSnapshot != null) {
         pushHistory(cropStartSnapshot);
         cropStartSnapshot = null;
         updateToolbarButtons();
       }
       updateRefreshLock();
+    }
+
+    void cancelActiveStroke() {
+      if (!drawingStroke) return;
+      commitActiveStroke();
+    }
+
+    private void appendStrokePoint(float ox, float oy) {
+      if (activeStrokeLen + 2 > activeStrokePoints.length) {
+        activeStrokePoints = Arrays.copyOf(activeStrokePoints, activeStrokePoints.length * 2);
+      }
+      activeStrokePoints[activeStrokeLen++] = ox;
+      activeStrokePoints[activeStrokeLen++] = oy;
+    }
+
+    private void commitActiveStroke() {
+      drawingStroke = false;
+      if (activeStrokeLen >= 2) {
+        float[] pts = Arrays.copyOf(activeStrokePoints, activeStrokeLen);
+        edit.strokes.add(new PhotoEdit.Stroke(activeStrokeColor, activeStrokeWidthFrac, pts));
+        if (strokeStartSnapshot != null) {
+          pushHistory(strokeStartSnapshot);
+          strokeStartSnapshot = null;
+        }
+        syncMarkupControls();
+        updateToolbarButtons();
+      }
+      activeStrokeLen = 0;
+      activeStrokeColor = 0;
+      updateRefreshLock();
+      invalidate();
     }
 
     private void stopAnimDriver() {
@@ -2089,6 +3103,8 @@ final class PhotoEditor {
       inspectPanY = inspectPanYTarget;
       fineGridAnimating = false;
       fineGridAlpha = fineGridTarget;
+      thirdsAnimating = false;
+      thirdsAlpha = thirdsTarget;
       invalidate();
       updateRefreshLock();
     }
@@ -2198,6 +3214,20 @@ final class PhotoEditor {
         }
       }
 
+      if (thirdsAnimating) {
+        float elapsed = Math.max(0f, (frameTimeNanos - thirdsStartNanos) * 1e-6f);
+        float frac = thirdsDurMs > 0 ? Math.min(1f, elapsed / thirdsDurMs) : 1f;
+        if (frac >= 1f) {
+          thirdsAnimating = false;
+          thirdsAlpha = thirdsTarget;
+        } else {
+          thirdsAlpha =
+              thirdsFrom
+                  + (thirdsTarget - thirdsFrom) * Motion.DECELERATE.getInterpolation(frac);
+          anyActive = true;
+        }
+      }
+
       invalidate();
       if (anyActive) {
         pulseRefreshLock();
@@ -2288,7 +3318,7 @@ final class PhotoEditor {
 
     void setStraightenGrid(boolean fine, boolean postDragRelease) {
       float target = fine ? 1f : 0f;
-      int dur = a.settings.duration(140);
+      int dur = a.settings.duration(fine ? 120 : 200);
       if (dur <= 0 || Math.abs(fineGridAlpha - target) < 0.001f) {
         fineGridAnimating = false;
         fineGridAlpha = fineGridTarget = target;
@@ -2303,6 +3333,27 @@ final class PhotoEditor {
       fineGridAnimating = true;
       ensureAnimDriver();
       if (postDragRelease && fineGridAnimating && !forceClosed) {
+        a.motionRefreshLock.startFling(canvasLockToken, motionAnchor());
+      }
+    }
+
+    void setRuleOfThirds(boolean visible, boolean postDragRelease) {
+      float target = visible ? 1f : 0f;
+      int dur = a.settings.duration(visible ? 110 : 220);
+      if (dur <= 0 || Math.abs(thirdsAlpha - target) < 0.001f) {
+        thirdsAnimating = false;
+        thirdsAlpha = thirdsTarget = target;
+        ensureAnimDriver();
+        invalidate();
+        return;
+      }
+      thirdsFrom = thirdsAlpha;
+      thirdsTarget = target;
+      thirdsDurMs = dur;
+      thirdsStartNanos = System.nanoTime();
+      thirdsAnimating = true;
+      ensureAnimDriver();
+      if (postDragRelease && thirdsAnimating && !forceClosed) {
         a.motionRefreshLock.startFling(canvasLockToken, motionAnchor());
       }
     }
@@ -2376,10 +3427,16 @@ final class PhotoEditor {
       cropViewBlend = cropViewTarget = activeTab == TAB_CROP ? 1f : 0f;
       inspectAnimating = false;
       fineGridAnimating = false;
+      fineGridAlpha = fineGridTarget = 0f;
+      thirdsAnimating = false;
+      thirdsAlpha = thirdsTarget = 0f;
       activeHandle = HANDLE_NONE;
       activePointerId = MotionEvent.INVALID_POINTER_ID;
       draggingCrop = false;
       draggingInspect = false;
+      drawingStroke = false;
+      activeStrokeLen = 0;
+      activeStrokeColor = 0;
       releaseRefreshLock();
     }
 
@@ -2445,6 +3502,10 @@ final class PhotoEditor {
       float frameB = 1f - (1f - visCropB) * (1f - blend);
       float frameW = Math.max(0.01f, frameR - frameL);
       float frameH = Math.max(0.01f, frameB - frameT);
+      lastFrameL = frameL;
+      lastFrameT = frameT;
+      lastFrameW = frameW;
+      lastFrameH = frameH;
 
       float availW = Math.max(1f, vw - padPx * 2f);
       float availH = Math.max(1f, vh - padPx * 2f);
@@ -2459,8 +3520,10 @@ final class PhotoEditor {
       orientedScreenW = orientedW * scale;
       orientedScreenH = orientedH * scale;
 
-      float fx = (edit.flipHorizontal ? -1f : 1f) * (Math.abs(visualFlipX) < 0.002f ? 0.002f : visualFlipX);
-      float fy = (edit.flipVertical ? -1f : 1f) * (Math.abs(visualFlipY) < 0.002f ? 0.002f : visualFlipY);
+      float fx =
+          (edit.flipHorizontal ? -1f : 1f) * (Math.abs(visualFlipX) < 0.002f ? 0.002f : visualFlipX);
+      float fy =
+          (edit.flipVertical ? -1f : 1f) * (Math.abs(visualFlipY) < 0.002f ? 0.002f : visualFlipY);
       float strScale =
           Math.abs(edit.straightenDegrees) > 0.01f
               ? PhotoEdit.straightenScale(orientedW, orientedH, edit.straightenDegrees)
@@ -2470,13 +3533,12 @@ final class PhotoEditor {
       drawMatrix.postTranslate(-sw * 0.5f, -sh * 0.5f);
       if (rot != 0) drawMatrix.postRotate(rot);
       drawMatrix.postScale(fx * strScale, fy * strScale);
-      // Apply visualRotOffset in screen space after postScale(fx, fy) so rotate animations on
-      // flipped photos spin smoothly 90 deg CW without snapping.
       float postRot = edit.straightenDegrees + visualRotOffset;
       if (Math.abs(postRot) > 0.01f) {
         drawMatrix.postRotate(postRot);
       }
-      drawMatrix.postTranslate(orientedW * 0.5f - frameL * orientedW, orientedH * 0.5f - frameT * orientedH);
+      drawMatrix.postTranslate(
+          orientedW * 0.5f - frameL * orientedW, orientedH * 0.5f - frameT * orientedH);
       drawMatrix.postScale(scale, scale);
       drawMatrix.postTranslate(dLeft, dTop);
 
@@ -2494,11 +3556,46 @@ final class PhotoEditor {
       canvas.clipRect(displayRect);
       canvas.drawBitmap(preview, drawMatrix, imagePaint);
       drawVignetteIfNeeded(canvas, blend > 0.005f ? cropScreen : displayRect);
+
+      float strokeOffX = dLeft - frameL * orientedScreenW;
+      float strokeOffY = dTop - frameT * orientedScreenH;
+      float widthRef = Math.min(orientedScreenW, orientedScreenH);
+      if (edit.hasMarkup()) {
+        PhotoEdit.drawStrokesOnCanvas(
+            canvas, edit.strokes, orientedScreenW, orientedScreenH, strokeOffX, strokeOffY, widthRef);
+      }
+      if (drawingStroke && activeStrokeLen >= 2) {
+        drawLiveStroke(canvas, strokeOffX, strokeOffY, widthRef);
+      }
       canvas.restoreToCount(save);
 
       if (blend > 0.005f) {
         drawCropOverlay(canvas, cl, ct, cr, cb, blend);
       }
+    }
+
+    private void drawLiveStroke(Canvas canvas, float offX, float offY, float widthRef) {
+      liveStrokePaint.setColor(activeStrokeColor);
+      liveStrokePaint.setStrokeWidth(Math.max(1f, activeStrokeWidthFrac * widthRef));
+      float x0 = activeStrokePoints[0] * orientedScreenW + offX;
+      float y0 = activeStrokePoints[1] * orientedScreenH + offY;
+      if (activeStrokeLen == 2) {
+        canvas.drawPoint(x0, y0, liveStrokePaint);
+        return;
+      }
+      liveStrokePath.rewind();
+      liveStrokePath.moveTo(x0, y0);
+      float prevX = x0;
+      float prevY = y0;
+      for (int i = 2; i + 1 < activeStrokeLen; i += 2) {
+        float x = activeStrokePoints[i] * orientedScreenW + offX;
+        float y = activeStrokePoints[i + 1] * orientedScreenH + offY;
+        liveStrokePath.quadTo(prevX, prevY, (prevX + x) * 0.5f, (prevY + y) * 0.5f);
+        prevX = x;
+        prevY = y;
+      }
+      liveStrokePath.lineTo(prevX, prevY);
+      canvas.drawPath(liveStrokePath, liveStrokePaint);
     }
 
     private void drawVignetteIfNeeded(Canvas canvas, RectF bounds) {
@@ -2523,7 +3620,7 @@ final class PhotoEditor {
 
     private void drawCropOverlay(
         Canvas canvas, float cl, float ct, float cr, float cb, float alphaScale) {
-      int aScrim = Math.round(0x99 * alphaScale);
+      int aScrim = Math.round(0x9E * alphaScale);
       if (aScrim > 0) {
         scrimPaint.setAlpha(aScrim);
         canvas.drawRect(displayRect.left, displayRect.top, displayRect.right, ct, scrimPaint);
@@ -2534,8 +3631,8 @@ final class PhotoEditor {
 
       float w = cr - cl;
       float h = cb - ct;
-      int thirdAlpha = Math.round(0x66 * alphaScale * (1f - fineGridAlpha * 0.4f));
-      if (thirdAlpha > 0) {
+      int thirdAlpha = Math.round(0xB8 * alphaScale * thirdsAlpha);
+      if (thirdAlpha > 2) {
         gridPaint.setAlpha(thirdAlpha);
         for (int i = 1; i < 3; i++) {
           float frac = i / 3f;
@@ -2543,7 +3640,7 @@ final class PhotoEditor {
           canvas.drawLine(cl, ct + h * frac, cr, ct + h * frac, gridPaint);
         }
       }
-      int fineAlpha = Math.round(0x55 * alphaScale * fineGridAlpha);
+      int fineAlpha = Math.round(0x5A * alphaScale * fineGridAlpha);
       if (fineAlpha > 2) {
         fineGridPaint.setAlpha(fineAlpha);
         for (int i = 1; i < 9; i++) {
@@ -2554,39 +3651,105 @@ final class PhotoEditor {
         }
       }
 
+      int shadowAlpha = Math.round(0x44 * alphaScale);
+      borderShadowPaint.setAlpha(shadowAlpha);
+      canvas.drawRect(cropScreen, borderShadowPaint);
+
       int strokeAlpha = Math.round(255f * alphaScale);
       borderPaint.setAlpha(strokeAlpha);
       canvas.drawRect(cropScreen, borderPaint);
 
-      handlePaint.setAlpha(strokeAlpha);
       float len = Math.min(handleLen, Math.min(w, h) * 0.4f);
-      canvas.drawLine(cl, ct, cl + len, ct, handlePaint);
-      canvas.drawLine(cl, ct, cl, ct + len, handlePaint);
-      canvas.drawLine(cr - len, ct, cr, ct, handlePaint);
-      canvas.drawLine(cr, ct, cr, ct + len, handlePaint);
-      canvas.drawLine(cl, cb - len, cl, cb, handlePaint);
-      canvas.drawLine(cl, cb, cl + len, cb, handlePaint);
-      canvas.drawLine(cr - len, cb, cr, cb, handlePaint);
-      canvas.drawLine(cr, cb - len, cr, cb, handlePaint);
-
       float halfBarW = Math.min(midBarLen * 0.5f, w * 0.18f);
       float halfBarH = Math.min(midBarLen * 0.5f, h * 0.18f);
       float cx = (cl + cr) * 0.5f;
       float cy = (ct + cb) * 0.5f;
+
+      handleShadowPaint.setAlpha(Math.round(0x52 * alphaScale));
+      drawHandlesGeometry(canvas, cl, ct, cr, cb, cx, cy, len, halfBarW, halfBarH, handleShadowPaint);
+
+      handlePaint.setAlpha(strokeAlpha);
+      drawHandlesGeometry(canvas, cl, ct, cr, cb, cx, cy, len, halfBarW, halfBarH, handlePaint);
+    }
+
+    private void drawHandlesGeometry(
+        Canvas canvas,
+        float cl,
+        float ct,
+        float cr,
+        float cb,
+        float cx,
+        float cy,
+        float len,
+        float halfBarW,
+        float halfBarH,
+        Paint paint) {
+      canvas.drawLine(cl, ct, cl + len, ct, paint);
+      canvas.drawLine(cl, ct, cl, ct + len, paint);
+      canvas.drawLine(cr - len, ct, cr, ct, paint);
+      canvas.drawLine(cr, ct, cr, ct + len, paint);
+      canvas.drawLine(cl, cb - len, cl, cb, paint);
+      canvas.drawLine(cl, cb, cl + len, cb, paint);
+      canvas.drawLine(cr - len, cb, cr, cb, paint);
+      canvas.drawLine(cr, cb - len, cr, cb, paint);
       if (halfBarW >= 4f) {
-        canvas.drawLine(cx - halfBarW, ct, cx + halfBarW, ct, handlePaint);
-        canvas.drawLine(cx - halfBarW, cb, cx + halfBarW, cb, handlePaint);
+        canvas.drawLine(cx - halfBarW, ct, cx + halfBarW, ct, paint);
+        canvas.drawLine(cx - halfBarW, cb, cx + halfBarW, cb, paint);
       }
       if (halfBarH >= 4f) {
-        canvas.drawLine(cl, cy - halfBarH, cl, cy + halfBarH, handlePaint);
-        canvas.drawLine(cr, cy - halfBarH, cr, cy + halfBarH, handlePaint);
+        canvas.drawLine(cl, cy - halfBarH, cl, cy + halfBarH, paint);
+        canvas.drawLine(cr, cy - halfBarH, cr, cy + halfBarH, paint);
       }
     }
 
     @SuppressLint("ClickableViewAccessibility")
     @Override
     public boolean onTouchEvent(MotionEvent event) {
-      if (preview == null || preview.isRecycled()) return false;
+      if (preview == null || preview.isRecycled() || saving) return false;
+
+      if (activeTab == TAB_MARKUP) {
+        if (displayRect.isEmpty()) return false;
+        switch (event.getActionMasked()) {
+          case MotionEvent.ACTION_DOWN -> {
+            float x = event.getX(0);
+            float y = event.getY(0);
+            if (!displayRect.contains(x, y)) return false;
+            drawingStroke = true;
+            activeStrokeColor = MARKUP_COLORS[markupColorIndex];
+            activeStrokeWidthFrac = currentBrushWidthFrac();
+            activeStrokeLen = 0;
+            strokeStartSnapshot = captureState();
+            appendStrokePoint(screenToOrientedX(x), screenToOrientedY(y));
+            updateRefreshLock();
+            invalidate();
+            return true;
+          }
+          case MotionEvent.ACTION_MOVE -> {
+            if (!drawingStroke) return false;
+            float ox = screenToOrientedX(event.getX(0));
+            float oy = screenToOrientedY(event.getY(0));
+            if (activeStrokeLen >= 2) {
+              float dx = ox - activeStrokePoints[activeStrokeLen - 2];
+              float dy = oy - activeStrokePoints[activeStrokeLen - 1];
+              if (dx * dx + dy * dy < 0.000009f) return true;
+            }
+            appendStrokePoint(ox, oy);
+            pulseRefreshLock();
+            invalidate();
+            return true;
+          }
+          case MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            if (drawingStroke) {
+              commitActiveStroke();
+            }
+            return true;
+          }
+          default -> {
+            return drawingStroke;
+          }
+        }
+      }
+
       if (activeTab != TAB_CROP) {
         boolean handled = inspectDetector.onTouchEvent(event);
         int action = event.getActionMasked();
@@ -2612,6 +3775,7 @@ final class PhotoEditor {
             draggingCrop = true;
             snapCropToEdit();
             cropStartSnapshot = captureState();
+            setRuleOfThirds(true, false);
             ensureAnimDriver();
           } else {
             activePointerId = MotionEvent.INVALID_POINTER_ID;
@@ -2663,6 +3827,7 @@ final class PhotoEditor {
           activeHandle = HANDLE_NONE;
           activePointerId = MotionEvent.INVALID_POINTER_ID;
           draggingCrop = false;
+          setRuleOfThirds(false, true);
           updateRefreshLock();
           if (cropStartSnapshot != null) {
             pushHistory(cropStartSnapshot);
@@ -2675,6 +3840,24 @@ final class PhotoEditor {
           return false;
         }
       }
+    }
+
+    private float screenToOrientedX(float x) {
+      float cx = getWidth() * 0.5f;
+      float unzoomed = inspectZoom > 1.005f ? cx + (x - inspectPanX - cx) / inspectZoom : x;
+      float t =
+          Math.max(
+              0f, Math.min(1f, (unzoomed - displayRect.left) / Math.max(1f, displayRect.width())));
+      return lastFrameL + t * lastFrameW;
+    }
+
+    private float screenToOrientedY(float y) {
+      float cy = getHeight() * 0.5f;
+      float unzoomed = inspectZoom > 1.005f ? cy + (y - inspectPanY - cy) / inspectZoom : y;
+      float t =
+          Math.max(
+              0f, Math.min(1f, (unzoomed - displayRect.top) / Math.max(1f, displayRect.height())));
+      return lastFrameT + t * lastFrameH;
     }
 
     private int hitHandle(float x, float y) {

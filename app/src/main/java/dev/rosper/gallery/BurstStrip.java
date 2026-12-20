@@ -9,6 +9,7 @@ import android.widget.ImageView;
 import androidx.recyclerview.widget.*;
 import java.util.List;
 import java.util.concurrent.Future;
+import java.util.function.BiConsumer;
 
 final class BurstStrip extends RecyclerView.Adapter<BurstStrip.Frame> {
   interface Choose {
@@ -21,6 +22,7 @@ final class BurstStrip extends RecyclerView.Adapter<BurstStrip.Frame> {
   final RecyclerView view;
   final MainActivity activity;
   final Choose choose;
+  BiConsumer<Library.Item, Bitmap> onThumbLoaded;
   private final int thumbEdge, pad, cornerRadius, selectedColor, tileColor;
   private final ViewOutlineProvider frameOutline;
   List<Library.Item> frames = List.of();
@@ -50,6 +52,23 @@ final class BurstStrip extends RecyclerView.Adapter<BurstStrip.Frame> {
     view.setItemAnimator(null);
     Ui.pad(view, 6, 2, 6, 2);
     view.setClipToPadding(false);
+  }
+
+  int thumbEdge() {
+    return thumbEdge;
+  }
+
+  Bitmap previewFor(Library.Item item) {
+    if (item == null) return null;
+    for (int i = 0; i < view.getChildCount(); i++) {
+      if (view.getChildViewHolder(view.getChildAt(i)) instanceof Frame h
+          && item.equals(h.item)
+          && h.image.getDrawable() instanceof BitmapDrawable bd) {
+        Bitmap b = bd.getBitmap();
+        if (b != null && !b.isRecycled()) return b;
+      }
+    }
+    return null;
   }
 
   @SuppressLint("NotifyDataSetChanged")
@@ -165,7 +184,12 @@ final class BurstStrip extends RecyclerView.Adapter<BurstStrip.Frame> {
             item,
             thumbEdge,
             b -> {
-              if (h.token == token) h.image.setImageBitmap(b);
+              if (h.token == token) {
+                h.image.setImageBitmap(b);
+                if (b != null && !b.isRecycled() && onThumbLoaded != null) {
+                  onThumbLoaded.accept(item, b);
+                }
+              }
             });
   }
 

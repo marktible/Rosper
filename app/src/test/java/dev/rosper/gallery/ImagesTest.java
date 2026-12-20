@@ -4,6 +4,7 @@ import static org.junit.Assert.*;
 
 import android.graphics.Bitmap;
 import android.graphics.ImageDecoder;
+import androidx.exifinterface.media.ExifInterface;
 import org.junit.Test;
 
 public class ImagesTest {
@@ -72,5 +73,72 @@ public class ImagesTest {
     assertEquals(0, Images.viewerSampleSize(32000, 4096f / 32000f));
     // Normal ratio > 0.25 -> returns 1 (exact scale)
     assertEquals(1, Images.viewerSampleSize(4000, 0.5f));
+  }
+
+  @Test
+  public void detailRegionSampleSizeCapsExtremeAspectCropsWithoutGivingUp() {
+    // 1272x24901 zoomed in: viewport region 1272x2800 at 1x -> fits under 3584 -> sample 1
+    assertEquals(1, Images.detailRegionSampleSize(1272, 2800, 1.0f, 3584));
+    // Tall region 1272x8000 at 0.8x -> sample 1 gives 8000 > 3584, bumps to 4 -> 318x2000 <= 3584
+    assertEquals(4, Images.detailRegionSampleSize(1272, 8000, 0.8f, 3584));
+    // Very tall full strip 1272x24901 at 0.25x -> sample 4 gives 6226 > 3584, bumps to 8 -> 159x3113
+    assertEquals(8, Images.detailRegionSampleSize(1272, 24901, 0.25f, 3584));
+    // Normal zoomed-out crop 4000x3000 at 0.25x -> sample 4 -> 1000x750
+    assertEquals(4, Images.detailRegionSampleSize(4000, 3000, 0.25f, 3584));
+  }
+
+  @Test
+  public void fitDetailOutputSizePreservesAspectAndClampsToMaxEdge() {
+    // Normal 1:1 region within cap
+    assertArrayEquals(new int[] {1272, 2800}, Images.fitDetailOutputSize(1272, 2800, 1.0f, 4096));
+    // Oversized tall region clamped proportionally to 4096 max edge
+    int[] tall = Images.fitDetailOutputSize(1272, 24901, 1.0f, 4096);
+    assertEquals(4096, tall[1]);
+    assertEquals(Math.round(1272f * 4096f / 24901f), tall[0]);
+    // Scale > 1 never upscales past area dimensions
+    assertArrayEquals(new int[] {200, 300}, Images.fitDetailOutputSize(200, 300, 2.5f, 4096));
+  }
+
+  @Test
+  public void mapOrientedRectToRawRoundTripsAllEightExifOrientations() {
+    int rawW = 100, rawH = 60;
+    // Test a single non-symmetric pixel (rx=17, ry=9) transformed forward into display space,
+    // then mapped back to raw space via mapOrientedRectToRaw.
+    int rx = 17, ry = 9;
+    int[][] forwardDisplayCoords = {
+      // orientation -> {dx, dy}
+      {0, 0},
+      {rx, ry}, // 1: NORMAL
+      {rawW - 1 - rx, ry}, // 2: FLIP_HORIZONTAL
+      {rawW - 1 - rx, rawH - 1 - ry}, // 3: ROTATE_180
+      {rx, rawH - 1 - ry}, // 4: FLIP_VERTICAL
+      {ry, rx}, // 5: TRANSPOSE
+      {rawH - 1 - ry, rx}, // 6: ROTATE_90
+      {rawH - 1 - ry, rawW - 1 - rx}, // 7: TRANSVERSE
+      {ry, rawW - 1 - rx}, // 8: ROTATE_270
+    };
+    int[] orientations = {
+      ExifInterface.ORIENTATION_NORMAL,
+      ExifInterface.ORIENTATION_FLIP_HORIZONTAL,
+      ExifInterface.ORIENTATION_ROTATE_180,
+      ExifInterface.ORIENTATION_FLIP_VERTICAL,
+      ExifInterface.ORIENTATION_TRANSPOSE,
+      ExifInterface.ORIENTATION_ROTATE_90,
+      ExifInterface.ORIENTATION_TRANSVERSE,
+      ExifInterface.ORIENTATION_ROTATE_270
+    };
+    for (int ori : orientations) {
+      int dx = forwardDisplayCoords[ori][0];
+      int dy = forwardDisplayCoords[ori][1];
+      int[] mapped = Images.mapOrientedRectToRaw(dx, dy, dx + 1, dy + 1, rawW, rawH, ori);
+      assertArrayEquals(
+          "orientation " + ori + " failed round-trip",
+          new int[] {rx, ry, rx + 1, ry + 1},
+          mapped);
+    }
+    // Out-of-bounds rects clamp safely to [0..rawW, 0..rawH].
+    assertArrayEquals(
+        new int[] {0, 0, rawW, rawH},
+        Images.mapOrientedRectToRaw(-50, -20, 500, 400, rawW, rawH, ExifInterface.ORIENTATION_NORMAL));
   }
 }
