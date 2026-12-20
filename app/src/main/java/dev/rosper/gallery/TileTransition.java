@@ -41,9 +41,13 @@ final class TileTransition extends View {
   private final DisplayRefresh.MotionLock refreshLock;
   private boolean refreshLockHeld, deferLockRelease;
   private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+  private final Paint targetPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
   private final Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
   private final BitmapShader shader;
+  private Bitmap targetBitmap;
+  private BitmapShader targetShader;
   private final Matrix transform = new Matrix();
+  private final Matrix targetTransform = new Matrix();
   private final Rect tileClip = new Rect();
   private final RectF start = new RectF(), end = new RectF(), bounds = new RectF();
   private final RectF startClip = new RectF(), endClip = new RectF(), activeClip = new RectF();
@@ -64,6 +68,8 @@ final class TileTransition extends View {
   private float grabBackdrop, grabChrome, grabCorner;
   private float fromBackdrop, fromChrome, fromCorner, fromProgress;
   private float settleFraction, mediaAlpha = 1f;
+  private int targetAspectWidth, targetAspectHeight;
+  private boolean fadeOutCroppedTile;
   private boolean customPath;
   private RectF midFlightStartBounds;
   private float midFlightStartCorner, midFlightStartBackdrop;
@@ -344,19 +350,50 @@ final class TileTransition extends View {
     return true;
   }
 
+  void setTargetAspect(int width, int height) {
+    targetAspectWidth = width;
+    targetAspectHeight = height;
+  }
+
+  void setTargetBitmap(Bitmap target) {
+    if (target != null && !target.isRecycled() && target.getWidth() > 0 && target.getHeight() > 0) {
+      targetBitmap = target;
+      targetShader = new BitmapShader(target, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+      targetPaint.setShader(targetShader);
+      setTargetAspect(target.getWidth(), target.getHeight());
+    }
+  }
+
+  void setFadeOutCroppedTile(boolean fade) {
+    fadeOutCroppedTile = fade;
+  }
+
   private void setMediaBounds(float x, float y) {
     if (exitMedia == null && !explicitMediaBounds) {
-      if (bitmap == null || bitmap.getWidth() <= 0 || bitmap.getHeight() <= 0) {
+      if (fadeOutCroppedTile && towardViewer) {
+        float side = Math.min(media.getWidth(), media.getHeight()) * 0.45f;
+        float cx = x + media.getWidth() / 2f, cy = y + media.getHeight() / 2f;
+        end.set(cx - side / 2f, cy - side / 2f, cx + side / 2f, cy + side / 2f);
+        endClip.set(end);
+        return;
+      }
+      int aw = targetAspectWidth > 0 && targetAspectHeight > 0
+          ? targetAspectWidth
+          : (bitmap == null ? 0 : bitmap.getWidth());
+      int ah = targetAspectWidth > 0 && targetAspectHeight > 0
+          ? targetAspectHeight
+          : (bitmap == null ? 0 : bitmap.getHeight());
+      if (aw <= 0 || ah <= 0) {
         end.set(x, y, x + media.getWidth(), y + media.getHeight());
         endClip.set(end);
         return;
       }
       float scale =
           Math.min(
-              (float) media.getWidth() / bitmap.getWidth(),
-              (float) media.getHeight() / bitmap.getHeight());
+              (float) media.getWidth() / aw,
+              (float) media.getHeight() / ah);
       float cx = x + media.getWidth() / 2f, cy = y + media.getHeight() / 2f;
-      float halfW = bitmap.getWidth() * scale / 2f, halfH = bitmap.getHeight() * scale / 2f;
+      float halfW = aw * scale / 2f, halfH = ah * scale / 2f;
       end.set(cx - halfW, cy - halfH, cx + halfW, cy + halfH);
       endClip.set(end);
       return;
@@ -618,13 +655,37 @@ final class TileTransition extends View {
         if (blend > 0f) {
           int alpha = Math.round(255 * Motion.smoothstep(blend));
           if (alpha > 0) {
-            updateShaderMatrix();
+            updateShaderMatrix(bitmap, shader, transform);
             paint.setAlpha(alpha);
             canvas.drawRect(bounds, paint);
           }
         }
+      } else if (targetShader != null) {
+        float drawCorner = Math.max(0.01f, corner);
+        float cross = Motion.smoothstep(Math.max(0f, Math.min(1f, (progress - 0.04f) / 0.36f)));
+        if (cross > 0f) {
+          updateShaderMatrix(targetBitmap, targetShader, targetTransform);
+          targetPaint.setAlpha(255);
+          canvas.drawRoundRect(bounds, drawCorner, drawCorner, targetPaint);
+        }
+        if (cross < 1f) {
+          int alpha = Math.round(255f * (1f - cross));
+          if (alpha > 0) {
+            updateShaderMatrix(bitmap, shader, transform);
+            paint.setAlpha(alpha);
+            canvas.drawRoundRect(bounds, drawCorner, drawCorner, paint);
+          }
+        }
+      } else if (fadeOutCroppedTile && towardViewer) {
+        int alpha = Math.round(255f * (1f - Motion.smoothstep(Math.min(1f, progress / 0.65f))));
+        if (alpha > 0) {
+          updateShaderMatrix(bitmap, shader, transform);
+          paint.setAlpha(alpha);
+          float drawCorner = Math.max(0.01f, corner);
+          canvas.drawRoundRect(bounds, drawCorner, drawCorner, paint);
+        }
       } else {
-        updateShaderMatrix();
+        updateShaderMatrix(bitmap, shader, transform);
         paint.setAlpha(255);
         float drawCorner = Math.max(0.01f, corner);
         canvas.drawRoundRect(bounds, drawCorner, drawCorner, paint);
@@ -648,17 +709,16 @@ final class TileTransition extends View {
     canvas.drawRoundRect(shadowBounds, outerCorner, outerCorner, shadowPaint);
   }
 
-  private void updateShaderMatrix() {
-    if (bitmap == null || shader == null || bitmap.getWidth() <= 0 || bitmap.getHeight() <= 0) {
+  private void updateShaderMatrix(Bitmap bmp, BitmapShader sh, Matrix m) {
+    if (bmp == null || sh == null || bmp.getWidth() <= 0 || bmp.getHeight() <= 0) {
       return;
     }
-    float scale =
-        Math.max(bounds.width() / bitmap.getWidth(), bounds.height() / bitmap.getHeight());
-    transform.setScale(scale, scale);
-    transform.postTranslate(
-        bounds.centerX() - bitmap.getWidth() * scale / 2f,
-        bounds.centerY() - bitmap.getHeight() * scale / 2f);
-    shader.setLocalMatrix(transform);
+    float scale = Math.max(bounds.width() / bmp.getWidth(), bounds.height() / bmp.getHeight());
+    m.setScale(scale, scale);
+    m.postTranslate(
+        bounds.centerX() - bmp.getWidth() * scale / 2f,
+        bounds.centerY() - bmp.getHeight() * scale / 2f);
+    sh.setLocalMatrix(m);
   }
 
   private static float mix(float a, float b, float t) {

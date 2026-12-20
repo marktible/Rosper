@@ -411,4 +411,53 @@ public class MotionTest {
     assertFalse(Viewer.shouldRequestJxlFastPreview(1800, 4000, 3240));
     assertFalse(Viewer.shouldRequestJxlFastPreview(0, 0, 3240));
   }
+
+  @Test
+  public void detailRegionBoundsRespectsInteractivePinchAndNormalVsExtremeBudgets() {
+    int[] normal =
+        Viewer.computeDetailRegionBounds(0.35f, 0.35f, 0.65f, 0.65f, 4000, 3000, 1f, 0f, 0f, false);
+    int[] pinch =
+        Viewer.computeDetailRegionBounds(0.35f, 0.35f, 0.65f, 0.65f, 4000, 3000, 1f, 0f, 0f, true);
+    int normalW = normal[2] - normal[0];
+    int normalH = normal[3] - normal[1];
+    int pinchW = pinch[2] - pinch[0];
+    int pinchH = pinch[3] - pinch[1];
+    assertTrue("Pinch margin should be tighter than settled normal margin", pinchW < normalW);
+    assertTrue("Pinch margin should be tighter than settled normal margin", pinchH < normalH);
+    assertTrue((long) normalW * normalH <= 3_600_000L);
+    assertTrue((long) pinchW * pinchH <= 2_400_000L);
+
+    int[] extreme =
+        Viewer.computeDetailRegionBounds(
+            0f, 0.40f, 1f, 0.44f, 1272, 61826, 1f, 0f, 1f, false);
+    int visExtH = Math.round(61826 * 0.04f);
+    int extH = extreme[3] - extreme[1];
+    assertTrue("Extreme tall strip expands downward aggressively", extH > Math.round(visExtH * 1.5f));
+    assertTrue((long) (extreme[2] - extreme[0]) * extH <= 6_000_000L);
+
+    int[] visibleFirst =
+        Viewer.computeDetailRegionBounds(
+            0f, 0.40f, 1f, 0.44f, 1272, 61826, 1f, 0f, 1f, true);
+    int tightH = visibleFirst[3] - visibleFirst[1];
+    assertTrue("Visible-first bounds stay tight around the screen", tightH <= Math.round(visExtH * 1.15f));
+    assertTrue("Visible-first bounds never shrink below visible area", tightH >= visExtH);
+  }
+
+  @Test
+  public void lookaheadViewportExtendsAheadInScrollDirection() {
+    float[] down = Viewer.computeLookaheadViewport(0f, 0.40f, 1f, 0.44f, 0f, 1f, 1272, 61826);
+    assertEquals(0.40f, down[1], 1e-6f);
+    assertEquals(0.51f, down[3], 1e-6f);
+
+    float[] up = Viewer.computeLookaheadViewport(0f, 0.40f, 1f, 0.44f, 0f, -1f, 1272, 61826);
+    assertEquals(0.33f, up[1], 1e-6f);
+    assertEquals(0.44f, up[3], 1e-6f);
+
+    float[] normalDown = Viewer.computeLookaheadViewport(0.2f, 0.40f, 0.8f, 0.50f, 0f, 1f, 4000, 3000);
+    assertEquals(0.40f, normalDown[1], 1e-6f);
+    assertEquals(0.60f, normalDown[3], 1e-6f);
+
+    float[] idle = Viewer.computeLookaheadViewport(0f, 0.40f, 1f, 0.44f, 0f, 0f, 1272, 61826);
+    assertTrue(idle[1] < 0.40f && idle[3] > 0.44f);
+  }
 }

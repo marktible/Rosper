@@ -13,8 +13,8 @@ import java.util.ArrayList;
 @SuppressLint("ViewConstructor")
 final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     implements MediaGestures.Viewport {
-  private static final int MAX_DETAIL_TILES = 4;
-  private static final long MAX_DETAIL_PIXELS = 18_000_000L;
+  private static final int MAX_DETAIL_TILES = 8;
+  private static final long MAX_DETAIL_PIXELS = 40_000_000L;
 
   private static final class DetailTile {
     final Bitmap bitmap;
@@ -36,6 +36,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
 
   private final Matrix transform = new Matrix();
   private final Matrix inverseTransform = new Matrix();
+  private final Matrix scratchMatrix = new Matrix();
   private final RectF drawBounds = new RectF();
   private final RectF srcBounds = new RectF();
   private final RectF dstBounds = new RectF();
@@ -115,8 +116,74 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     return gestures.isZoomed() || zoomTransitioning;
   }
 
+  boolean isPinching() {
+    return gestures.isPinching();
+  }
+
+  boolean isZoomingIn() {
+    return gestures.isZoomingIn() || zoomTransitioning;
+  }
+
   boolean isZoomingOutToBase() {
     return gestures.isZoomingOutToBase();
+  }
+
+  /**
+   * Computes the final resting viewport and source scale for an active double-tap zoom-in
+   * animation without mutating the live matrix, allowing detail decoding to start on frame 0.
+   */
+  boolean targetDetailViewport(RectF outViewport, float[] outSourceScale) {
+    Drawable d = getDrawable();
+    if (d == null || outViewport == null || outSourceScale == null || outSourceScale.length == 0) {
+      return false;
+    }
+    int dw = d.getIntrinsicWidth(), dh = d.getIntrinsicHeight();
+    int vw = getWidth(), vh = getHeight();
+    if (dw <= 0 || dh <= 0 || vw <= 0 || vh <= 0 || sourceWidth <= 0 || sourceHeight <= 0) {
+      return false;
+    }
+    float fit = fitScale(dw, dh);
+    if (fit <= 0f) return false;
+    float targetZoom;
+    if (zoomTransitioning) {
+      targetZoom = Math.min(maxZoom(), Math.max(1f, zoomTransTargetZoom));
+      float s = targetZoom * fit;
+      scratchMatrix.setScale(s, s);
+      scratchMatrix.postTranslate(zoomTransEndCx - dw * s / 2f, zoomTransEndCy - dh * s / 2f);
+    } else if (gestures.isZoomingIn()) {
+      targetZoom = Math.min(maxZoom(), Math.max(1f, gestures.zoomTarget()));
+      float curZoom = Math.max(1e-4f, zoom);
+      scratchMatrix.set(transform);
+      scratchMatrix.postScale(
+          targetZoom / curZoom,
+          targetZoom / curZoom,
+          gestures.zoomFocusX(),
+          gestures.zoomFocusY());
+      dstBounds.set(0, 0, dw, dh);
+      scratchMatrix.mapRect(dstBounds);
+      float tx =
+          dstBounds.width() <= vw
+              ? vw / 2f - dstBounds.centerX()
+              : Math.min(0f, -dstBounds.left) + Math.max(0f, vw - dstBounds.right);
+      float ty =
+          dstBounds.height() <= vh
+              ? vh / 2f - dstBounds.centerY()
+              : Math.min(0f, -dstBounds.top) + Math.max(0f, vh - dstBounds.bottom);
+      scratchMatrix.postTranslate(tx, ty);
+    } else {
+      return false;
+    }
+    if (!scratchMatrix.invert(inverseTransform)) return false;
+    dstBounds.set(0, 0, vw, vh);
+    inverseTransform.mapRect(dstBounds);
+    if (!dstBounds.intersect(0, 0, dw, dh)) return false;
+    outViewport.set(
+        Math.max(0f, dstBounds.left / dw),
+        Math.max(0f, dstBounds.top / dh),
+        Math.min(1f, dstBounds.right / dw),
+        Math.min(1f, dstBounds.bottom / dh));
+    outSourceScale[0] = Math.min(1f, targetZoom * fitScale(sourceWidth, sourceHeight));
+    return !outViewport.isEmpty();
   }
 
   boolean hasDetail() {
@@ -436,6 +503,7 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     zoomTransitioning = true;
     updateRefreshLock();
     applyZoomTransitionTransform(dw, dh, fit, startZoom, zoomTransStartCx, zoomTransStartCy);
+    if (onViewportChanged != null) onViewportChanged.run();
     ValueAnimator a = ValueAnimator.ofFloat(0f, 1f);
     a.setDuration(dur);
     a.setInterpolator(null);
@@ -604,9 +672,23 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     DetailTile tile = new DetailTile(bitmap, new RectF(normalized), opaque, safeScale, capped);
     detailTiles.add(tile);
     detailPixels += tile.pixels;
+    float newCx = normalized.centerX();
+    float newCy = normalized.centerY();
     while (detailTiles.size() > MAX_DETAIL_TILES
         || (detailTiles.size() > 1 && detailPixels > MAX_DETAIL_PIXELS)) {
-      DetailTile removed = detailTiles.remove(0);
+      int evictIndex = 0;
+      float maxDistSq = -1f;
+      for (int i = 0; i < detailTiles.size() - 1; i++) {
+        RectF b = detailTiles.get(i).bounds;
+        float dx = b.centerX() - newCx;
+        float dy = b.centerY() - newCy;
+        float distSq = dx * dx + dy * dy;
+        if (distSq > maxDistSq) {
+          maxDistSq = distSq;
+          evictIndex = i;
+        }
+      }
+      DetailTile removed = detailTiles.remove(evictIndex);
       detailPixels -= removed.pixels;
     }
     invalidate();
@@ -838,16 +920,20 @@ final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
 
   @Override
   public float maxZoom() {
-    if (sourceWidth <= 0 || sourceHeight <= 0 || getWidth() == 0 || getHeight() == 0) return 4f;
+    float cover = coverZoom();
+    if (sourceWidth <= 0 || sourceHeight <= 0 || getWidth() == 0 || getHeight() == 0) {
+      return Math.max(4f, cover);
+    }
     // Allow modest magnification of small files and inspect large files beyond pixel-for-pixel.
-    return Math.max(4f, 1.5f / fitScale(sourceWidth, sourceHeight));
+    return Math.max(Math.max(4f, cover), 1.5f / fitScale(sourceWidth, sourceHeight));
   }
 
   @Override
   public float coverZoom() {
+    if (getWidth() <= 0 || getHeight() <= 0) return 0f;
     Drawable d = getDrawable();
-    if (d == null || getWidth() <= 0 || getHeight() <= 0) return 0f;
-    int width = d.getIntrinsicWidth(), height = d.getIntrinsicHeight();
+    int width = d != null ? d.getIntrinsicWidth() : sourceWidth;
+    int height = d != null ? d.getIntrinsicHeight() : sourceHeight;
     if (width <= 0 || height <= 0) return 0f;
     float fit = fitScale(width, height);
     if (fit <= 0f) return 0f;

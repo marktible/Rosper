@@ -5,6 +5,7 @@ import android.content.ClipboardManager;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
+import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.ColorSpace;
@@ -14,6 +15,7 @@ import android.graphics.Path;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Handler;
+import android.provider.MediaStore;
 import android.text.format.DateUtils;
 import android.text.format.Formatter;
 import android.view.View;
@@ -165,6 +167,10 @@ final class MediaInfoSheet {
     } else {
       field(a, list, "Album", Library.album(selected));
     }
+    String initialLocation =
+        formatFileLocation(null, null, null, selected.folder(), selected.name());
+    final TextView locationView =
+        initialLocation.isEmpty() ? null : field(a, list, "File location", initialLocation);
     if (selected.size() > 0) {
       field(a, list, "File size", Formatter.formatFileSize(a, selected.size()));
     }
@@ -172,6 +178,30 @@ final class MediaInfoSheet {
       field(a, list, "Date", DateFormat.getDateTimeInstance().format(new Date(selected.time())));
     }
     if (!selected.mime().isEmpty()) field(a, list, "Media type", selected.mime());
+
+    if (locationView != null && selected.uri() != null) {
+      executeSafely(
+          metadataExecutor,
+          () -> {
+            if (isCancelled.getAsBoolean()) return;
+            String resolved = queryFileLocation(appCtx, selected);
+            if (resolved == null
+                || resolved.isEmpty()
+                || resolved.equals(initialLocation)
+                || isCancelled.getAsBoolean()) {
+              return;
+            }
+            main.post(
+                () -> {
+                  if (!cancelled.get()
+                      && dialog.isShowing()
+                      && !a.isFinishing()
+                      && !a.isDestroyed()) {
+                    locationView.setText(resolved);
+                  }
+                });
+          });
+    }
 
     // Capture ExoPlayer formats on main thread before handing off to background executor.
     Format videoFormat = player != null ? player.getVideoFormat() : null;
@@ -582,13 +612,97 @@ final class MediaInfoSheet {
     }
   }
 
-  private static void field(MainActivity a, LinearLayout list, String key, String value) {
+  static String formatFileLocation(
+      String dataPath, String relativePath, String volumeName, String folder, String name) {
+    if (dataPath != null) {
+      String trimmed = dataPath.trim();
+      if (trimmed.startsWith("/")) return trimmed;
+    }
+    String fileName = name == null ? "" : name.trim();
+    if (relativePath != null && !relativePath.trim().isEmpty()) {
+      String rel = normalizeSlashes(relativePath.trim());
+      String root =
+          volumeName == null || volumeName.trim().isEmpty() || "external_primary".equals(volumeName.trim())
+              ? "/storage/emulated/0/"
+              : "/storage/" + volumeName.trim() + "/";
+      return joinPath(root + rel, fileName);
+    }
+    if (folder != null && !folder.trim().isEmpty()) {
+      String dir = normalizeSlashes(folder.trim());
+      if (dir.equals("external_primary") || dir.startsWith("external_primary/")) {
+        String sub = dir.equals("external_primary") ? "" : dir.substring("external_primary/".length());
+        return joinPath("/storage/emulated/0/" + sub, fileName);
+      }
+      int slash = dir.indexOf('/');
+      String first = slash >= 0 ? dir.substring(0, slash) : dir;
+      if (!first.isEmpty() && first.indexOf('.') < 0 && !"Opened files".equals(first)) {
+        return joinPath("/storage/" + dir, fileName);
+      }
+      if (first.contains(".") && slash >= 0) {
+        String rest = dir.substring(slash + 1);
+        if (!rest.isEmpty()) return joinPath(rest, fileName);
+      }
+      return joinPath(dir, fileName);
+    }
+    return fileName;
+  }
+
+  private static String normalizeSlashes(String raw) {
+    String s = raw;
+    while (s.startsWith("/")) s = s.substring(1);
+    while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
+    while (s.contains("//")) s = s.replace("//", "/");
+    return s;
+  }
+
+  private static String joinPath(String dir, String name) {
+    String d = dir;
+    while (d.endsWith("/") && d.length() > 1) d = d.substring(0, d.length() - 1);
+    if (name.isEmpty()) return d;
+    if (d.isEmpty()) return name;
+    return d.endsWith("/") ? d + name : d + "/" + name;
+  }
+
+  @SuppressWarnings("deprecation")
+  private static String queryFileLocation(Context ctx, Library.Item item) {
+    Uri uri = item.uri();
+    if (uri == null) return formatFileLocation(null, null, null, item.folder(), item.name());
+    if ("file".equals(uri.getScheme()) && uri.getPath() != null && !uri.getPath().isEmpty()) {
+      return uri.getPath();
+    }
+    if ("content".equals(uri.getScheme())) {
+      try (Cursor cur =
+          ctx.getContentResolver()
+              .query(
+                  uri,
+                  new String[] {
+                    MediaStore.MediaColumns.DATA,
+                    MediaStore.MediaColumns.RELATIVE_PATH,
+                    MediaStore.MediaColumns.VOLUME_NAME
+                  },
+                  null,
+                  null,
+                  null)) {
+        if (cur != null && cur.moveToFirst()) {
+          String data = cur.isNull(0) ? null : cur.getString(0);
+          String rel = cur.isNull(1) ? null : cur.getString(1);
+          String vol = cur.isNull(2) ? null : cur.getString(2);
+          return formatFileLocation(data, rel, vol, item.folder(), item.name());
+        }
+      } catch (Exception ignored) {
+      }
+    }
+    return formatFileLocation(null, null, null, item.folder(), item.name());
+  }
+
+  private static TextView field(MainActivity a, LinearLayout list, String key, String value) {
     TextView k = Ui.label(a, key, 12, a.color(R.color.muted));
     Ui.pad(k, 0, 14, 0, 3);
     list.addView(k);
     TextView v = Ui.label(a, value, 16, a.color(R.color.ink));
     v.setTextIsSelectable(true);
     list.addView(v);
+    return v;
   }
 
   private static void addMapsButton(MainActivity a, LinearLayout list, double[] latLong) {

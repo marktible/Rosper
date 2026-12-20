@@ -669,6 +669,7 @@ dependencies = [
  "image",
  "jni",
  "jxl-oxide",
+ "jxl-render",
  "kamadak-exif",
  "serde",
  "serde_json",

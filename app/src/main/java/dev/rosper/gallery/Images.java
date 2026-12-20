@@ -49,6 +49,17 @@ final class Images {
 
   private final Context ctx;
   private final File diskDir;
+  private final File overviewDir;
+  private final ConcurrentHashMap<Uri, int[]> trueDims = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, int[]> knownTrueDims = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, File> knownOverviewFiles = new ConcurrentHashMap<>();
+  private final LruCache<Uri, Bitmap> overviewCache =
+      new LruCache<>(8 * 1024) {
+        @Override
+        protected int sizeOf(Uri k, Bitmap b) {
+          return Math.max(1, b.getAllocationByteCount() / 1024);
+        }
+      };
   private final Handler main = new Handler(Looper.getMainLooper());
   private final AtomicInteger threadId = new AtomicInteger();
   private final AtomicLong sequence = new AtomicLong();
@@ -142,18 +153,40 @@ final class Images {
   Images(Context c) {
     ctx = c.getApplicationContext();
     diskDir = new File(ctx.getCacheDir(), "jxl-tiles-v2");
+    overviewDir = new File(ctx.getCacheDir(), "overviews");
     diskWriter.allowCoreThreadTimeOut(true);
     ctx.registerComponentCallbacks(memoryCallbacks);
     submitDiskTask(this::indexDiskCache, true);
   }
 
   private void indexDiskCache() {
-    if (!diskDir.isDirectory()) return;
-    String[] names = diskDir.list();
-    if (names == null) return;
-    for (int i = 0; i < names.length; i++) {
-      String name = names[i];
-      if (name != null && name.endsWith(".webp")) knownDiskTiles.add(name);
+    if (diskDir.isDirectory()) {
+      String[] names = diskDir.list();
+      if (names != null) {
+        for (String name : names) {
+          if (name != null && name.endsWith(".webp")) knownDiskTiles.add(name);
+        }
+      }
+    }
+    if (overviewDir.isDirectory()) {
+      File[] files = overviewDir.listFiles();
+      if (files != null) {
+        for (File f : files) {
+          if (!f.isFile()) continue;
+          String name = f.getName();
+          int us = name.lastIndexOf('_');
+          if (us <= 0) continue;
+          String tag = name.substring(0, us);
+          if (name.endsWith(".webp")) {
+            knownOverviewFiles.put(tag, f);
+            int[] parsed = parseOverviewDims(name);
+            if (parsed != null) knownTrueDims.put(tag, parsed);
+          } else if (name.endsWith(".dims")) {
+            int[] parsed = parseOverviewDims(name);
+            if (parsed != null) knownTrueDims.putIfAbsent(tag, parsed);
+          }
+        }
+      }
     }
   }
 
@@ -174,6 +207,7 @@ final class Images {
     jxlPool.shutdownNow();
     diskWriter.shutdown();
     cache.evictAll();
+    overviewCache.evictAll();
   }
 
   private ThreadPoolExecutor executorFor(Library.Item item, CacheKey key) {
@@ -199,6 +233,9 @@ final class Images {
 
   void clearDiskCache(Runnable done) {
     cache.evictAll();
+    overviewCache.evictAll();
+    trueDims.clear();
+    knownTrueDims.clear();
     if (closed) {
       if (done != null) done.run();
       return;
@@ -207,8 +244,15 @@ final class Images {
         submitDiskTask(
             () -> {
               knownDiskTiles.clear();
+              knownOverviewFiles.clear();
               if (diskDir.isDirectory()) {
                 File[] files = diskDir.listFiles();
+                if (files != null) {
+                  for (File file : files) file.delete();
+                }
+              }
+              if (overviewDir.isDirectory()) {
+                File[] files = overviewDir.listFiles();
                 if (files != null) {
                   for (File file : files) file.delete();
                 }
@@ -530,7 +574,12 @@ final class Images {
     }
     if (existing != null) {
       b = BitmapFactory.decodeFile(existing.getPath());
-      if (b != null) {
+      if (b != null && isBlurryExtremeAspectTile(b.getWidth(), b.getHeight(), edge)) {
+        b.recycle();
+        b = null;
+        knownDiskTiles.remove(existing.getName());
+        existing.delete();
+      } else if (b != null) {
         knownDiskTiles.add(existing.getName());
         long now = System.currentTimeMillis();
         if (now - existing.lastModified() > DISK_TOUCH_INTERVAL_MS
@@ -549,6 +598,7 @@ final class Images {
       if (closed || job.cancelled) return null;
       try (Session s = new Session(ctx, i, edge, -2)) {
         b = s.thumbnail();
+        if (isExtremeAspect(s.srcW, s.srcH)) recordTrueDims(i.uri(), s.srcW, s.srcH);
       } catch (Exception | OutOfMemoryError ex) {
         Log.w("Rosper", "JPEG XL thumbnail decode failed, retrying", ex);
       }
@@ -558,7 +608,8 @@ final class Images {
         synchronized (jxlRetryLock) {
           if (closed || job.cancelled) return null;
           try (Session s = new Session(ctx, i, edge, -3)) {
-            b = s.render(0);
+            b = s.thumbnail();
+            if (isExtremeAspect(s.srcW, s.srcH)) recordTrueDims(i.uri(), s.srcW, s.srcH);
           } catch (Exception | OutOfMemoryError ex) {
             Log.w("Rosper", "JPEG XL thumbnail retry failed", ex);
           }
@@ -584,7 +635,11 @@ final class Images {
         && Math.min(b.getWidth(), b.getHeight()) < Math.min(240, Math.round(edge * 0.65f))) {
       if (closed || job.cancelled) return null;
       try {
-        Bitmap sharper = tileBitmap(i, edge, softwareForDisk);
+        Bitmap sharper =
+            isBlurryExtremeAspectTile(b.getWidth(), b.getHeight(), edge)
+                ? decodeExtremeCenterSquare(i, edge)
+                : null;
+        if (sharper == null) sharper = tileBitmap(i, edge, softwareForDisk);
         if (sharper != null) {
           if (b.getConfig() != Bitmap.Config.HARDWARE) b.recycle();
           b = sharper;
@@ -803,22 +858,284 @@ final class Images {
     }
   }
 
+  static int[] parseOverviewDims(String fileName) {
+    if (fileName == null || (!fileName.endsWith(".webp") && !fileName.endsWith(".dims"))) {
+      return null;
+    }
+    int us = fileName.lastIndexOf('_');
+    int dot = fileName.lastIndexOf('.');
+    if (us < 0 || dot <= us + 3) return null;
+    int x = fileName.indexOf('x', us + 1);
+    if (x <= us + 1 || x >= dot - 1) return null;
+    try {
+      int w = Integer.parseInt(fileName.substring(us + 1, x));
+      int h = Integer.parseInt(fileName.substring(x + 1, dot));
+      return w > 0 && h > 0 ? new int[] {w, h} : null;
+    } catch (NumberFormatException ignored) {
+      return null;
+    }
+  }
+
+  int[] trueDimensions(Library.Item item) {
+    if (item == null || item.uri() == null) return null;
+    int[] mem = trueDims.get(item.uri());
+    if (mem != null) return mem;
+    String tag = uriTag(item.uri());
+    int[] persisted = knownTrueDims.get(tag);
+    if (persisted != null) {
+      trueDims.put(item.uri(), persisted);
+      return persisted;
+    }
+    File f = knownOverviewFiles.get(tag);
+    if (f != null) {
+      int[] parsed = parseOverviewDims(f.getName());
+      if (parsed != null) {
+        knownTrueDims.put(tag, parsed);
+        trueDims.put(item.uri(), parsed);
+        return parsed;
+      }
+    }
+    if (!item.video() && Library.isPhotoOrVideoUri(item.uri())) {
+      try (android.database.Cursor cur =
+          ctx.getContentResolver()
+              .query(
+                  item.uri(),
+                  new String[] {
+                    android.provider.MediaStore.MediaColumns.WIDTH,
+                    android.provider.MediaStore.MediaColumns.HEIGHT
+                  },
+                  null,
+                  null,
+                  null)) {
+        if (cur != null && cur.moveToFirst()) {
+          int w = cur.getInt(0);
+          int h = cur.getInt(1);
+          if (w > 0 && h > 0) {
+            int[] dims = new int[] {w, h};
+            trueDims.put(item.uri(), dims);
+            if (isExtremeAspect(w, h)) recordTrueDims(item.uri(), w, h);
+            return dims;
+          }
+        }
+      } catch (Exception ignored) {
+      }
+    }
+    return null;
+  }
+
+  boolean isCroppedExtremeTile(Library.Item item, Bitmap tile) {
+    if (item == null || tile == null || isExtremeAspect(tile.getWidth(), tile.getHeight())) {
+      return false;
+    }
+    int[] d = trueDimensions(item);
+    return d != null && isExtremeAspect(d[0], d[1]);
+  }
+
+  Bitmap cachedOverview(Library.Item item) {
+    if (item == null || item.uri() == null) return null;
+    Bitmap mem = overviewCache.get(item.uri());
+    if (mem != null && !mem.isRecycled()) return mem;
+    String tag = uriTag(item.uri());
+    File f = knownOverviewFiles.get(tag);
+    if (f == null || !f.isFile()) return null;
+    int[] parsed = parseOverviewDims(f.getName());
+    if (parsed != null) {
+      knownTrueDims.put(tag, parsed);
+      trueDims.put(item.uri(), parsed);
+    }
+    Bitmap decoded = BitmapFactory.decodeFile(f.getPath());
+    if (decoded != null) {
+      overviewCache.put(item.uri(), decoded);
+      return decoded;
+    }
+    knownOverviewFiles.remove(tag, f);
+    f.delete();
+    return null;
+  }
+
+  void cacheOverview(Library.Item item, Bitmap bitmap, int srcW, int srcH) {
+    if (item == null || item.uri() == null || bitmap == null || bitmap.isRecycled()) return;
+    if (!isExtremeAspect(srcW, srcH)) return;
+    String tag = uriTag(item.uri());
+    int[] dims = new int[] {srcW, srcH};
+    trueDims.put(item.uri(), dims);
+    knownTrueDims.put(tag, dims);
+    overviewCache.put(item.uri(), bitmap);
+    File existing = knownOverviewFiles.get(tag);
+    if (existing != null && existing.isFile()) {
+      int[] d = parseOverviewDims(existing.getName());
+      if (d != null && d[0] == srcW && d[1] == srcH) return;
+    }
+    if (bitmap.getConfig() == Bitmap.Config.HARDWARE || closed) return;
+    File target = new File(overviewDir, tag + "_" + srcW + "x" + srcH + ".webp");
+    submitDiskTask(
+        () -> {
+          if (!overviewDir.isDirectory() && !overviewDir.mkdirs()) return;
+          File prev = knownOverviewFiles.get(tag);
+          if (prev != null && !prev.equals(target)) prev.delete();
+          saveTile(target, bitmap);
+          if (target.isFile()) knownOverviewFiles.put(tag, target);
+        },
+        false);
+  }
+
+  private void recordTrueDims(Uri uri, int w, int h) {
+    if (uri == null || w <= 0 || h <= 0) return;
+    String tag = uriTag(uri);
+    int[] dims = new int[] {w, h};
+    trueDims.put(uri, dims);
+    int[] prev = knownTrueDims.put(tag, dims);
+    if (!isExtremeAspect(w, h) || closed) return;
+    if (prev != null && prev[0] == w && prev[1] == h) return;
+    File existing = knownOverviewFiles.get(tag);
+    if (existing != null && existing.isFile()) {
+      int[] d = parseOverviewDims(existing.getName());
+      if (d != null && d[0] == w && d[1] == h) return;
+    }
+    File marker = new File(overviewDir, tag + "_" + w + "x" + h + ".dims");
+    submitDiskTask(
+        () -> {
+          if (!overviewDir.isDirectory() && !overviewDir.mkdirs()) return;
+          File[] stale =
+              overviewDir.listFiles(
+                  (dir, name) -> name.startsWith(tag + "_") && name.endsWith(".dims"));
+          if (stale != null) {
+            for (File f : stale) {
+              if (!f.equals(marker)) f.delete();
+            }
+          }
+          if (!marker.isFile()) {
+            try {
+              marker.createNewFile();
+            } catch (IOException ignored) {
+            }
+          }
+        },
+        false);
+  }
+
+  static boolean isExtremeAspect(int width, int height) {
+    if (width <= 0 || height <= 0) return false;
+    int large = Math.max(width, height);
+    int small = Math.min(width, height);
+    return large > small * 4L;
+  }
+
+  static int[] extremeAspectCenterCropBounds(int width, int height) {
+    if (width <= 0 || height <= 0) return new int[] {0, 0, 0, 0};
+    int side = Math.min(width, height);
+    int left = (width - side) / 2;
+    int top = (height - side) / 2;
+    return new int[] {left, top, left + side, top + side};
+  }
+
+  static boolean isBlurryExtremeAspectTile(int tileW, int tileH, int requestedEdge) {
+    if (tileW <= 0 || tileH <= 0 || requestedEdge <= 0) return false;
+    int large = Math.max(tileW, tileH);
+    int small = Math.min(tileW, tileH);
+    return large >= small * 4L && small < Math.min(200, Math.round(requestedEdge * 0.65f));
+  }
+
+  @SuppressWarnings("deprecation")
+  private Bitmap decodeExtremeCenterSquare(Library.Item i, int edge) {
+    BitmapRegionDecoder decoder = null;
+    try {
+      int orientation = ExifInterface.ORIENTATION_NORMAL;
+      try (InputStream in = ctx.getContentResolver().openInputStream(i.uri())) {
+        if (in != null) {
+          orientation =
+              new ExifInterface(in)
+                  .getAttributeInt(
+                      ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
+        }
+      } catch (IOException | RuntimeException ignored) {
+      }
+      if (Build.VERSION.SDK_INT >= 31) {
+        try (ParcelFileDescriptor pfd = ctx.getContentResolver().openFileDescriptor(i.uri(), "r")) {
+          if (pfd != null) decoder = BitmapRegionDecoder.newInstance(pfd);
+        }
+      } else {
+        try (InputStream in = ctx.getContentResolver().openInputStream(i.uri())) {
+          if (in != null) decoder = BitmapRegionDecoder.newInstance(in, false);
+        }
+      }
+      if (decoder == null) return null;
+      int rawW = decoder.getWidth(), rawH = decoder.getHeight();
+      boolean swapped = orientation >= 5 && orientation <= 8;
+      int dispW = swapped ? rawH : rawW;
+      int dispH = swapped ? rawW : rawH;
+      if (!isExtremeAspect(dispW, dispH)) return null;
+      recordTrueDims(i.uri(), dispW, dispH);
+      int[] crop = extremeAspectCenterCropBounds(dispW, dispH);
+      Rect rawArea =
+          mapOrientedRectToRaw(
+              new Rect(crop[0], crop[1], crop[2], crop[3]), rawW, rawH, orientation);
+      if (rawArea.isEmpty()) return null;
+      int side = Math.min(dispW, dispH);
+      int sample = detailRegionSampleSize(side, side, (float) edge / side, edge * 2);
+      BitmapFactory.Options opts = new BitmapFactory.Options();
+      opts.inSampleSize = sample;
+      opts.inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB);
+      Bitmap raw = decoder.decodeRegion(rawArea, opts);
+      if (raw == null) return null;
+      Bitmap oriented = orientation > 1 ? applyExifOrientation(raw, orientation) : raw;
+      stripGainmap(oriented);
+      if (oriented.getWidth() > edge || oriented.getHeight() > edge) {
+        Bitmap scaled = Bitmap.createScaledBitmap(oriented, edge, edge, true);
+        if (scaled != oriented) oriented.recycle();
+        return scaled;
+      }
+      return oriented;
+    } catch (Exception | OutOfMemoryError ignored) {
+      return null;
+    } finally {
+      if (decoder != null) decoder.recycle();
+    }
+  }
+
   private Bitmap tileBitmap(Library.Item i, int edge, boolean softwareForDisk) throws IOException {
-    Bitmap b =
-        ImageDecoder.decodeBitmap(
-            source(ctx, i),
-            (dec, im, src) -> {
-              if (softwareForDisk) dec.setAllocator(tileAllocator(true));
-              dec.setMemorySizePolicy(ImageDecoder.MEMORY_POLICY_LOW_RAM);
-              dec.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB));
-              Size size = im.getSize();
-              int large = Math.max(size.getWidth(), size.getHeight()),
-                  small = Math.min(size.getWidth(), size.getHeight());
-              scale(
-                  dec, size, (int) Math.min(4L * edge, ((long) edge * large + small - 1) / small));
-            });
-    stripGainmap(b);
-    return b;
+    try {
+      Bitmap b =
+          ImageDecoder.decodeBitmap(
+              source(ctx, i),
+              (dec, im, src) -> {
+                if (softwareForDisk) dec.setAllocator(tileAllocator(true));
+                dec.setMemorySizePolicy(ImageDecoder.MEMORY_POLICY_LOW_RAM);
+                dec.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB));
+                Size size = im.getSize();
+                int large = Math.max(size.getWidth(), size.getHeight()),
+                    small = Math.min(size.getWidth(), size.getHeight());
+                if (isExtremeAspect(size.getWidth(), size.getHeight())) {
+                  throw new IllegalStateException("Extreme aspect ratio");
+                }
+                scale(
+                    dec,
+                    size,
+                    (int) Math.min(4L * edge, ((long) edge * large + small - 1) / small));
+              });
+      stripGainmap(b);
+      return b;
+    } catch (IllegalStateException extreme) {
+      Bitmap center = decodeExtremeCenterSquare(i, edge);
+      if (center != null) return center;
+      Bitmap fallback =
+          ImageDecoder.decodeBitmap(
+              source(ctx, i),
+              (dec, im, src) -> {
+                if (softwareForDisk) dec.setAllocator(tileAllocator(true));
+                dec.setMemorySizePolicy(ImageDecoder.MEMORY_POLICY_LOW_RAM);
+                dec.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB));
+                Size size = im.getSize();
+                int large = Math.max(size.getWidth(), size.getHeight()),
+                    small = Math.min(size.getWidth(), size.getHeight());
+                scale(
+                    dec,
+                    size,
+                    (int) Math.min(4L * edge, ((long) edge * large + small - 1) / small));
+              });
+      stripGainmap(fallback);
+      return fallback;
+    }
   }
 
   static void stripGainmap(Bitmap bitmap) {
@@ -1058,7 +1375,7 @@ final class Images {
   static final class Session implements AutoCloseable {
     volatile JSONObject info;
     private long handle;
-    private final int w, h, srcW, srcH, orientation, previewW, previewH;
+    private final int w, h, srcW, srcH, orientation, previewW, previewH, requestedEdge;
     private final boolean wide;
     private boolean reconstruct;
     private boolean pendingProgressive;
@@ -1067,6 +1384,8 @@ final class Images {
     int channel = -1;
     long delay;
     private Bitmap gainmapBitmap;
+    private BitmapRegionDecoder reconstructedRegionDecoder;
+    private boolean reconstructedRegionFailed;
     private float[] gmMin, gmMax, gmGamma, gmSdr, gmHdr;
     private float gmDisplayMin, gmDisplayMax;
     private boolean gmParsed;
@@ -1094,6 +1413,7 @@ final class Images {
 
     Session(Context ctx, Library.Item i, int edge, int display, boolean progressive)
         throws Exception {
+      requestedEdge = edge;
       Native.configureJxlBudget(ctx);
       try (ParcelFileDescriptor fd = openSessionFd(ctx, i.uri(), display >= 0)) {
         if (fd == null) throw new IOException("Cannot open file");
@@ -1158,6 +1478,19 @@ final class Images {
     synchronized Bitmap thumbnail() throws IOException {
       requireOpen();
       ensureLoaded();
+      if (isExtremeAspect(srcW, srcH) && requestedEdge > 0) {
+        int[] crop = extremeAspectCenterCropBounds(srcW, srcH);
+        try {
+          Bitmap center =
+              detail(
+                  new Rect(crop[0], crop[1], crop[2], crop[3]), requestedEdge, requestedEdge);
+          if (center != null) {
+            stripGainmap(center);
+            return center;
+          }
+        } catch (Exception | OutOfMemoryError ignored) {
+        }
+      }
       if (w > 0 && h > 0) {
         byte[] jpeg = Native.thumbnailJpeg(handle);
         if (jpeg != null) {
@@ -1192,6 +1525,57 @@ final class Images {
       return render(0);
     }
 
+    @SuppressWarnings("deprecation")
+    private BitmapRegionDecoder ensureReconstructedRegionDecoderLocked() throws IOException {
+      if (reconstructedRegionFailed
+          || !reconstruct
+          || wide
+          || channel >= 0
+          || info.optInt("frames", 1) != 1
+          || !info.isNull("gainmap")) {
+        return null;
+      }
+      if (reconstructedRegionDecoder != null && !reconstructedRegionDecoder.isRecycled()) {
+        return reconstructedRegionDecoder;
+      }
+      try {
+        byte[] jpeg = Native.reconstructJpeg(handle);
+        if (jpeg == null || jpeg.length == 0) {
+          reconstructedRegionFailed = true;
+          return null;
+        }
+        BitmapRegionDecoder opened =
+            Build.VERSION.SDK_INT >= 31
+                ? BitmapRegionDecoder.newInstance(new ByteArrayInputStream(jpeg))
+                : BitmapRegionDecoder.newInstance(jpeg, 0, jpeg.length, false);
+        boolean swapped = orientation >= 5 && orientation <= 8;
+        int expectedRawW = swapped ? srcH : srcW;
+        int expectedRawH = swapped ? srcW : srcH;
+        if (opened == null
+            || opened.getWidth() != expectedRawW
+            || opened.getHeight() != expectedRawH) {
+          if (opened != null) opened.recycle();
+          reconstructedRegionFailed = true;
+          return null;
+        }
+        reconstructedRegionDecoder = opened;
+        return opened;
+      } catch (Exception | OutOfMemoryError ignored) {
+        reconstructedRegionFailed = true;
+        return null;
+      }
+    }
+
+    /** Pre-warms the reconstructed JPEG region decoder for instant zoom-in panning. */
+    synchronized void warmDetail() {
+      if (handle == 0 || reconstructedRegionFailed || !reconstruct || wide || channel >= 0) return;
+      try {
+        ensureLoaded();
+        ensureReconstructedRegionDecoderLocked();
+      } catch (Exception | OutOfMemoryError ignored) {
+      }
+    }
+
     synchronized Bitmap detail(Rect area, int width, int height) throws IOException {
       requireOpen();
       ensureLoaded();
@@ -1203,6 +1587,27 @@ final class Images {
       int cw = right - left;
       int ch = bottom - top;
       float requestedScale = Math.min((float) width / cw, (float) height / ch);
+      BitmapRegionDecoder fastDecoder = ensureReconstructedRegionDecoderLocked();
+      if (fastDecoder != null) {
+        try {
+          Rect clamped = new Rect(left, top, right, bottom);
+          Rect rawArea = mapOrientedRectToRaw(clamped, srcW, srcH, orientation);
+          if (!rawArea.isEmpty()) {
+            int sample =
+                detailRegionSampleSize(rawArea.width(), rawArea.height(), requestedScale, 4096);
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            Bitmap raw = fastDecoder.decodeRegion(rawArea, opts);
+            if (raw != null) {
+              Bitmap oriented = orientation > 1 ? applyExifOrientation(raw, orientation) : raw;
+              stripGainmap(oriented);
+              return oriented;
+            }
+          }
+        } catch (Exception | OutOfMemoryError ignored) {
+          reconstructedRegionFailed = true;
+        }
+      }
       int[] out = fitDetailOutputSize(cw, ch, requestedScale, 4096);
       Bitmap b = Bitmap.createBitmap(out[0], out[1], config, true, color);
       Native.region(handle, left, top, cw, ch, out[0], out[1], b);
@@ -1348,6 +1753,10 @@ final class Images {
 
     @Override
     public synchronized void close() {
+      if (reconstructedRegionDecoder != null) {
+        reconstructedRegionDecoder.recycle();
+        reconstructedRegionDecoder = null;
+      }
       if (handle != 0) {
         Native.close(handle);
         handle = 0;

@@ -134,4 +134,40 @@ public class MediaInfoSheetTest {
     MediaInfoSheet.executeSafely(null, ran::incrementAndGet);
     assertEquals(1, ran.get());
   }
+
+  @Test
+  public void formatFileLocationResolvesMediaStoreAndFallbacks() {
+    assertEquals(
+        "/storage/emulated/0/DCIM/Camera/photo.jxl",
+        MediaInfoSheet.formatFileLocation(
+            "/storage/emulated/0/DCIM/Camera/photo.jxl",
+            "DCIM/Camera/",
+            "external_primary",
+            "external_primary/DCIM/Camera/",
+            "photo.jxl"));
+    assertEquals(
+        "/storage/emulated/0/DCIM/Camera/photo.jpg",
+        MediaInfoSheet.formatFileLocation(
+            null, "DCIM/Camera/", "external_primary", null, "photo.jpg"));
+    assertEquals(
+        "/storage/1234-5678/Pictures/photo.jpg",
+        MediaInfoSheet.formatFileLocation(null, "Pictures/", "1234-5678", null, "photo.jpg"));
+    assertEquals(
+        "/storage/emulated/0/pictures/Screenshot.jpg",
+        MediaInfoSheet.formatFileLocation(
+            null, null, null, "external_primary/pictures/", "Screenshot.jpg"));
+    assertEquals(
+        "/storage/emulated/0/root.jpg",
+        MediaInfoSheet.formatFileLocation(null, null, null, "external_primary/", "root.jpg"));
+    assertEquals(
+        "Opened files/sample.jxl",
+        MediaInfoSheet.formatFileLocation(
+            null,
+            null,
+            null,
+            "com.android.externalstorage.documents/Opened files/",
+            "sample.jxl"));
+    assertEquals(
+        "solo.png", MediaInfoSheet.formatFileLocation(null, null, null, "", "solo.png"));
+  }
 }

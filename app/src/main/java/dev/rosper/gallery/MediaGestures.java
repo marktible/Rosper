@@ -192,6 +192,26 @@ final class MediaGestures {
     return zooming;
   }
 
+  boolean isPinching() {
+    return pinchActive;
+  }
+
+  boolean isZoomingIn() {
+    return zooming && Float.isFinite(zoomTarget) && zoomTarget > ZOOM_OUT_BASE_EPS && zoomTarget > zoomStart;
+  }
+
+  float zoomTarget() {
+    return zoomTarget;
+  }
+
+  float zoomFocusX() {
+    return zoomFocusX;
+  }
+
+  float zoomFocusY() {
+    return zoomFocusY;
+  }
+
   static boolean isZoomingOutToBase(boolean zooming, float zoomTarget) {
     return zooming && Float.isFinite(zoomTarget) && zoomTarget <= ZOOM_OUT_BASE_EPS;
   }

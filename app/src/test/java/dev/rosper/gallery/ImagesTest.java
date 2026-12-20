@@ -141,4 +141,33 @@ public class ImagesTest {
         new int[] {0, 0, rawW, rawH},
         Images.mapOrientedRectToRaw(-50, -20, 500, 400, rawW, rawH, ExifInterface.ORIENTATION_NORMAL));
   }
+
+  @Test
+  public void extremeAspectCenterCropAndBlurryTileDetection() {
+    assertTrue(Images.isExtremeAspect(1272, 61826));
+    assertTrue(Images.isExtremeAspect(61826, 1272));
+    assertFalse(Images.isExtremeAspect(4000, 3000));
+    assertFalse(Images.isExtremeAspect(1600, 400)); // exactly 4:1 is not > 4:1
+    assertFalse(Images.isExtremeAspect(0, 100));
+
+    assertArrayEquals(
+        new int[] {0, 30277, 1272, 31549}, Images.extremeAspectCenterCropBounds(1272, 61826));
+    assertArrayEquals(
+        new int[] {30277, 0, 31549, 1272}, Images.extremeAspectCenterCropBounds(61826, 1272));
+    assertArrayEquals(new int[] {0, 0, 0, 0}, Images.extremeAspectCenterCropBounds(0, 100));
+
+    assertTrue(Images.isBlurryExtremeAspectTile(31, 1536, 384));
+    assertTrue(Images.isBlurryExtremeAspectTile(1536, 31, 384));
+    assertFalse(Images.isBlurryExtremeAspectTile(384, 384, 384));
+    assertFalse(Images.isBlurryExtremeAspectTile(64, 64, 384));
+    assertFalse(Images.isBlurryExtremeAspectTile(240, 1200, 384));
+
+    assertArrayEquals(
+        new int[] {1272, 61826}, Images.parseOverviewDims("abc-def_1272x61826.webp"));
+    assertArrayEquals(
+        new int[] {1272, 61826}, Images.parseOverviewDims("abc-def_1272x61826.dims"));
+    assertNull(Images.parseOverviewDims("abc-def.webp"));
+    assertNull(Images.parseOverviewDims("abc-def_1272x61826.txt"));
+    assertNull(Images.parseOverviewDims("abc-def_0x100.webp"));
+  }
 }

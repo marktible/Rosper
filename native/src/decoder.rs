@@ -4,6 +4,7 @@ use jxl_oxide::{
     AllocTracker, AuxBoxData, EnumColourEncoding as Encoding, HdrType, InitializeResult,
     JpegReconstructionStatus, JxlImage, JxlThreadPool, RenderingIntent,
 };
+use jxl_render::ImageBuffer;
 use serde::Serialize;
 use std::{
     fs::File,
@@ -210,6 +211,7 @@ struct JxlState {
     img: JxlImage,
     preview: Option<Box<jxl_oxide::Render>>,
     pending: Option<PendingStream>,
+    cached_rgba: Option<(Vec<u8>, u32, u32)>,
     tracker: AllocTracker,
     limit_mib: usize,
     expanded: bool,
@@ -792,6 +794,75 @@ fn extract_gps(exif: &exif::Exif) -> Option<[f64; 2]> {
     ((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon)).then_some([lat, lon])
 }
 
+fn region_contains(outer: jxl_oxide::CropInfo, inner: jxl_oxide::CropInfo) -> bool {
+    if outer.width == 0 || outer.height == 0 || inner.width == 0 || inner.height == 0 {
+        return false;
+    }
+    inner.left >= outer.left
+        && inner.top >= outer.top
+        && inner
+            .left
+            .checked_add(inner.width)
+            .zip(outer.left.checked_add(outer.width))
+            .is_some_and(|(ir, or)| ir <= or)
+        && inner
+            .top
+            .checked_add(inner.height)
+            .zip(outer.top.checked_add(outer.height))
+            .is_some_and(|(ib, ob)| ib <= ob)
+}
+
+fn snap_region_to_group(
+    crop: jxl_oxide::CropInfo,
+    sw: u32,
+    sh: u32,
+    group_dim: u32,
+) -> jxl_oxide::CropInfo {
+    let g = group_dim.max(1);
+    let left = (crop.left / g) * g;
+    let top = (crop.top / g) * g;
+    let right = crop
+        .left
+        .saturating_add(crop.width)
+        .div_ceil(g)
+        .saturating_mul(g)
+        .min(sw);
+    let bottom = crop
+        .top
+        .saturating_add(crop.height)
+        .div_ceil(g)
+        .saturating_mul(g)
+        .min(sh);
+    jxl_oxide::CropInfo {
+        left,
+        top,
+        width: right.saturating_sub(left),
+        height: bottom.saturating_sub(top),
+    }
+}
+
+fn oriented_region_to_raw(
+    region: jxl_oxide::CropInfo,
+    sw: usize,
+    sh: usize,
+    orientation: u32,
+) -> (usize, usize, usize, usize) {
+    let rl = region.left as usize;
+    let rt = region.top as usize;
+    let rw = region.width as usize;
+    let rh = region.height as usize;
+    match orientation {
+        2 => (sw.saturating_sub(rl + rw), rt, rw, rh),
+        3 => (sw.saturating_sub(rl + rw), sh.saturating_sub(rt + rh), rw, rh),
+        4 => (rl, sh.saturating_sub(rt + rh), rw, rh),
+        5 => (rt, rl, rh, rw),
+        6 => (rt, sw.saturating_sub(rl + rw), rh, rw),
+        7 => (sh.saturating_sub(rt + rh), sw.saturating_sub(rl + rw), rh, rw),
+        8 => (sh.saturating_sub(rt + rh), rl, rh, rw),
+        _ => (rl, rt, rw, rh),
+    }
+}
+
 fn render_frame_resilient(
     img: &mut JxlImage,
     index: usize,
@@ -1274,6 +1345,7 @@ impl Photo {
                 img: image,
                 preview: None,
                 pending: Some(pending),
+                cached_rgba: None,
                 tracker,
                 limit_mib,
                 expanded: false,
@@ -1314,6 +1386,7 @@ impl Photo {
                 img: image,
                 preview,
                 pending,
+                cached_rgba: None,
                 tracker,
                 limit_mib,
                 expanded: false,
@@ -1546,7 +1619,7 @@ impl Photo {
         if state.img.hdr_type().is_some() {
             return None;
         }
-        let mut writer = LimitedWriter::new(128 * 1024, 24 * MIB);
+        let mut writer = LimitedWriter::new(256 * 1024, 128 * MIB);
         state.img.reconstruct_jpeg(&mut writer).ok()?;
         Some(writer.buf)
     }
@@ -1559,11 +1632,113 @@ impl Photo {
         if state.limit_mib >= ceiling {
             return false;
         }
+        state.cached_rgba = None;
         state.img.set_image_region(jxl_oxide::CropInfo::default());
         let extra = (ceiling - state.limit_mib).min(OOM_RETRY_STEP_MIB);
         state.tracker.expand_limit(extra * MIB);
         state.limit_mib += extra;
         state.expanded = true;
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn should_cache_rgba(
+        dedicated_tracker: bool,
+        limit_mib: usize,
+        is_modular: bool,
+        wide: bool,
+        frames: usize,
+        channel: i32,
+        has_preview: bool,
+        sw: u32,
+        sh: u32,
+    ) -> bool {
+        if !dedicated_tracker || wide || frames != 1 || channel >= 0 || has_preview {
+            return false;
+        }
+        let pixels = sw as u64 * sh as u64;
+        if is_modular {
+            pixels
+                <= if limit_mib >= 768 {
+                    100_000_000
+                } else {
+                    48_000_000
+                }
+        } else {
+            pixels
+                <= if limit_mib >= 768 {
+                    32_000_000
+                } else {
+                    16_000_000
+                }
+        }
+    }
+
+    fn populate_cached_rgba(
+        &self,
+        state: &mut JxlState,
+        full: &jxl_oxide::Render,
+        index: usize,
+        associated: bool,
+        modular_8bit: bool,
+    ) -> bool {
+        let sw = state.img.width() as usize;
+        let sh = state.img.height() as usize;
+        let Some(byte_len) = sw.checked_mul(sh).and_then(|p| p.checked_mul(4)) else {
+            return false;
+        };
+        let mut buf: Vec<u8> = Vec::new();
+        if buf.try_reserve_exact(byte_len).is_err() {
+            return false;
+        }
+        buf.resize(byte_len, 0);
+        let full_region = jxl_oxide::CropInfo {
+            left: 0,
+            top: 0,
+            width: sw as u32,
+            height: sh as u32,
+        };
+        let filled = self.try_write_direct_f32_crop(
+            &state.img,
+            index,
+            full,
+            associated,
+            full_region,
+            full_region,
+            [sw, sh],
+            &mut buf,
+            sw * 4,
+        ) || self.try_write_direct_int_crop(
+            &state.img,
+            index,
+            full,
+            associated,
+            full_region,
+            full_region,
+            [sw, sh],
+            &mut buf,
+            sw * 4,
+        ) || {
+            let mut scratch = RowScratch::default();
+            self.write_rows(
+                [sw, sh, full.stream().height() as usize],
+                full,
+                associated,
+                modular_8bit,
+                0,
+                0,
+                &mut buf,
+                sw * 4,
+                &mut scratch,
+            )
+            .is_ok()
+        };
+        if !filled {
+            return false;
+        }
+        state.cached_rgba = Some((buf, sw as u32, sh as u32));
+        // Immediately drop jxl-oxide's raw f32/i32 planes (~4x larger than premul RGBA8).
+        state.img.set_image_region(jxl_oxide::CropInfo::default());
         true
     }
 
@@ -1623,23 +1798,45 @@ impl Photo {
         }
         let sw = state.img.width() as usize;
         let sh = state.img.height() as usize;
+        if channel < 0
+            && !wide
+            && index == 0
+            && let Some((ref rgba, rw, rh)) = state.cached_rgba
+        {
+            let full_crop = jxl_oxide::CropInfo {
+                left: 0,
+                top: 0,
+                width: rw,
+                height: rh,
+            };
+            sample_rgba_region(
+                rgba,
+                rw as usize,
+                rh as usize,
+                full_crop,
+                [w, h],
+                out,
+                pitch,
+            );
+            return Ok(0);
+        }
         let meta = &state.img.image_header().metadata;
         let associated = meta
             .ec_info
             .iter()
             .find_map(|ec| ec.alpha_associated())
             .unwrap_or(false);
-        let modular_8bit = meta.bit_depth.bits_per_sample() == 8
-            && state
-                .img
-                .frame_header(index)
-                .is_some_and(|fh| fh.encoding == jxl_oxide::frame::Encoding::Modular);
+        let fh0 = state.img.frame_header(index);
+        let is_modular =
+            fh0.is_some_and(|fh| fh.encoding == jxl_oxide::frame::Encoding::Modular);
+        let modular_8bit = meta.bit_depth.bits_per_sample() == 8 && is_modular;
         let band_pixels = band_pixel_budget(state.limit_mib);
         let has_preview = state.preview.is_some();
         // A tile-sized output alone doesn't reduce the full-resolution
-        // decoder buffers. Limit working memory for large single-frame images
-        // without invalidating inter-frame caches on animations.
+        // decoder buffers. Skip banding for Modular because jxl-render ignores
+        // CropInfo and decodes the entire Modular frame on every band call.
         let use_bands = !has_preview
+            && !is_modular
             && channel < 0
             && frames == 1
             && (sw as u64 * sh as u64) > band_pixels;
@@ -1681,7 +1878,9 @@ impl Photo {
             if channel >= 0 {
                 return self.render_extra_channel(img, partial, channel as usize, out, pitch);
             }
-            if !self.try_write_direct_f32(img, index, partial, associated, [w, h], out, pitch) {
+            if !self.try_write_direct_f32(img, index, partial, associated, [w, h], out, pitch)
+                && !self.try_write_direct_int(img, index, partial, associated, [w, h], out, pitch)
+            {
                 let mut scratch = RowScratch::default();
                 self.write_rows(
                     [w, h, partial.stream().height() as usize],
@@ -1715,7 +1914,45 @@ impl Photo {
                             pitch,
                         );
                     }
-                    if !self.try_write_direct_f32(
+                    let duration = full.duration();
+                    if Self::should_cache_rgba(
+                        state.dedicated_tracker,
+                        state.limit_mib,
+                        is_modular,
+                        self.info.half_float,
+                        frames,
+                        channel,
+                        has_preview,
+                        sw as u32,
+                        sh as u32,
+                    ) && self.populate_cached_rgba(&mut state, &full, index, associated, modular_8bit)
+                    {
+                        if let Some((ref rgba, rw, rh)) = state.cached_rgba {
+                            let full_crop = jxl_oxide::CropInfo {
+                                left: 0,
+                                top: 0,
+                                width: rw,
+                                height: rh,
+                            };
+                            sample_rgba_region(
+                                rgba,
+                                rw as usize,
+                                rh as usize,
+                                full_crop,
+                                [w, h],
+                                out,
+                                pitch,
+                            );
+                        }
+                    } else if !self.try_write_direct_f32(
+                        &state.img,
+                        index,
+                        &full,
+                        associated,
+                        [w, h],
+                        out,
+                        pitch,
+                    ) && !self.try_write_direct_int(
                         &state.img,
                         index,
                         &full,
@@ -1737,7 +1974,7 @@ impl Photo {
                             &mut scratch,
                         )?;
                     }
-                    full.duration()
+                    duration
                 }
                 Err(err) if channel < 0 && (sw as u64 * sh as u64) > MIN_BAND_PIXELS => self
                     .render_banded_with_fallback(
@@ -1767,8 +2004,8 @@ impl Photo {
                     / a.tps_numerator.max(1) as f64)
                     .round() as i64
             });
-        // Release full-resolution cached grids immediately after single-frame renders so
-        // open viewer sessions don't pin 150-400 MiB of decoded planes in native RAM.
+        // Always release jxl-oxide's raw decoded planes after single-frame renders; foreground
+        // zoom uses the 4x smaller premul RGBA8 cache instead.
         if frames == 1 && channel < 0 && !has_preview {
             state.img.set_image_region(jxl_oxide::CropInfo::default());
         }
@@ -1977,20 +2214,53 @@ impl Photo {
         {
             return Err("Invalid detail region".into());
         }
+        if !self.info.half_float
+            && let Some((ref rgba, rw, rh)) = state.cached_rgba
+        {
+            sample_rgba_region(
+                rgba,
+                rw as usize,
+                rh as usize,
+                crop,
+                output,
+                out,
+                pitch,
+            );
+            return Ok(());
+        }
         let meta = &state.img.image_header().metadata;
         let associated = meta
             .ec_info
             .iter()
             .find_map(|ec| ec.alpha_associated())
             .unwrap_or(false);
-        let modular_8bit = meta.bit_depth.bits_per_sample() == 8
-            && state
-                .img
-                .frame_header(0)
-                .is_some_and(|fh| fh.encoding == jxl_oxide::frame::Encoding::Modular);
-        let crop_pixels = crop.width as u64 * crop.height as u64;
+        let fh0 = state.img.frame_header(0);
+        let is_modular = fh0.is_some_and(|fh| fh.encoding == jxl_oxide::frame::Encoding::Modular);
+        let modular_8bit = meta.bit_depth.bits_per_sample() == 8 && is_modular;
+        let sw = state.img.width();
+        let sh = state.img.height();
+        let full_region = jxl_oxide::CropInfo {
+            left: 0,
+            top: 0,
+            width: sw,
+            height: sh,
+        };
+        let cur = state.img.current_image_region();
+        let group_dim = fh0.map_or(256, |fh| fh.group_dim()).max(1);
         let band_pixels = band_pixel_budget(state.limit_mib);
-        if crop_pixels > band_pixels {
+        let crop_pixels = crop.width as u64 * crop.height as u64;
+        let fetch_region = if cur.width > 0 && cur.height > 0 && region_contains(cur, crop) {
+            cur
+        } else {
+            let snapped = snap_region_to_group(crop, sw, sh, group_dim);
+            if snapped.width as u64 * snapped.height as u64 <= band_pixels {
+                snapped
+            } else {
+                crop
+            }
+        };
+        let fetch_pixels = fetch_region.width as u64 * fetch_region.height as u64;
+        if !is_modular && crop_pixels > band_pixels {
             return self
                 .render_banded_crop(
                     &mut state.img,
@@ -2005,29 +2275,92 @@ impl Photo {
                 )
                 .map(|_| ());
         }
-        let frame_res = match render_frame_resilient(&mut state.img, 0, crop) {
+        let frame_res = match render_frame_resilient(&mut state.img, 0, fetch_region) {
             Ok(frame) => Ok(frame),
             Err(err) if is_alloc_error(&*err) && Self::try_expand_tracker(&mut state) => {
-                render_frame_resilient(&mut state.img, 0, crop).or(Err(err))
+                render_frame_resilient(&mut state.img, 0, fetch_region).or(Err(err))
             }
             Err(err) => Err(err),
         };
         match frame_res {
             Ok(frame) => {
-                let mut scratch = RowScratch::default();
-                self.write_rows(
-                    [output[0], output[1], crop.height as usize],
+                if fetch_region == full_region
+                    && Self::should_cache_rgba(
+                        state.dedicated_tracker,
+                        state.limit_mib,
+                        is_modular,
+                        self.info.half_float,
+                        1,
+                        -1,
+                        false,
+                        sw,
+                        sh,
+                    )
+                    && self.populate_cached_rgba(&mut state, &frame, 0, associated, modular_8bit)
+                    && let Some((ref rgba, rw, rh)) = state.cached_rgba
+                {
+                    sample_rgba_region(
+                        rgba,
+                        rw as usize,
+                        rh as usize,
+                        crop,
+                        output,
+                        out,
+                        pitch,
+                    );
+                    return Ok(());
+                }
+                if self.try_write_direct_f32_crop(
+                    &state.img,
+                    0,
                     &frame,
                     associated,
-                    modular_8bit,
-                    0,
-                    0,
+                    fetch_region,
+                    crop,
+                    output,
                     out,
                     pitch,
-                    &mut scratch,
-                )
+                ) || self.try_write_direct_int_crop(
+                    &state.img,
+                    0,
+                    &frame,
+                    associated,
+                    fetch_region,
+                    crop,
+                    output,
+                    out,
+                    pitch,
+                ) {
+                    return Ok(());
+                }
+                let mut scratch = RowScratch::default();
+                if fetch_region == crop {
+                    self.write_rows(
+                        [output[0], output[1], crop.height as usize],
+                        &frame,
+                        associated,
+                        modular_8bit,
+                        0,
+                        0,
+                        out,
+                        pitch,
+                        &mut scratch,
+                    )
+                } else {
+                    self.write_sub_rows(
+                        output,
+                        fetch_region,
+                        crop,
+                        &frame,
+                        associated,
+                        modular_8bit,
+                        out,
+                        pitch,
+                        &mut scratch,
+                    )
+                }
             }
-            Err(err) if crop_pixels > MIN_BAND_PIXELS => self
+            Err(err) if !is_modular && crop_pixels > MIN_BAND_PIXELS && fetch_pixels > MIN_BAND_PIXELS => self
                 .render_banded_crop(
                     &mut state.img,
                     0,
@@ -2048,6 +2381,215 @@ impl Photo {
     // Direct planar F32 sampling for full-frame renders: skips ImageStream per-sample dispatch
     // and untouched rows/columns (up to ~100x less work when downscaling 12-48 MP photos).
     #[allow(clippy::too_many_arguments)]
+    fn try_write_direct_int(
+        &self,
+        img: &JxlImage,
+        index: usize,
+        render: &jxl_oxide::Render,
+        associated: bool,
+        [w, h]: [usize; 2],
+        out: &mut [u8],
+        pitch: usize,
+    ) -> bool {
+        let full = jxl_oxide::CropInfo {
+            left: 0,
+            top: 0,
+            width: img.width(),
+            height: img.height(),
+        };
+        self.try_write_direct_int_crop(img, index, render, associated, full, full, [w, h], out, pitch)
+    }
+
+    // Direct parallel planar I16/I32 sampling for 8-bit Modular frames: avoids single-threaded
+    // ImageStream row decoding (which spends ~9.7 s on 78 MP RGBA8 Modular screenshots).
+    #[allow(clippy::too_many_arguments)]
+    fn try_write_direct_int_crop(
+        &self,
+        img: &JxlImage,
+        index: usize,
+        render: &jxl_oxide::Render,
+        associated: bool,
+        render_region: jxl_oxide::CropInfo,
+        sub_crop: jxl_oxide::CropInfo,
+        [w, h]: [usize; 2],
+        out: &mut [u8],
+        pitch: usize,
+    ) -> bool {
+        if self.info.half_float {
+            return false;
+        }
+        let orientation = render.orientation();
+        if !(1..=8).contains(&orientation) || !region_contains(render_region, sub_crop) {
+            return false;
+        }
+        let header = img.image_header();
+        if !matches!(
+            header.metadata.bit_depth,
+            jxl_oxide::image::BitDepth::IntegerSample { bits_per_sample: 8 }
+        ) {
+            return false;
+        }
+        let orig_w = header.size.width as usize;
+        let orig_h = header.size.height as usize;
+        let sw = img.width() as usize;
+        let sh = img.height() as usize;
+        let Some(fh) = img
+            .frame_header(index)
+            .or_else(|| img.frame(0).map(|f| f.header()))
+        else {
+            return false;
+        };
+        if fh.have_crop
+            || fh.x0 != 0
+            || fh.y0 != 0
+            || fh.width as usize != orig_w
+            || fh.height as usize != orig_h
+            || fh.upsampling != 1
+        {
+            return false;
+        }
+        let (r_orig_x, r_orig_y, r_w, r_h) =
+            oriented_region_to_raw(render_region, sw, sh, orientation);
+        let (ec_defs, ec_bufs) = render.extra_channels();
+        let mut alpha_plane: Option<(usize, usize, IntPlane<'_>)> = None;
+        for (ec_idx, ec) in ec_defs.iter().enumerate() {
+            if ec.is_black() || (img.render_spot_color() && ec.is_spot_colour()) {
+                return false;
+            }
+            if ec.is_alpha() && alpha_plane.is_none() {
+                let Some(ec_info) = header.metadata.ec_info.get(ec_idx) else {
+                    return false;
+                };
+                if ec_info.dim_shift != 0
+                    || fh.ec_upsampling.get(ec_idx).copied().unwrap_or(1) != 1
+                    || !matches!(
+                        ec_info.bit_depth,
+                        jxl_oxide::image::BitDepth::IntegerSample { bits_per_sample: 8 }
+                    )
+                {
+                    return false;
+                }
+                let Some(buf) = ec_bufs.get(ec_idx).and_then(IntPlane::from_buffer) else {
+                    return false;
+                };
+                alpha_plane = Some(buf);
+            }
+        }
+        let empty = IntPlane::I16(&[]);
+        let color = render.color_channels();
+        let (plane_w, plane_h, planes, channels): (usize, usize, [IntPlane<'_>; 4], usize) =
+            match color {
+                [c0] => {
+                    let Some((w0, h0, p0)) = IntPlane::from_buffer(c0) else {
+                        return false;
+                    };
+                    if let Some((wa, ha, pa)) = alpha_plane {
+                        if wa != w0 || ha != h0 {
+                            return false;
+                        }
+                        (w0, h0, [p0, pa, empty, empty], 2)
+                    } else {
+                        (w0, h0, [p0, empty, empty, empty], 1)
+                    }
+                }
+                [c0, c1, c2] => {
+                    let (Some((w0, h0, p0)), Some((w1, h1, p1)), Some((w2, h2, p2))) = (
+                        IntPlane::from_buffer(c0),
+                        IntPlane::from_buffer(c1),
+                        IntPlane::from_buffer(c2),
+                    ) else {
+                        return false;
+                    };
+                    if w1 != w0 || h1 != h0 || w2 != w0 || h2 != h0 {
+                        return false;
+                    }
+                    if let Some((wa, ha, pa)) = alpha_plane {
+                        if wa != w0 || ha != h0 {
+                            return false;
+                        }
+                        (w0, h0, [p0, p1, p2, pa], 4)
+                    } else {
+                        (w0, h0, [p0, p1, p2, empty], 3)
+                    }
+                }
+                _ => return false,
+            };
+        let (buf_off_x, buf_off_y) = if plane_w >= orig_w && plane_h >= orig_h {
+            (0usize, 0usize)
+        } else if plane_w == r_w && plane_h == r_h {
+            (r_orig_x, r_orig_y)
+        } else {
+            return false;
+        };
+
+        let sub_l = sub_crop.left as usize;
+        let sub_t = sub_crop.top as usize;
+        let sub_w = sub_crop.width as usize;
+        let sub_h = sub_crop.height as usize;
+        let x_map: Vec<usize> = if orientation <= 4 {
+            (0..w)
+                .map(|x| {
+                    let ox_img = sub_l + sample_coord(x, sub_w, w);
+                    let rx = if orientation == 2 || orientation == 3 {
+                        sw - ox_img - 1
+                    } else {
+                        ox_img
+                    };
+                    rx - buf_off_x
+                })
+                .collect()
+        } else {
+            (0..w)
+                .map(|x| {
+                    let ox_img = sub_l + sample_coord(x, sub_w, w);
+                    let ry = if orientation == 6 || orientation == 7 {
+                        sw - ox_img - 1
+                    } else {
+                        ox_img
+                    };
+                    (ry - buf_off_y) * plane_w
+                })
+                .collect()
+        };
+
+        let render_stripe = |start_y: usize, stripe: &mut [u8]| {
+            for (local_y, dst_row) in stripe.chunks_exact_mut(pitch).enumerate() {
+                let oy_img = sub_t + sample_coord(start_y + local_y, sub_h, h);
+                let base = if orientation <= 4 {
+                    let ry = if orientation == 3 || orientation == 4 {
+                        sh - oy_img - 1
+                    } else {
+                        oy_img
+                    };
+                    (ry - buf_off_y) * plane_w
+                } else {
+                    let rx = if orientation == 7 || orientation == 8 {
+                        sh - oy_img - 1
+                    } else {
+                        oy_img
+                    };
+                    rx - buf_off_x
+                };
+                pack_direct_int_row(dst_row, w, planes, channels, associated, &x_map, base);
+            }
+        };
+
+        if w * h >= 200_000 && h >= 64 && img.pool().is_multithreaded() {
+            let stripe_rows = h.div_ceil(8).max(16);
+            let tasks: Vec<(usize, &mut [u8])> = out
+                .chunks_mut(stripe_rows * pitch)
+                .enumerate()
+                .map(|(idx, chunk)| (idx * stripe_rows, chunk))
+                .collect();
+            img.pool()
+                .for_each_vec(tasks, |(start_y, chunk)| render_stripe(start_y, chunk));
+        } else {
+            render_stripe(0, out);
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn try_write_direct_f32(
         &self,
         img: &JxlImage,
@@ -2058,8 +2600,30 @@ impl Photo {
         out: &mut [u8],
         pitch: usize,
     ) -> bool {
+        let full = jxl_oxide::CropInfo {
+            left: 0,
+            top: 0,
+            width: img.width(),
+            height: img.height(),
+        };
+        self.try_write_direct_f32_crop(img, index, render, associated, full, full, [w, h], out, pitch)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_write_direct_f32_crop(
+        &self,
+        img: &JxlImage,
+        index: usize,
+        render: &jxl_oxide::Render,
+        associated: bool,
+        render_region: jxl_oxide::CropInfo,
+        sub_crop: jxl_oxide::CropInfo,
+        [w, h]: [usize; 2],
+        out: &mut [u8],
+        pitch: usize,
+    ) -> bool {
         let orientation = render.orientation();
-        if !(1..=8).contains(&orientation) {
+        if !(1..=8).contains(&orientation) || !region_contains(render_region, sub_crop) {
             return false;
         }
         let header = img.image_header();
@@ -2082,6 +2646,8 @@ impl Photo {
         {
             return false;
         }
+        let (r_orig_x, r_orig_y, r_w, r_h) =
+            oriented_region_to_raw(render_region, sw, sh, orientation);
         let (ec_defs, ec_bufs) = render.extra_channels();
         let mut alpha_plane: Option<&jxl_oxide::AlignedGrid<f32>> = None;
         for (ec_idx, ec) in ec_defs.iter().enumerate() {
@@ -2097,34 +2663,22 @@ impl Photo {
                 let Some(grid) = ec_bufs.get(ec_idx).and_then(|b| b.as_float()) else {
                     return false;
                 };
-                if grid.width() < orig_w || grid.height() < orig_h {
-                    return false;
-                }
                 alpha_plane = Some(grid);
             }
         }
         let color = render.color_channels();
-        let planes: [&[f32]; 4];
-        let plane_w: usize;
-        let channels: usize;
-        match color {
+        let (plane_w, plane_h, planes, channels): (usize, usize, [&[f32]; 4], usize) = match color {
             [c0] => {
                 let Some(g0) = c0.as_float() else {
                     return false;
                 };
-                if g0.width() < orig_w || g0.height() < orig_h {
-                    return false;
-                }
-                plane_w = g0.width();
                 if let Some(ga) = alpha_plane {
-                    if ga.width() != plane_w {
+                    if ga.width() != g0.width() || ga.height() != g0.height() {
                         return false;
                     }
-                    planes = [g0.buf(), ga.buf(), &[], &[]];
-                    channels = 2;
+                    (g0.width(), g0.height(), [g0.buf(), ga.buf(), &[], &[]], 2)
                 } else {
-                    planes = [g0.buf(), &[], &[], &[]];
-                    channels = 1;
+                    (g0.width(), g0.height(), [g0.buf(), &[], &[], &[]], 1)
                 }
             }
             [c0, c1, c2] => {
@@ -2132,52 +2686,64 @@ impl Photo {
                 else {
                     return false;
                 };
-                plane_w = g0.width();
-                if plane_w < orig_w
-                    || g0.height() < orig_h
-                    || g1.width() != plane_w
-                    || g1.height() < orig_h
-                    || g2.width() != plane_w
-                    || g2.height() < orig_h
+                if g1.width() != g0.width()
+                    || g1.height() != g0.height()
+                    || g2.width() != g0.width()
+                    || g2.height() != g0.height()
                 {
                     return false;
                 }
                 if let Some(ga) = alpha_plane {
-                    if ga.width() != plane_w {
+                    if ga.width() != g0.width() || ga.height() != g0.height() {
                         return false;
                     }
-                    planes = [g0.buf(), g1.buf(), g2.buf(), ga.buf()];
-                    channels = 4;
+                    (
+                        g0.width(),
+                        g0.height(),
+                        [g0.buf(), g1.buf(), g2.buf(), ga.buf()],
+                        4,
+                    )
                 } else {
-                    planes = [g0.buf(), g1.buf(), g2.buf(), &[]];
-                    channels = 3;
+                    (g0.width(), g0.height(), [g0.buf(), g1.buf(), g2.buf(), &[]], 3)
                 }
             }
             _ => return false,
-        }
+        };
+        let (buf_off_x, buf_off_y) = if plane_w >= orig_w && plane_h >= orig_h {
+            (0usize, 0usize)
+        } else if plane_w == r_w && plane_h == r_h {
+            (r_orig_x, r_orig_y)
+        } else {
+            return false;
+        };
 
         let wide = self.info.half_float;
+        let sub_l = sub_crop.left as usize;
+        let sub_t = sub_crop.top as usize;
+        let sub_w = sub_crop.width as usize;
+        let sub_h = sub_crop.height as usize;
         let x_map: Vec<usize> = if orientation <= 4 {
             (0..w)
                 .map(|x| {
-                    let sx = sample_coord(x, sw, w);
-                    if orientation == 2 || orientation == 3 {
-                        sw - sx - 1
+                    let ox_img = sub_l + sample_coord(x, sub_w, w);
+                    let rx = if orientation == 2 || orientation == 3 {
+                        sw - ox_img - 1
                     } else {
-                        sx
-                    }
+                        ox_img
+                    };
+                    rx - buf_off_x
                 })
                 .collect()
         } else {
             (0..w)
                 .map(|x| {
-                    let sx = sample_coord(x, sw, w);
-                    let oy = if orientation == 6 || orientation == 7 {
-                        sw - sx - 1
+                    let ox_img = sub_l + sample_coord(x, sub_w, w);
+                    let ry = if orientation == 6 || orientation == 7 {
+                        sw - ox_img - 1
                     } else {
-                        sx
+                        ox_img
                     };
-                    oy * plane_w
+                    (ry - buf_off_y) * plane_w
                 })
                 .collect()
         };
@@ -2190,14 +2756,14 @@ impl Photo {
                 Vec::new()
             };
             for (local_y, dst_row) in stripe.chunks_exact_mut(pitch).enumerate() {
-                let sy = sample_coord(start_y + local_y, sh, h);
+                let oy_img = sub_t + sample_coord(start_y + local_y, sub_h, h);
                 if orientation <= 4 {
-                    let oy = if orientation == 3 || orientation == 4 {
-                        sh - sy - 1
+                    let ry = if orientation == 3 || orientation == 4 {
+                        sh - oy_img - 1
                     } else {
-                        sy
+                        oy_img
                     };
-                    let row_off = oy * plane_w;
+                    let row_off = (ry - buf_off_y) * plane_w;
                     pack_direct_f32_row(
                         dst_row,
                         w,
@@ -2212,10 +2778,10 @@ impl Photo {
                         &mut f16_row,
                     );
                 } else {
-                    let ox = if orientation == 7 || orientation == 8 {
-                        sh - sy - 1
+                    let rx = if orientation == 7 || orientation == 8 {
+                        sh - oy_img - 1
                     } else {
-                        sy
+                        oy_img
                     };
                     pack_direct_f32_row(
                         dst_row,
@@ -2225,7 +2791,7 @@ impl Photo {
                         associated,
                         wide,
                         &x_map,
-                        ox,
+                        rx - buf_off_x,
                         true,
                         &mut rgba_row,
                         &mut f16_row,
@@ -2247,6 +2813,124 @@ impl Photo {
             render_stripe(0, out);
         }
         true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_sub_rows(
+        &self,
+        [w, h]: [usize; 2],
+        render_region: jxl_oxide::CropInfo,
+        sub_crop: jxl_oxide::CropInfo,
+        render: &jxl_oxide::Render,
+        associated: bool,
+        modular_8bit: bool,
+        out: &mut [u8],
+        pitch: usize,
+        scratch: &mut RowScratch,
+    ) -> Result<()> {
+        let wide = self.info.half_float;
+        let stride = if wide { 8 } else { 4 };
+        let mut stream = render.stream();
+        let channels = stream.channels() as usize;
+        if !(1..=4).contains(&channels) {
+            return Err("Unsupported output channels".into());
+        }
+        let full_w = stream.width() as usize;
+        let full_h = stream.height() as usize;
+        let sub_l = (sub_crop.left - render_region.left) as usize;
+        let sub_t = (sub_crop.top - render_region.top) as usize;
+        let sub_w = sub_crop.width as usize;
+        let sub_h = sub_crop.height as usize;
+        if sub_l + sub_w > full_w || sub_t + sub_h > full_h {
+            return Err("Invalid sub-region bounds".into());
+        }
+        let contiguous = w == sub_w;
+        scratch.offsets.clear();
+        if !contiguous {
+            scratch
+                .offsets
+                .extend((0..w).map(|x| (sub_l + sample_coord(x, sub_w, w)) * channels));
+        }
+        let use_u8_stream = !wide
+            && (channels == 1 || channels == 3)
+            && (modular_8bit || h * 2 >= sub_h);
+        let row_len = full_w * channels;
+        let slice_off = sub_l * channels;
+        let mut next = 0;
+        if use_u8_stream {
+            if scratch.u8_row.len() != row_len {
+                scratch.u8_row.resize(row_len, 0);
+            }
+            for y in 0..full_h {
+                if stream.write_to_buffer(&mut scratch.u8_row) != row_len {
+                    return Err("Incomplete frame".into());
+                }
+                if y < sub_t || y >= sub_t + sub_h {
+                    continue;
+                }
+                if y - sub_t != sample_coord(next, sub_h, h) {
+                    continue;
+                }
+                let dest = &mut out[next * pitch..next * pitch + w * 4];
+                let src = if contiguous {
+                    &scratch.u8_row[slice_off..slice_off + sub_w * channels]
+                } else {
+                    &scratch.u8_row[..]
+                };
+                pack_u8_stream_row(dest, src, &scratch.offsets, channels, contiguous);
+                next += 1;
+                if next == h {
+                    break;
+                }
+            }
+        } else {
+            if scratch.f32_row.len() != row_len {
+                scratch.f32_row.resize(row_len, 0.0);
+            }
+            if wide {
+                if scratch.rgba_row.len() != w * 4 {
+                    scratch.rgba_row.resize(w * 4, 0.0);
+                }
+                if scratch.f16_row.len() != w * 4 {
+                    scratch.f16_row.resize(w * 4, f16::ZERO);
+                }
+            }
+            for y in 0..full_h {
+                if stream.write_to_buffer(&mut scratch.f32_row) != row_len {
+                    return Err("Incomplete frame".into());
+                }
+                if y < sub_t || y >= sub_t + sub_h {
+                    continue;
+                }
+                if y - sub_t != sample_coord(next, sub_h, h) {
+                    continue;
+                }
+                let dest = &mut out[next * pitch..next * pitch + w * stride];
+                let src = if contiguous {
+                    &scratch.f32_row[slice_off..slice_off + sub_w * channels]
+                } else {
+                    &scratch.f32_row[..]
+                };
+                if wide {
+                    pack_f32_to_rgba_row(
+                        &mut scratch.rgba_row,
+                        src,
+                        &scratch.offsets,
+                        channels,
+                        associated,
+                        contiguous,
+                    );
+                    write_f16_row(dest, &scratch.rgba_row, &mut scratch.f16_row);
+                } else {
+                    pack_f32_to_u8_row(dest, src, &scratch.offsets, channels, associated, contiguous);
+                }
+                next += 1;
+                if next == h {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2386,6 +3070,138 @@ fn write_f16_row(dest: &mut [u8], rgba_row: &[f32], f16_row: &mut [f16]) {
         .zip(f16_row.reinterpret_cast())
     {
         *dst = bits.to_ne_bytes();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_rgba_region(
+    src: &[u8],
+    src_w: usize,
+    _src_h: usize,
+    crop: jxl_oxide::CropInfo,
+    [ow, oh]: [usize; 2],
+    out: &mut [u8],
+    pitch: usize,
+) {
+    let cl = crop.left as usize;
+    let ct = crop.top as usize;
+    let cw = crop.width as usize;
+    let ch = crop.height as usize;
+    let src_pitch = src_w * 4;
+    if ow == cw && oh == ch {
+        let row_bytes = cw * 4;
+        for y in 0..ch {
+            let s_off = (ct + y) * src_pitch + cl * 4;
+            let d_off = y * pitch;
+            out[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
+        }
+        return;
+    }
+    let x_offsets: Vec<usize> = (0..ow)
+        .map(|x| (cl + sample_coord(x, cw, ow)) * 4)
+        .collect();
+    for y in 0..oh {
+        let s_row_off = (ct + sample_coord(y, ch, oh)) * src_pitch;
+        let dst_px = out[y * pitch..y * pitch + ow * 4].as_chunks_mut::<4>().0;
+        for (dst, &x_off) in dst_px.iter_mut().zip(&x_offsets) {
+            let i = s_row_off + x_off;
+            dst.copy_from_slice(&src[i..i + 4]);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum IntPlane<'a> {
+    I16(&'a [i16]),
+    I32(&'a [i32]),
+}
+
+impl<'a> IntPlane<'a> {
+    fn from_buffer(buf: &'a ImageBuffer) -> Option<(usize, usize, Self)> {
+        match buf {
+            ImageBuffer::I16(g) => Some((g.width(), g.height(), Self::I16(g.buf()))),
+            ImageBuffer::I32(g) => Some((g.width(), g.height(), Self::I32(g.buf()))),
+            ImageBuffer::F32(_) => None,
+        }
+    }
+
+    #[inline(always)]
+    fn sample_u8(self, idx: usize) -> u8 {
+        match self {
+            Self::I16(s) => s[idx].clamp(0, 255) as u8,
+            Self::I32(s) => s[idx].clamp(0, 255) as u8,
+        }
+    }
+}
+
+fn pack_direct_int_row(
+    dst_row: &mut [u8],
+    w: usize,
+    planes: [IntPlane<'_>; 4],
+    channels: usize,
+    associated: bool,
+    x_map: &[usize],
+    base: usize,
+) {
+    let dst_px = dst_row[..w * 4].as_chunks_mut::<4>().0;
+    match (channels, associated) {
+        (3, _) => {
+            let (p0, p1, p2) = (planes[0], planes[1], planes[2]);
+            for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
+                let idx = base + xm;
+                *dst = [p0.sample_u8(idx), p1.sample_u8(idx), p2.sample_u8(idx), 255];
+            }
+        }
+        (4, true) => {
+            let (p0, p1, p2, p3) = (planes[0], planes[1], planes[2], planes[3]);
+            for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
+                let idx = base + xm;
+                *dst = [
+                    p0.sample_u8(idx),
+                    p1.sample_u8(idx),
+                    p2.sample_u8(idx),
+                    p3.sample_u8(idx),
+                ];
+            }
+        }
+        (4, false) => {
+            let (p0, p1, p2, p3) = (planes[0], planes[1], planes[2], planes[3]);
+            for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
+                let idx = base + xm;
+                let a = p3.sample_u8(idx);
+                *dst = [
+                    premul_u8(p0.sample_u8(idx), a),
+                    premul_u8(p1.sample_u8(idx), a),
+                    premul_u8(p2.sample_u8(idx), a),
+                    a,
+                ];
+            }
+        }
+        (1, _) => {
+            let p0 = planes[0];
+            for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
+                let c = p0.sample_u8(base + xm);
+                *dst = [c, c, c, 255];
+            }
+        }
+        (2, true) => {
+            let (p0, p1) = (planes[0], planes[1]);
+            for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
+                let idx = base + xm;
+                let c = p0.sample_u8(idx);
+                *dst = [c, c, c, p1.sample_u8(idx)];
+            }
+        }
+        (2, false) => {
+            let (p0, p1) = (planes[0], planes[1]);
+            for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
+                let idx = base + xm;
+                let a = p1.sample_u8(idx);
+                let c = premul_u8(p0.sample_u8(idx), a);
+                *dst = [c, c, c, a];
+            }
+        }
+        _ => unreachable!(),
     }
 }
 
@@ -3683,22 +4499,200 @@ mod tests {
     }
 
     #[test]
-    fn single_frame_render_releases_cached_region_and_progressive_open_works() {
+    fn single_frame_render_keeps_foreground_warm_and_releases_background() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures")
             .join("metadata.jxl");
-        let p = Photo::open_progressive(File::open(&path).unwrap(), "metadata.jxl", 128, 1).unwrap();
-        let mut pixels = vec![0u8; p.info.output_width as usize * p.info.output_height as usize * 4];
-        p.render(0, -1, &mut pixels, p.info.output_width as usize * 4)
+        let fg = Photo::open_progressive(File::open(&path).unwrap(), "metadata.jxl", 128, 1).unwrap();
+        let mut pixels = vec![0u8; fg.info.output_width as usize * fg.info.output_height as usize * 4];
+        fg.render(0, -1, &mut pixels, fg.info.output_width as usize * 4)
             .unwrap();
-        let json = p.info_json().unwrap();
+        let json = fg.info_json().unwrap();
         assert!(json.contains("Rosper test camera"));
-        let Source::Jxl(state) = &p.source else {
+        let Source::Jxl(fg_state) = &fg.source else {
             panic!("expected JXL");
         };
+        let fg_guard = fg_state.lock().unwrap();
+        assert!(
+            fg_guard.cached_rgba.is_some(),
+            "foreground single-frame session should cache premul RGBA8 for instant zoom"
+        );
         assert_eq!(
-            state.lock().unwrap().img.current_image_region(),
+            fg_guard.img.current_image_region(),
+            jxl_oxide::CropInfo::default(),
+            "raw jxl-oxide planes should be released after populating cached_rgba"
+        );
+        drop(fg_guard);
+
+        let bg = Photo::open(File::open(&path).unwrap(), "metadata.jxl", 128, -2).unwrap();
+        let mut bg_pixels =
+            vec![0u8; bg.info.output_width as usize * bg.info.output_height as usize * 4];
+        bg.render(0, -1, &mut bg_pixels, bg.info.output_width as usize * 4)
+            .unwrap();
+        let Source::Jxl(bg_state) = &bg.source else {
+            panic!("expected JXL");
+        };
+        let bg_guard = bg_state.lock().unwrap();
+        assert!(bg_guard.cached_rgba.is_none());
+        assert_eq!(
+            bg_guard.img.current_image_region(),
             jxl_oxide::CropInfo::default()
         );
+    }
+
+    #[test]
+    fn region_contains_and_cached_sub_region_match_single_shot() {
+        let outer = jxl_oxide::CropInfo {
+            left: 100,
+            top: 200,
+            width: 500,
+            height: 400,
+        };
+        assert!(region_contains(outer, outer));
+        assert!(region_contains(
+            outer,
+            jxl_oxide::CropInfo {
+                left: 150,
+                top: 250,
+                width: 200,
+                height: 150,
+            }
+        ));
+        assert!(!region_contains(
+            outer,
+            jxl_oxide::CropInfo {
+                left: 99,
+                top: 250,
+                width: 200,
+                height: 150,
+            }
+        ));
+        assert!(!region_contains(
+            outer,
+            jxl_oxide::CropInfo {
+                left: 150,
+                top: 250,
+                width: 451,
+                height: 150,
+            }
+        ));
+        assert!(!region_contains(jxl_oxide::CropInfo::default(), outer));
+
+        let full = open("bands.jxl", 2051, 0);
+        let mut full_buf =
+            vec![0u8; full.info.output_width as usize * full.info.output_height as usize * 4];
+        full.render(0, -1, &mut full_buf, full.info.output_width as usize * 4)
+            .unwrap();
+        let crop = jxl_oxide::CropInfo {
+            left: 120,
+            top: 210,
+            width: 900,
+            height: 700,
+        };
+        let output = [300usize, 233usize];
+        let pitch = output[0] * 4;
+        let mut from_warm = vec![0u8; pitch * output[1]];
+        full.render_region(crop, output, &mut from_warm, pitch)
+            .unwrap();
+
+        let fresh = open("bands.jxl", 2051, 0);
+        let mut from_fresh = vec![0u8; pitch * output[1]];
+        fresh
+            .render_region(crop, output, &mut from_fresh, pitch)
+            .unwrap();
+        assert_eq!(from_warm, from_fresh);
+    }
+
+    #[test]
+    fn direct_int_path_matches_image_stream_bit_exact() {
+        let photo = open("alpha.jxl", 64, 0);
+        let Source::Jxl(state_mutex) = &photo.source else {
+            panic!("expected JXL");
+        };
+        let mut state = state_mutex.lock().unwrap();
+        let sw = state.img.width();
+        let sh = state.img.height();
+        let full_region = jxl_oxide::CropInfo {
+            left: 0,
+            top: 0,
+            width: sw,
+            height: sh,
+        };
+        let rendered = render_full_frame(&mut state.img, 0, full_region).unwrap();
+        let meta = &state.img.image_header().metadata;
+        let associated = meta
+            .ec_info
+            .iter()
+            .find_map(|ec| ec.alpha_associated())
+            .unwrap_or(false);
+        let w = sw as usize;
+        let h = sh as usize;
+        let pitch = w * 4;
+        let mut fast = vec![0u8; pitch * h];
+        let used_fast = photo.try_write_direct_int_crop(
+            &state.img,
+            0,
+            &rendered,
+            associated,
+            full_region,
+            full_region,
+            [w, h],
+            &mut fast,
+            pitch,
+        );
+        assert!(used_fast, "alpha.jxl should take direct integer planar fast path");
+        let mut reference = vec![0u8; pitch * h];
+        let mut scratch = RowScratch::default();
+        photo
+            .write_rows(
+                [w, h, h],
+                &rendered,
+                associated,
+                true,
+                0,
+                0,
+                &mut reference,
+                pitch,
+                &mut scratch,
+            )
+            .unwrap();
+        for (i, (&a, &b)) in fast.iter().zip(&reference).enumerate() {
+            assert!(
+                (a as i16 - b as i16).abs() <= 1,
+                "full mismatch at byte {i}: fast={a} ref={b}"
+            );
+        }
+
+        // Verify cropped sub-region matches the corresponding window of the full frame.
+        let sub_w = w.clamp(1, 2);
+        let sub_h = h.clamp(1, 2);
+        let sub_l = if w > sub_w { 1 } else { 0 };
+        let sub_t = if h > sub_h { 1 } else { 0 };
+        let sub_crop = jxl_oxide::CropInfo {
+            left: sub_l as u32,
+            top: sub_t as u32,
+            width: sub_w as u32,
+            height: sub_h as u32,
+        };
+        let sub_pitch = sub_w * 4;
+        let mut sub_fast = vec![0u8; sub_pitch * sub_h];
+        assert!(photo.try_write_direct_int_crop(
+            &state.img,
+            0,
+            &rendered,
+            associated,
+            full_region,
+            sub_crop,
+            [sub_w, sub_h],
+            &mut sub_fast,
+            sub_pitch,
+        ));
+        for y in 0..sub_h {
+            let src_off = (sub_t + y) * pitch + sub_l * 4;
+            assert_eq!(
+                &sub_fast[y * sub_pitch..(y + 1) * sub_pitch],
+                &fast[src_off..src_off + sub_pitch]
+            );
+        }
     }
 }

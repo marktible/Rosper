@@ -49,7 +49,11 @@ final class Viewer {
   private static final int MAX_DETAIL_EDGE = 4096;
   private static final int PREFERRED_DETAIL_EDGE = 3584;
   private static final long MAX_DETAIL_PIXELS = 6_000_000L;
+  private static final long MAX_DETAIL_PIXELS_NORMAL = 3_600_000L;
+  private static final long MAX_DETAIL_PIXELS_PINCH = 2_400_000L;
   private static final long DETAIL_THROTTLE_MS = 45L;
+  private static final long DETAIL_THROTTLE_PINCH_MS = 90L;
+  private static final long WARM_DETAIL_MIN_PIXELS = 8_000_000L;
 
   private static final class CachedEntry {
     final Bitmap bitmap;
@@ -108,7 +112,7 @@ final class Viewer {
   private int sourceWidth, sourceHeight;
   private volatile int detailRequest;
   private long lastDetailDispatchMs;
-  private boolean detailScheduled, detailInFlight, detailDirty;
+  private boolean detailScheduled, detailScheduledUrgent, detailInFlight, detailDirty, detailUrgent;
   private float lastViewportCenterX = 0.5f, lastViewportCenterY = 0.5f;
   private float viewportScrollDirX, viewportScrollDirY;
   private final Runnable loadDetail = this::loadDetail;
@@ -405,9 +409,22 @@ final class Viewer {
                 lastViewportCenterY = cy;
               }
               float scale = Math.min(1f, image.sourceScale());
-              if (!image.detailCovers(vis, scale)) {
+              boolean visCovered = image.detailCovers(vis, scale);
+              if (!visCovered) {
+                detailUrgent = true;
                 detailDirty = true;
                 scheduleDetailLoad();
+              } else if (sourceWidth > 0 && sourceHeight > 0) {
+                RectF ahead =
+                    computeLookaheadRect(
+                        vis, viewportScrollDirX, viewportScrollDirY, sourceWidth, sourceHeight);
+                if (!image.detailCovers(ahead, scale)) {
+                  detailUrgent = false;
+                  detailDirty = true;
+                  scheduleDetailLoad();
+                } else {
+                  detailDirty = false;
+                }
               } else {
                 detailDirty = false;
               }
@@ -419,6 +436,7 @@ final class Viewer {
             viewportScrollDirY = 0f;
             if (detailScheduled) {
               detailScheduled = false;
+              detailScheduledUrgent = false;
               main.removeCallbacks(loadDetail);
             }
             image.clearDetail();
@@ -1836,6 +1854,9 @@ final class Viewer {
           if (token == generation && probe) {
             probeMotionPhoto(item(), token, entry);
           }
+          if (token == generation && !item().video() && sourceWidth > 0 && sourceHeight > 0) {
+            warmDetailDecoder(item(), token, sourceWidth, sourceHeight);
+          }
           warmNeighbors();
         });
   }
@@ -2482,6 +2503,7 @@ final class Viewer {
     stage.animate().cancel();
     detailRequest++;
     detailScheduled = false;
+    detailScheduledUrgent = false;
     detailDirty = false;
     main.removeCallbacks(loadDetail);
     cancelPendingFrame();
@@ -2543,13 +2565,29 @@ final class Viewer {
     if (item == null) return null;
     CachedEntry entry = nearby.get(item);
     if (entry != null && entry.bitmap != null && !entry.bitmap.isRecycled()) return entry.bitmap;
+    if (!item.video()) {
+      Bitmap overview = a.images.cachedOverview(item);
+      if (overview != null && !overview.isRecycled()) return overview;
+    }
     Bitmap tile = a.images.cached(item, a.tileEdge());
-    if (tile != null && !tile.isRecycled()) return tile;
+    if (tile != null
+        && !tile.isRecycled()
+        && (item.video() || !a.images.isCroppedExtremeTile(item, tile))) {
+      return tile;
+    }
     if (burst != null) {
       Bitmap strip = burst.previewFor(item);
-      if (strip != null && !strip.isRecycled()) return strip;
+      if (strip != null
+          && !strip.isRecycled()
+          && (item.video() || !a.images.isCroppedExtremeTile(item, strip))) {
+        return strip;
+      }
       Bitmap small = a.images.cached(item, burst.thumbEdge());
-      if (small != null && !small.isRecycled()) return small;
+      if (small != null
+          && !small.isRecycled()
+          && (item.video() || !a.images.isCroppedExtremeTile(item, small))) {
+        return small;
+      }
     }
     return null;
   }
@@ -2649,6 +2687,38 @@ final class Viewer {
             () -> {
               if (closed || !isNearbyOrCurrent(candidate) || nearby.get(candidate) != null) return;
               try {
+                Bitmap cachedOv = a.images.cachedOverview(candidate);
+                int[] ovTrueDims = a.images.trueDimensions(candidate);
+                if (cachedOv != null
+                    && !cachedOv.isRecycled()
+                    && ovTrueDims != null
+                    && Images.isExtremeAspect(ovTrueDims[0], ovTrueDims[1])
+                    && !"image/gif".equalsIgnoreCase(candidate.mime())
+                    && !"image/webp".equalsIgnoreCase(candidate.mime())) {
+                  boolean hasGainmap = Build.VERSION.SDK_INT >= 34 && cachedOv.hasGainmap();
+                  CachedEntry entry =
+                      new CachedEntry(
+                          cachedOv,
+                          !candidate.jxl(),
+                          ovTrueDims[0],
+                          ovTrueDims[1],
+                          hasGainmap,
+                          null);
+                  synchronized (nearby) {
+                    CachedEntry prev = nearby.get(candidate);
+                    if (prev == null || (!prev.fullRes && entry.fullRes)) {
+                      nearby.put(candidate, entry);
+                    }
+                  }
+                  main.post(
+                      () -> {
+                        if (closed || closing) return;
+                        if (candidate.equals(leftItem) || candidate.equals(rightItem)) {
+                          swipe.refreshPreview();
+                        }
+                      });
+                  return;
+                }
                 Bitmap b = null;
                 boolean fullRes = false;
                 int srcW = 0, srcH = 0;
@@ -2669,6 +2739,9 @@ final class Viewer {
                           (dec, im, src) -> {
                             dims[0] = im.getSize().getWidth();
                             dims[1] = im.getSize().getHeight();
+                            if (Images.isExtremeAspect(dims[0], dims[1])) {
+                              dec.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                            }
                             Images.scaleForViewer(dec, im.getSize(), viewportWidth, viewportHeight);
                           });
                   if (decoded instanceof BitmapDrawable bd) {
@@ -2676,6 +2749,9 @@ final class Viewer {
                     srcW = dims[0];
                     srcH = dims[1];
                     fullRes = true;
+                    if (Images.isExtremeAspect(srcW, srcH)) {
+                      a.images.cacheOverview(candidate, b, srcW, srcH);
+                    }
                   }
                 }
                 if (!closed && b != null && b.getAllocationByteCount() <= maxNearbyEntryBytes()) {
@@ -2759,9 +2835,20 @@ final class Viewer {
     }
     transitionTile = tile;
     Bitmap bitmap = source.getBitmap();
+    Bitmap overview = item().video() ? null : a.images.cachedOverview(item());
+    int[] trueDims = item().video() ? null : a.images.trueDimensions(item());
+    boolean croppedSquare =
+        !item().video() && overview == null && a.images.isCroppedExtremeTile(item(), bitmap);
     if (!item().video() || pendingVideoPlay) {
       if (image.getParent() != stage) stage.addView(image, -1, -1);
-      image.display(new BitmapDrawable(a.getResources(), bitmap), true);
+      if (trueDims != null) {
+        image.sourceSize(trueDims[0], trueDims[1]);
+      }
+      if (overview != null) {
+        image.display(new BitmapDrawable(a.getResources(), overview), true);
+      } else if (!croppedSquare) {
+        image.display(new BitmapDrawable(a.getResources(), bitmap), true);
+      }
     } else if (video != null) {
       showVideoPoster(bitmap);
     }
@@ -2796,6 +2883,11 @@ final class Viewer {
               }
             });
     transition = active;
+    if (overview != null) {
+      active.setTargetBitmap(overview);
+    } else if (croppedSquare) {
+      active.setFadeOutCroppedTile(true);
+    }
     active.onStartClosing =
         () -> {
           beginPassThrough();
@@ -2923,6 +3015,7 @@ final class Viewer {
     }
     detailRequest++;
     detailScheduled = false;
+    detailScheduledUrgent = false;
     detailDirty = false;
     main.removeCallbacks(loadDetail);
     cancelChromeAnim(true);
@@ -2972,11 +3065,16 @@ final class Viewer {
                     && !tb.getBitmap().isRecycled()
                 ? tb.getBitmap()
                 : null;
+        boolean crossFadeCroppedClose =
+            fastBitmap != null
+                && tileThumb != null
+                && a.images.isCroppedExtremeTile(item(), tileThumb);
         closeMedia(
             tile,
             image,
             bounds,
-            fastBitmap != null ? fastBitmap : tileThumb,
+            crossFadeCroppedClose ? tileThumb : (fastBitmap != null ? fastBitmap : tileThumb),
+            crossFadeCroppedClose ? fastBitmap : null,
             fastBitmap != null,
             duration,
             background,
@@ -3134,6 +3232,7 @@ final class Viewer {
         still,
         bounds,
         thumbnail,
+        null,
         false,
         duration,
         background,
@@ -3153,6 +3252,7 @@ final class Viewer {
       View media,
       RectF bounds,
       Bitmap thumbnail,
+      Bitmap targetBitmap,
       boolean bitmapOnly,
       int duration,
       float background,
@@ -3178,6 +3278,7 @@ final class Viewer {
                 transition = null;
                 finished.run();
               });
+      if (targetBitmap != null) transition.setTargetBitmap(targetBitmap);
       if (bitmapOnly) {
         transition.startFromBitmap(media, bounds, background, chrome, velocityX, velocityY);
       } else {
@@ -3246,14 +3347,78 @@ final class Viewer {
     exit.start();
   }
 
+  static float[] computeLookaheadViewport(
+      float visLeft,
+      float visTop,
+      float visRight,
+      float visBottom,
+      float scrollDirX,
+      float scrollDirY,
+      int sw,
+      int sh) {
+    float vw = Math.max(1e-4f, visRight - visLeft);
+    float vh = Math.max(1e-4f, visBottom - visTop);
+    boolean extremeTall = sh > 0 && sw > 0 && sh >= sw * 3;
+    boolean extremeWide = sw > 0 && sh > 0 && sw >= sh * 3;
+    float l = visLeft, t = visTop, r = visRight, b = visBottom;
+    if (Math.abs(scrollDirY) > 1e-4f) {
+      float aheadY = extremeTall ? vh * 1.75f : vh;
+      if (scrollDirY > 0f) b = Math.min(1f, visBottom + aheadY);
+      else t = Math.max(0f, visTop - aheadY);
+    } else if (extremeTall) {
+      t = Math.max(0f, visTop - vh * 0.45f);
+      b = Math.min(1f, visBottom + vh * 0.45f);
+    }
+    if (Math.abs(scrollDirX) > 1e-4f) {
+      float aheadX = extremeWide ? vw * 1.75f : vw;
+      if (scrollDirX > 0f) r = Math.min(1f, visRight + aheadX);
+      else l = Math.max(0f, visLeft - aheadX);
+    } else if (extremeWide) {
+      l = Math.max(0f, visLeft - vw * 0.45f);
+      r = Math.min(1f, visRight + vw * 0.45f);
+    }
+    return new float[] {l, t, r, b};
+  }
+
+  private static RectF computeLookaheadRect(
+      RectF vis, float scrollDirX, float scrollDirY, int sw, int sh) {
+    float[] r =
+        computeLookaheadViewport(
+            vis.left, vis.top, vis.right, vis.bottom, scrollDirX, scrollDirY, sw, sh);
+    return new RectF(r[0], r[1], r[2], r[3]);
+  }
+
   private void scheduleDetailLoad() {
     if (closed || closing || !image.isZoomed() || image.isZoomingOutToBase()) return;
-    if (detailInFlight || detailScheduled) return;
+    if (detailInFlight) return;
+    boolean urgent = detailUrgent || image.isZoomingIn();
+    if (detailScheduled) {
+      if (urgent && !detailScheduledUrgent) {
+        main.removeCallbacks(loadDetail);
+        detailScheduled = false;
+        detailScheduledUrgent = false;
+      } else {
+        return;
+      }
+    }
+    if (urgent) {
+      detailScheduled = true;
+      detailScheduledUrgent = true;
+      main.post(loadDetail);
+      return;
+    }
+    if (!image.isPinching()) {
+      detailScheduled = true;
+      detailScheduledUrgent = false;
+      main.post(loadDetail);
+      return;
+    }
     long elapsed = SystemClock.uptimeMillis() - lastDetailDispatchMs;
-    long delay = lastDetailDispatchMs == 0L || elapsed >= DETAIL_THROTTLE_MS
+    long delay = lastDetailDispatchMs == 0L || elapsed >= DETAIL_THROTTLE_PINCH_MS
         ? 16L
-        : Math.max(16L, DETAIL_THROTTLE_MS - elapsed);
+        : Math.max(16L, DETAIL_THROTTLE_PINCH_MS - elapsed);
     detailScheduled = true;
+    detailScheduledUrgent = false;
     main.postDelayed(loadDetail, delay);
   }
 
@@ -3279,6 +3444,21 @@ final class Viewer {
       float scale,
       float scrollDirX,
       float scrollDirY) {
+    return computeDetailRegionBounds(
+        visLeft, visTop, visRight, visBottom, sw, sh, scale, scrollDirX, scrollDirY, false);
+  }
+
+  static int[] computeDetailRegionBounds(
+      float visLeft,
+      float visTop,
+      float visRight,
+      float visBottom,
+      int sw,
+      int sh,
+      float scale,
+      float scrollDirX,
+      float scrollDirY,
+      boolean interactivePinch) {
     if (sw <= 0 || sh <= 0) return new int[] {0, 0, 0, 0};
     int visL = Math.max(0, (int) Math.floor(visLeft * sw));
     int visT = Math.max(0, (int) Math.floor(visTop * sh));
@@ -3289,12 +3469,16 @@ final class Viewer {
     int visH = visB - visT;
     int sample = detailSampleSize(visW, visH, scale, MAX_DETAIL_EDGE);
     long maxSrcEdge = (long) MAX_DETAIL_EDGE * sample;
-    long maxSrcPixels = MAX_DETAIL_PIXELS * sample * sample;
 
     boolean extremeTall = sh >= sw * 3;
     boolean extremeWide = sw >= sh * 3;
-    float extraFracX = extremeWide ? 0.85f : 0.36f;
-    float extraFracY = extremeTall ? 0.85f : 0.36f;
+    long pixelCap =
+        interactivePinch
+            ? MAX_DETAIL_PIXELS_PINCH
+            : (extremeTall || extremeWide) ? MAX_DETAIL_PIXELS : MAX_DETAIL_PIXELS_NORMAL;
+    long maxSrcPixels = pixelCap * sample * sample;
+    float extraFracX = interactivePinch ? 0.10f : (extremeWide ? 0.85f : 0.22f);
+    float extraFracY = interactivePinch ? 0.10f : (extremeTall ? 0.85f : 0.22f);
 
     int targetW = (int) Math.min(sw, Math.min(maxSrcEdge, Math.round(visW * (1f + extraFracX))));
     int targetH = (int) Math.min(sh, Math.min(maxSrcEdge, Math.round(visH * (1f + extraFracY))));
@@ -3342,7 +3526,13 @@ final class Viewer {
   }
 
   static Rect computeDetailRegion(
-      RectF visibleNormalized, int sw, int sh, float scale, float scrollDirX, float scrollDirY) {
+      RectF visibleNormalized,
+      int sw,
+      int sh,
+      float scale,
+      float scrollDirX,
+      float scrollDirY,
+      boolean interactivePinch) {
     if (visibleNormalized == null) return new Rect();
     int[] r =
         computeDetailRegionBounds(
@@ -3354,7 +3544,8 @@ final class Viewer {
             sh,
             scale,
             scrollDirX,
-            scrollDirY);
+            scrollDirY,
+            interactivePinch);
     return new Rect(r[0], r[1], r[2], r[3]);
   }
 
@@ -3420,6 +3611,7 @@ final class Viewer {
 
   private void loadDetail() {
     detailScheduled = false;
+    detailScheduledUrgent = false;
     if (closed || closing || detailInFlight || !image.isZoomed() || image.isZoomingOutToBase()) {
       return;
     }
@@ -3448,25 +3640,83 @@ final class Viewer {
       detailDirty = false;
       return;
     }
+    boolean forTargetZoom = false;
+    boolean pinching = image.isPinching();
     float scale = Math.min(1f, image.sourceScale());
-    if (scale <= (float) drawable.getIntrinsicWidth() / sw * 1.04f
-        || image.detailCovers(normalized, scale)) {
+    if (image.isZoomingIn()) {
+      RectF targetVis = new RectF();
+      float[] targetScaleArr = new float[1];
+      if (image.targetDetailViewport(targetVis, targetScaleArr)) {
+        normalized = targetVis;
+        scale = Math.min(1f, targetScaleArr[0]);
+        forTargetZoom = true;
+      }
+    }
+    if (scale <= (float) drawable.getIntrinsicWidth() / sw * 1.04f) {
       detailDirty = false;
       return;
     }
-    Rect area = computeDetailRegion(normalized, sw, sh, scale, viewportScrollDirX, viewportScrollDirY);
+    boolean visibleFirst = forTargetZoom || !image.detailCovers(normalized, scale);
+    if (!visibleFirst) {
+      // Visible screen is already sharp — proactively fetch the next uncovered strip ahead.
+      float vw = Math.max(1e-4f, normalized.width());
+      float vh = Math.max(1e-4f, normalized.height());
+      RectF probe = null;
+      if (sh >= sw * 3) {
+        float dirY = Math.abs(viewportScrollDirY) > 1e-4f ? Math.signum(viewportScrollDirY) : 1f;
+        for (float step : new float[] {0.85f * dirY, 1.70f * dirY, -0.85f * dirY}) {
+          float nt = Math.max(0f, Math.min(1f - vh, normalized.top + step * vh));
+          RectF cand = new RectF(normalized.left, nt, normalized.right, nt + vh);
+          if (!cand.equals(normalized) && !image.detailCovers(cand, scale)) {
+            probe = cand;
+            break;
+          }
+        }
+      } else if (sw >= sh * 3) {
+        float dirX = Math.abs(viewportScrollDirX) > 1e-4f ? Math.signum(viewportScrollDirX) : 1f;
+        for (float step : new float[] {0.85f * dirX, 1.70f * dirX, -0.85f * dirX}) {
+          float nl = Math.max(0f, Math.min(1f - vw, normalized.left + step * vw));
+          RectF cand = new RectF(nl, normalized.top, nl + vw, normalized.bottom);
+          if (!cand.equals(normalized) && !image.detailCovers(cand, scale)) {
+            probe = cand;
+            break;
+          }
+        }
+      }
+      if (probe == null) {
+        detailDirty = false;
+        return;
+      }
+      normalized = probe;
+    }
+    boolean tightMargin = visibleFirst || (pinching && !forTargetZoom);
+    Rect area =
+        computeDetailRegion(
+            normalized,
+            sw,
+            sh,
+            scale,
+            viewportScrollDirX,
+            viewportScrollDirY,
+            tightMargin);
     if (area.isEmpty()) {
       detailDirty = false;
       return;
     }
+    final float reqScale = scale;
+    final boolean finalForTargetZoom = forTargetZoom;
     int desiredSample =
-        Math.max(1, Integer.highestOneBit(Math.max(1, (int) (1f / Math.max(1e-4f, scale)))));
-    int sample = detailSampleSize(area.width(), area.height(), scale, MAX_DETAIL_EDGE);
+        Math.max(1, Integer.highestOneBit(Math.max(1, (int) (1f / Math.max(1e-4f, reqScale)))));
+    int sample = detailSampleSize(area.width(), area.height(), reqScale, MAX_DETAIL_EDGE);
     boolean capped = sample > desiredSample;
-    int w = Math.max(1, Math.min(MAX_DETAIL_EDGE, Math.round(area.width() * scale)));
-    int h = Math.max(1, Math.min(MAX_DETAIL_EDGE, Math.round(area.height() * scale)));
+    int w = Math.max(1, Math.min(MAX_DETAIL_EDGE, Math.round(area.width() * reqScale)));
+    int h = Math.max(1, Math.min(MAX_DETAIL_EDGE, Math.round(area.height() * reqScale)));
     int task = detailRequest, token = generation;
-    boolean allowRegionDecoder = !selected.jxl() && active == null && !currentHasGainmap;
+    boolean allowRegionDecoder = !selected.jxl() && active == null;
+    Bitmap baseBitmap =
+        !selected.jxl() && currentHasGainmap && drawable instanceof BitmapDrawable bd
+            ? bd.getBitmap()
+            : null;
     boolean jxlOpaque =
         selected.jxl()
             && (info == null
@@ -3511,7 +3761,7 @@ final class Viewer {
                 if (b == null) {
                   float fallbackScale =
                       Math.min(
-                          scale,
+                          reqScale,
                           Math.min(
                               (float) MAX_DETAIL_EDGE / Math.max(1, area.width()),
                               (float) MAX_DETAIL_EDGE / Math.max(1, area.height())));
@@ -3533,15 +3783,24 @@ final class Viewer {
                 }
               }
               if (b != null && !closed && task == detailRequest && token == generation) {
-                Images.applyHdrCap(b, a.settings.hdrMode(), a.settings.hdrHeadroomCap());
-                opaque = selected.jxl() ? jxlOpaque : !b.hasAlpha();
-                b.prepareToDraw();
                 drawn =
                     new RectF(
                         (float) area.left / sw,
                         (float) area.top / sh,
                         (float) area.right / sw,
                         (float) area.bottom / sh);
+                if (!selected.jxl()
+                    && currentHasGainmap
+                    && Build.VERSION.SDK_INT >= 34
+                    && !b.hasGainmap()
+                    && baseBitmap != null
+                    && !baseBitmap.isRecycled()
+                    && baseBitmap.hasGainmap()) {
+                  attachCroppedGainmap(b, baseBitmap.getGainmap(), drawn);
+                }
+                Images.applyHdrCap(b, a.settings.hdrMode(), a.settings.hdrHeadroomCap());
+                opaque = selected.jxl() ? jxlOpaque : !b.hasAlpha();
+                b.prepareToDraw();
                 readyDetail = b;
               }
             }
@@ -3569,23 +3828,42 @@ final class Viewer {
                       && !image.isZoomingOutToBase()) {
                     float curScale = Math.min(1f, image.sourceScale());
                     float ratio =
-                        Math.max(scale, curScale) / Math.max(1e-4f, Math.min(scale, curScale));
+                        Math.max(reqScale, curScale)
+                            / Math.max(1e-4f, Math.min(reqScale, curScale));
                     RectF curVis = image.viewport();
                     boolean nearViewport =
                         curVis != null
-                            && finalDrawn.right >= curVis.left - curVis.width() * 0.5f
-                            && finalDrawn.left <= curVis.right + curVis.width() * 0.5f
-                            && finalDrawn.bottom >= curVis.top - curVis.height() * 0.5f
-                            && finalDrawn.top <= curVis.bottom + curVis.height() * 0.5f;
-                    if (ratio <= 1.8f && nearViewport) {
-                      image.detail(finalDetail, finalDrawn, finalOpaque, scale, capped);
+                            && finalDrawn.right >= curVis.left - curVis.width() * 2.5f
+                            && finalDrawn.left <= curVis.right + curVis.width() * 2.5f
+                            && finalDrawn.bottom >= curVis.top - curVis.height() * 2.5f
+                            && finalDrawn.top <= curVis.bottom + curVis.height() * 2.5f;
+                    if ((finalForTargetZoom && image.isZoomingIn())
+                        || (ratio <= 1.8f && nearViewport)) {
+                      image.detail(finalDetail, finalDrawn, finalOpaque, reqScale, capped);
                     }
                   }
-                  if (detailDirty && image.isZoomed() && !image.isZoomingOutToBase()) {
+                  if (image.isZoomed() && !image.isZoomingOutToBase()) {
                     RectF curVis = image.viewport();
                     float curScale = Math.min(1f, image.sourceScale());
                     if (curVis != null && !image.detailCovers(curVis, curScale)) {
+                      detailUrgent = true;
+                      detailDirty = true;
                       scheduleDetailLoad();
+                    } else if (curVis != null && sourceWidth > 0 && sourceHeight > 0) {
+                      RectF ahead =
+                          computeLookaheadRect(
+                              curVis,
+                              viewportScrollDirX,
+                              viewportScrollDirY,
+                              sourceWidth,
+                              sourceHeight);
+                      if (!image.detailCovers(ahead, curScale)) {
+                        detailUrgent = false;
+                        detailDirty = true;
+                        scheduleDetailLoad();
+                      } else {
+                        detailDirty = false;
+                      }
                     } else {
                       detailDirty = false;
                     }
@@ -3607,52 +3885,144 @@ final class Viewer {
     }
   }
 
+  @androidx.annotation.RequiresApi(34)
+  private static void attachCroppedGainmap(Bitmap target, Gainmap base, RectF normalized) {
+    try {
+      Bitmap contents = base.getGainmapContents();
+      if (contents == null || contents.isRecycled()) return;
+      int cw = contents.getWidth(), ch = contents.getHeight();
+      if (cw <= 0 || ch <= 0) return;
+      int l = Math.max(0, Math.min(cw - 1, (int) Math.floor(normalized.left * cw)));
+      int t = Math.max(0, Math.min(ch - 1, (int) Math.floor(normalized.top * ch)));
+      int r = Math.max(l + 1, Math.min(cw, (int) Math.ceil(normalized.right * cw)));
+      int b = Math.max(t + 1, Math.min(ch, (int) Math.ceil(normalized.bottom * ch)));
+      Bitmap cropped = Bitmap.createBitmap(contents, l, t, r - l, b - t);
+      Gainmap gm = new Gainmap(cropped);
+      float[] min = base.getRatioMin();
+      float[] max = base.getRatioMax();
+      float[] gamma = base.getGamma();
+      float[] epsSdr = base.getEpsilonSdr();
+      float[] epsHdr = base.getEpsilonHdr();
+      gm.setRatioMin(min[0], min[1], min[2]);
+      gm.setRatioMax(max[0], max[1], max[2]);
+      gm.setGamma(gamma[0], gamma[1], gamma[2]);
+      gm.setEpsilonSdr(epsSdr[0], epsSdr[1], epsSdr[2]);
+      gm.setEpsilonHdr(epsHdr[0], epsHdr[1], epsHdr[2]);
+      gm.setMinDisplayRatioForHdrTransition(base.getMinDisplayRatioForHdrTransition());
+      gm.setDisplayRatioForFullHdr(base.getDisplayRatioForFullHdr());
+      target.setGainmap(gm);
+    } catch (Exception | OutOfMemoryError ignored) {
+    }
+  }
+
+  private boolean ensureRegionDecoderLocked(Uri uri, int sw, int sh) {
+    if (closed) return false;
+    if (!uri.equals(regionDecoderUri)) {
+      if (regionDecoder != null) {
+        regionDecoder.recycle();
+        regionDecoder = null;
+      }
+      regionDecoderUri = uri;
+      regionDecoderOrientation = ExifInterface.ORIENTATION_NORMAL;
+      regionDecoderUnsupported = false;
+    }
+    if (regionDecoderUnsupported) return false;
+    if (regionDecoder != null && !regionDecoder.isRecycled()) return true;
+    try {
+      int orientation = ExifInterface.ORIENTATION_NORMAL;
+      try (InputStream in = a.getContentResolver().openInputStream(uri)) {
+        if (in != null) {
+          orientation =
+              new ExifInterface(in)
+                  .getAttributeInt(
+                      ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
+        }
+      } catch (IOException | RuntimeException ignored) {
+      }
+      BitmapRegionDecoder opened = openRegionDecoder(uri);
+      int expectedRawW = isExifTransposed(orientation) ? sh : sw;
+      int expectedRawH = isExifTransposed(orientation) ? sw : sh;
+      if (opened == null
+          || opened.getWidth() != expectedRawW
+          || opened.getHeight() != expectedRawH) {
+        if (opened != null) opened.recycle();
+        regionDecoderUnsupported = true;
+        return false;
+      }
+      regionDecoder = opened;
+      regionDecoderOrientation = orientation;
+      return true;
+    } catch (IOException | RuntimeException | OutOfMemoryError e) {
+      regionDecoderUnsupported = true;
+      return false;
+    }
+  }
+
+  private void warmDetailDecoder(Library.Item target, int token, int sw, int sh) {
+    if (closed
+        || closing
+        || opening
+        || target == null
+        || target.video()
+        || (long) sw * sh < WARM_DETAIL_MIN_PIXELS
+        || detailExecutor.isShutdown()) {
+      return;
+    }
+    var active = session;
+    int lazyDisplay = currentDisplayMode(a.settings.hdrMode());
+    var metrics = a.getResources().getDisplayMetrics();
+    int lazyEdge =
+        Math.min(
+            4096,
+            Math.round(
+                1.35f
+                    * Math.max(
+                        swipe.getWidth() > 0 ? swipe.getWidth() : metrics.widthPixels,
+                        swipe.getHeight() > 0 ? swipe.getHeight() : metrics.heightPixels)));
+    detailExecutor.execute(
+        () -> {
+          if (closed || closing || token != generation) return;
+          if (!target.jxl()) {
+            synchronized (regionLock) {
+              ensureRegionDecoderLocked(target.uri(), sw, sh);
+            }
+            return;
+          }
+          if (active != null) {
+            active.warmDetail();
+            return;
+          }
+          Images.Session opened = null;
+          try {
+            opened = new Images.Session(a, target, lazyEdge, lazyDisplay);
+            if (closed || closing || token != generation) {
+              opened.close();
+              return;
+            }
+            opened.warmDetail();
+            Images.Session ready = opened;
+            opened = null;
+            main.post(
+                () -> {
+                  if (!closed && !closing && token == generation && session == null) {
+                    session = ready;
+                  } else {
+                    closeSessionAsync(ready);
+                  }
+                });
+          } catch (Exception | OutOfMemoryError ignored) {
+            if (opened != null) opened.close();
+          }
+        });
+  }
+
   private Bitmap decodeRegionFast(Uri uri, Rect area, int sample, int sw, int sh) {
     synchronized (regionLock) {
-      if (closed) return null;
-      if (!uri.equals(regionDecoderUri)) {
-        if (regionDecoder != null) {
-          regionDecoder.recycle();
-          regionDecoder = null;
-        }
-        regionDecoderUri = uri;
-        regionDecoderOrientation = ExifInterface.ORIENTATION_NORMAL;
-        regionDecoderUnsupported = false;
-      }
-      if (regionDecoderUnsupported) return null;
-      if (regionDecoder == null) {
-        try {
-          int orientation = ExifInterface.ORIENTATION_NORMAL;
-          try (InputStream in = a.getContentResolver().openInputStream(uri)) {
-            if (in != null) {
-              orientation =
-                  new ExifInterface(in)
-                      .getAttributeInt(
-                          ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
-            }
-          } catch (IOException | RuntimeException ignored) {
-          }
-          BitmapRegionDecoder opened = openRegionDecoder(uri);
-          int expectedRawW = isExifTransposed(orientation) ? sh : sw;
-          int expectedRawH = isExifTransposed(orientation) ? sw : sh;
-          if (opened == null
-              || opened.getWidth() != expectedRawW
-              || opened.getHeight() != expectedRawH) {
-            if (opened != null) opened.recycle();
-            regionDecoderUnsupported = true;
-            return null;
-          }
-          regionDecoder = opened;
-          regionDecoderOrientation = orientation;
-        } catch (IOException | RuntimeException | OutOfMemoryError e) {
-          regionDecoderUnsupported = true;
-          return null;
-        }
-      }
-      if (regionDecoder == null || regionDecoder.isRecycled()) return null;
+      if (!ensureRegionDecoderLocked(uri, sw, sh)) return null;
       Rect rawArea = mapOrientedRectToRaw(area, sw, sh, regionDecoderOrientation);
       if (rawArea.isEmpty()) return null;
-      int safeSample = detailSampleSize(rawArea.width(), rawArea.height(), 1f / sample, MAX_DETAIL_EDGE);
+      int safeSample =
+          detailSampleSize(rawArea.width(), rawArea.height(), 1f / sample, MAX_DETAIL_EDGE);
       BitmapFactory.Options opts = new BitmapFactory.Options();
       opts.inSampleSize = safeSample;
       try {
@@ -3779,14 +4149,22 @@ final class Viewer {
       }
     }
     CachedEntry cachedEntry = item.video() ? null : nearby.get(item);
+    Bitmap cachedOverview = item.video() ? null : a.images.cachedOverview(item);
+    int[] knownTrueDims = item.video() ? null : a.images.trueDimensions(item);
     Bitmap immediatePreview = null;
     if (!item.video()) {
       if (cachedEntry != null && cachedEntry.bitmap != null && !cachedEntry.bitmap.isRecycled()) {
         immediatePreview = cachedEntry.bitmap;
+      } else if (cachedOverview != null && !cachedOverview.isRecycled()) {
+        immediatePreview = cachedOverview;
       } else {
-        immediatePreview = previewFor(item);
-        if (immediatePreview == null && stripPreview != null && !stripPreview.isRecycled()) {
-          immediatePreview = stripPreview;
+        Bitmap candidate = previewFor(item);
+        if (candidate == null && stripPreview != null && !stripPreview.isRecycled()) {
+          candidate = stripPreview;
+        }
+        // Never show a square center-cropped thumbnail for a known extreme-aspect photo.
+        if (candidate != null && !a.images.isCroppedExtremeTile(item, candidate)) {
+          immediatePreview = candidate;
         }
       }
     }
@@ -3796,6 +4174,9 @@ final class Viewer {
     cancelMotionPillAnim();
     clearLivePagingChrome();
     reset(!item.video(), immediatePreview == null, item, nextLeft, nextRight, nextLeft2, nextRight2);
+    if (!item.video() && knownTrueDims != null) {
+      image.sourceSize(knownTrueDims[0], knownTrueDims[1]);
+    }
     int token = generation;
     if (!opening) warmNeighbors();
     if (stack.members().size() > 1) ensureBurst().show(stack.members(), member);
@@ -3878,6 +4259,9 @@ final class Viewer {
               ? ActivityInfo.COLOR_MODE_HDR
               : ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT);
       if (!opening || image.getDrawable() == null) image.display(ready, true);
+      if (!opening && sourceWidth > 0 && sourceHeight > 0) {
+        warmDetailDecoder(item, token, sourceWidth, sourceHeight);
+      }
       if (!item.jxl()) {
         Boolean cachedMotion =
             cachedEntry.motionPhoto != null ? cachedEntry.motionPhoto : motionPhotoCache.get(item);
@@ -3929,16 +4313,30 @@ final class Viewer {
             Drawable d = null;
             boolean cameraPreview = false;
             if (!item.jxl()) {
-              try {
-                d =
-                    ImageDecoder.decodeDrawable(
-                        Images.source(a, item),
-                        (dec, im, source) -> {
-                          dimensions[0] = im.getSize().getWidth();
-                          dimensions[1] = im.getSize().getHeight();
-                          Images.scaleForViewer(dec, im.getSize(), viewportWidth, viewportHeight);
-                        });
-              } catch (IOException | IllegalArgumentException ignored) {
+              if (cachedOverview != null
+                  && !cachedOverview.isRecycled()
+                  && knownTrueDims != null
+                  && Images.isExtremeAspect(knownTrueDims[0], knownTrueDims[1])
+                  && !"image/gif".equalsIgnoreCase(item.mime())
+                  && !"image/webp".equalsIgnoreCase(item.mime())) {
+                dimensions[0] = knownTrueDims[0];
+                dimensions[1] = knownTrueDims[1];
+                d = new BitmapDrawable(a.getResources(), cachedOverview);
+              } else {
+                try {
+                  d =
+                      ImageDecoder.decodeDrawable(
+                          Images.source(a, item),
+                          (dec, im, source) -> {
+                            dimensions[0] = im.getSize().getWidth();
+                            dimensions[1] = im.getSize().getHeight();
+                            if (Images.isExtremeAspect(dimensions[0], dimensions[1])) {
+                              dec.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                            }
+                            Images.scaleForViewer(dec, im.getSize(), viewportWidth, viewportHeight);
+                          });
+                } catch (IOException | IllegalArgumentException ignored) {
+                }
               }
             }
             if (d == null && item.cameraRaw()) {
@@ -3954,43 +4352,55 @@ final class Viewer {
             }
             final boolean usingRawPreview = cameraPreview;
             if (d == null) {
-              decoder = new Images.Session(a, item, edge, display, item.jxl());
+              boolean hasCachedOverview =
+                  item.jxl() && cachedOverview != null && !cachedOverview.isRecycled();
+              decoder = new Images.Session(a, item, edge, display, item.jxl() && !hasCachedOverview);
               if (token != generation) {
                 decoder.close();
                 return;
               }
-              if (item.jxl()
-                  && shouldRequestJxlFastPreview(
-                      cachedMaxEdge,
-                      Math.max(
-                          decoder.info.optInt("width"), decoder.info.optInt("height")),
-                      edge)) {
-                Bitmap fastPreview = decoder.renderFastPreview();
-                if (fastPreview != null && token == generation) {
-                  fastPreview.prepareToDraw();
-                  main.post(
-                      () -> {
-                        if (token != generation || closing || drawable != null) return;
-                        if (loadingSpinner != null) {
-                          stage.removeView(loadingSpinner);
-                          if (activeSpinner == loadingSpinner) activeSpinner = null;
-                        }
-                        BitmapDrawable progressive =
-                            new BitmapDrawable(a.getResources(), fastPreview);
-                        if (opening) {
-                          pendingProgressiveDrawable = progressive;
-                          if (image.getDrawable() == null) image.upgrade(progressive);
-                        } else {
-                          image.upgrade(progressive);
-                        }
-                      });
+              if (hasCachedOverview
+                  && decoder.info.optInt("frames", 1) == 1
+                  && decoder.info.isNull("gainmap")
+                  && !decoder.info.optBoolean("half_float", false)
+                  && !decoder.info.optString("space").startsWith("BT2020")
+                  && Images.isExtremeAspect(
+                      decoder.info.optInt("width"), decoder.info.optInt("height"))) {
+                d = new BitmapDrawable(a.getResources(), cachedOverview);
+              } else {
+                if (item.jxl()
+                    && shouldRequestJxlFastPreview(
+                        cachedMaxEdge,
+                        Math.max(
+                            decoder.info.optInt("width"), decoder.info.optInt("height")),
+                        edge)) {
+                  Bitmap fastPreview = decoder.renderFastPreview();
+                  if (fastPreview != null && token == generation) {
+                    fastPreview.prepareToDraw();
+                    main.post(
+                        () -> {
+                          if (token != generation || closing || drawable != null) return;
+                          if (loadingSpinner != null) {
+                            stage.removeView(loadingSpinner);
+                            if (activeSpinner == loadingSpinner) activeSpinner = null;
+                          }
+                          BitmapDrawable progressive =
+                              new BitmapDrawable(a.getResources(), fastPreview);
+                          if (opening) {
+                            pendingProgressiveDrawable = progressive;
+                            if (image.getDrawable() == null) image.upgrade(progressive);
+                          } else {
+                            image.upgrade(progressive);
+                          }
+                        });
+                  }
                 }
+                if (token != generation) {
+                  decoder.close();
+                  return;
+                }
+                d = new BitmapDrawable(a.getResources(), decoder.render(0));
               }
-              if (token != generation) {
-                decoder.close();
-                return;
-              }
-              d = new BitmapDrawable(a.getResources(), decoder.render(0));
             }
             if (token != generation) {
               if (decoder != null) decoder.close();
@@ -4046,6 +4456,10 @@ final class Viewer {
                   currentHasGainmap = hasGainmap;
                   CachedEntry storedEntry = null;
                   if (result instanceof BitmapDrawable still
+                      && Images.isExtremeAspect(sourceWidth, sourceHeight)) {
+                    a.images.cacheOverview(item, still.getBitmap(), sourceWidth, sourceHeight);
+                  }
+                  if (result instanceof BitmapDrawable still
                       && still.getBitmap().getAllocationByteCount() <= maxNearbyEntryBytes()) {
                     boolean cacheFullRes =
                         (!item.jxl() && ready == null && !usingRawPreview)
@@ -4076,7 +4490,20 @@ final class Viewer {
                     stage.removeView(loadingSpinner);
                     if (activeSpinner == loadingSpinner) activeSpinner = null;
                   }
-                  if (!opening || image.getDrawable() == null) image.upgrade(result);
+                  boolean sameBitmap =
+                      image.getDrawable() instanceof BitmapDrawable cur
+                          && result instanceof BitmapDrawable next
+                          && cur.getBitmap() == next.getBitmap();
+                  if (!sameBitmap && (!opening || image.getDrawable() == null)) {
+                    image.upgrade(result);
+                  } else if (sameBitmap && image.isZoomed() && !image.isZoomingOutToBase()) {
+                    detailUrgent = true;
+                    detailDirty = true;
+                    scheduleDetailLoad();
+                  }
+                  if (!opening && sourceWidth > 0 && sourceHeight > 0) {
+                    warmDetailDecoder(item, token, sourceWidth, sourceHeight);
+                  }
                   if (!opening) startImageAnimation();
                   if (!opening && isAnimatedImage()) animateAsyncControlsUpdate();
                   Boolean cachedMotion = motionPhotoCache.get(item);
@@ -4605,6 +5032,7 @@ final class Viewer {
     activeSpinner = null;
     detailRequest++;
     detailScheduled = false;
+    detailScheduledUrgent = false;
     detailInFlight = false;
     detailDirty = false;
     lastDetailDispatchMs = 0L;
