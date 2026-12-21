@@ -1576,10 +1576,25 @@ final class Images {
       }
     }
 
+    /** Native EXIF-oriented source width in pixels. */
+    int sourceWidth() {
+      return srcW;
+    }
+
+    /** Native EXIF-oriented source height in pixels. */
+    int sourceHeight() {
+      return srcH;
+    }
+
     synchronized Bitmap detail(Rect area, int width, int height) throws IOException {
+      return detail(area, width, height, 4096);
+    }
+
+    synchronized Bitmap detail(Rect area, int width, int height, int maxEdge) throws IOException {
       requireOpen();
       ensureLoaded();
       if (area == null || srcW <= 0 || srcH <= 0) throw new IOException("Invalid detail region");
+      int cap = Math.max(256, maxEdge);
       int left = Math.max(0, Math.min(srcW - 1, area.left));
       int top = Math.max(0, Math.min(srcH - 1, area.top));
       int right = Math.max(left + 1, Math.min(srcW, area.right));
@@ -1594,7 +1609,7 @@ final class Images {
           Rect rawArea = mapOrientedRectToRaw(clamped, srcW, srcH, orientation);
           if (!rawArea.isEmpty()) {
             int sample =
-                detailRegionSampleSize(rawArea.width(), rawArea.height(), requestedScale, 4096);
+                detailRegionSampleSize(rawArea.width(), rawArea.height(), requestedScale, cap);
             BitmapFactory.Options opts = new BitmapFactory.Options();
             opts.inSampleSize = sample;
             Bitmap raw = fastDecoder.decodeRegion(rawArea, opts);
@@ -1608,7 +1623,7 @@ final class Images {
           reconstructedRegionFailed = true;
         }
       }
-      int[] out = fitDetailOutputSize(cw, ch, requestedScale, 4096);
+      int[] out = fitDetailOutputSize(cw, ch, requestedScale, cap);
       Bitmap b = Bitmap.createBitmap(out[0], out[1], config, true, color);
       Native.region(handle, left, top, cw, ch, out[0], out[1], b);
       return b;

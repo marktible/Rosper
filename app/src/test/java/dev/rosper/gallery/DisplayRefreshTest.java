@@ -228,6 +228,74 @@ public class DisplayRefreshTest {
   }
 
   @Test
+  public void pickSeamlessRespectsSystemPeakRefreshRateCap() {
+    ModeCandidate m60 = new ModeCandidate(1, 2190, 3504, 60.000004f);
+    ModeCandidate m144 = new ModeCandidate(2, 2190, 3504, 144.00002f);
+    ModeCandidate m120 = new ModeCandidate(3, 2190, 3504, 120.00001f);
+    ModeCandidate m90 = new ModeCandidate(4, 2190, 3504, 90.0f);
+    ModeCandidate m30 = new ModeCandidate(5, 2190, 3504, 30.000002f);
+    float[] altsFor120 = {30.000002f, 60.000004f, 90.0f, 144.00002f};
+    float[] altsFor60 = {30.000002f, 90.0f, 120.00001f, 144.00002f};
+    List<ModeCandidate> tabletModes = List.of(m60, m144, m120, m90, m30);
+
+    // System cap at 120 Hz must select 120 Hz (NOT 144 Hz).
+    assertEquals(
+        m120, DisplayRefresh.pickSeamlessPreferredMode(m120, tabletModes, altsFor120, 120f));
+    assertEquals(
+        m120, DisplayRefresh.pickSeamlessPreferredMode(m60, tabletModes, altsFor60, 120f));
+    assertEquals(
+        120.00001f,
+        DisplayRefresh.pickSeamlessPeakRefreshRate(120.00001f, altsFor120, 120f),
+        0.001f);
+    // System cap at 60 Hz returns null / 0f so no high-refresh override is emitted.
+    assertNull(DisplayRefresh.pickSeamlessPreferredMode(m120, tabletModes, altsFor120, 60f));
+    assertEquals(0f, DisplayRefresh.pickSeamlessPeakRefreshRate(120.00001f, altsFor120, 60f), 0f);
+    // Uncapped (0f) still picks the highest seamless mode (144 Hz).
+    assertEquals(
+        m144, DisplayRefresh.pickSeamlessPreferredMode(m120, tabletModes, altsFor120, 0f));
+    assertEquals(
+        144.00002f, DisplayRefresh.pickSeamlessPeakRefreshRate(120.00001f, altsFor120, 0f), 0.001f);
+  }
+
+  @Test
+  public void oemMotionWorkaroundMatchesOnlyVivoAndIqoo() {
+    assertTrue(DisplayRefresh.isOemMotionWorkaroundDevice("vivo", "vivo"));
+    assertTrue(DisplayRefresh.isOemMotionWorkaroundDevice("VIVO", "iQOO"));
+    assertTrue(DisplayRefresh.isOemMotionWorkaroundDevice("iQOO", "other"));
+    assertTrue(DisplayRefresh.isOemMotionWorkaroundDevice("other", "iqoo"));
+    assertFalse(DisplayRefresh.isOemMotionWorkaroundDevice("LENOVO", "Lenovo"));
+    assertFalse(DisplayRefresh.isOemMotionWorkaroundDevice("Google", "google"));
+    assertFalse(DisplayRefresh.isOemMotionWorkaroundDevice("samsung", "samsung"));
+    assertFalse(DisplayRefresh.isOemMotionWorkaroundDevice(null, null));
+  }
+
+  @Test
+  public void motionLockWithoutOemWorkaroundsTracksHoldersAndFlings() {
+    DisplayRefresh.MotionLock lock = new DisplayRefresh.MotionLock(false);
+    View anchor = new View(null);
+    Object a = new Object();
+    Object b = new Object();
+
+    lock.acquire(a, anchor);
+    assertEquals(1, lock.holderCount());
+    assertTrue(lock.hasHolder(a));
+    lock.startFling(b, anchor);
+    assertEquals(2, lock.holderCount());
+    assertEquals(1, lock.flingHolderCount());
+    assertTrue(lock.hasHolder(b));
+    assertTrue(lock.hasFlingHolder(b));
+    lock.pulse(a, anchor);
+    lock.release(a);
+    assertEquals(1, lock.holderCount());
+    assertFalse(lock.hasHolder(a));
+    lock.clearImmediately();
+    assertEquals(0, lock.holderCount());
+    assertEquals(0, lock.flingHolderCount());
+    assertFalse(lock.hasHolder(b));
+    assertFalse(lock.hasFlingHolder(b));
+  }
+
+  @Test
   public void staticHelpersHandleNullInputsSafely() {
     DisplayRefresh.syncTargetRate(null);
     DisplayRefresh.applyWindow(null);

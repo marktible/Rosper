@@ -544,4 +544,26 @@ public class MotionTest {
     assertEquals(1f, Viewer.motionPillScalePulse(-0.5f), 1e-6f);
     assertEquals(1f, Viewer.motionPillScalePulse(1.5f), 1e-6f);
   }
+
+  @Test
+  public void scrollHandleSkipsGestureExclusionDuringFlingUnlessForced() {
+    assertTrue(
+        ScrollHandle.shouldUpdateExclusionDuringScroll(
+            false, false, androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_IDLE));
+    assertTrue(
+        ScrollHandle.shouldUpdateExclusionDuringScroll(
+            false, false, androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_DRAGGING));
+    assertFalse(
+        ScrollHandle.shouldUpdateExclusionDuringScroll(
+            false, false, androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_SETTLING));
+    assertFalse(
+        ScrollHandle.shouldUpdateExclusionDuringScroll(
+            false, true, androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_IDLE));
+    assertTrue(
+        ScrollHandle.shouldUpdateExclusionDuringScroll(
+            true, false, androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_SETTLING));
+    assertTrue(
+        ScrollHandle.shouldUpdateExclusionDuringScroll(
+            true, true, androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_SETTLING));
+  }
 }

@@ -13,6 +13,7 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 import androidx.recyclerview.widget.RecyclerView;
 import com.google.android.material.appbar.AppBarLayout;
+import java.util.Collections;
 import java.util.List;
 
 /** A right-edge handle with its own touch target, independent of grid paging gestures. */
@@ -27,6 +28,7 @@ final class ScrollHandle extends View {
   private String lastBubbleText = "";
   private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
   private final Rect hit = new Rect();
+  private final List<Rect> exclusionRects = Collections.singletonList(hit);
   private final Runnable fade = this::fade;
   private final int dp1, dp3, dp4, dp6, dp8, dp12, dp18, dp24, dp56;
   private final int primaryColor, onPrimaryColor;
@@ -434,15 +436,23 @@ final class ScrollHandle extends View {
     super.onDetachedFromWindow();
   }
 
+  static boolean shouldUpdateExclusionDuringScroll(
+      boolean forceExclusion, boolean dragging, int scrollState) {
+    return forceExclusion || (!dragging && scrollState != RecyclerView.SCROLL_STATE_SETTLING);
+  }
+
   private void invalidateThumb(boolean forceExclusion) {
-    invalidate();
+    if (revealed || fadingOut || getAlpha() > 0f) {
+      invalidate();
+    }
     if (!revealed || !usable()) {
       clearExclusion();
       return;
     }
     if (forceExclusion) {
       updateExclusion(true);
-    } else if (!dragging) {
+    } else if (shouldUpdateExclusionDuringScroll(
+        false, dragging, timeline.view.getScrollState())) {
       long now = SystemClock.uptimeMillis();
       if (!hasExclusion || now - lastExclusionUpdateMs >= EXCLUSION_THROTTLE_MS) {
         updateExclusion(false);
@@ -471,7 +481,7 @@ final class ScrollHandle extends View {
     hit.set(0, hitTop, getWidth(), hitBottom);
     hasExclusion = true;
     lastExclusionUpdateMs = SystemClock.uptimeMillis();
-    setSystemGestureExclusionRects(List.of(new Rect(hit)));
+    setSystemGestureExclusionRects(exclusionRects);
   }
 
   private void clearExclusion() {

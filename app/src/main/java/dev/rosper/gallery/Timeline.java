@@ -209,15 +209,18 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
         }
           }
         });
-    // Intercept vertical flings with a custom ValueAnimator flinger so OEM OverScroller hooks
-    // (e.g. OriginOS 7 fling_curvelocity=7000) never throttle fast grid flings down to 90 Hz.
-    view.setOnFlingListener(
-        new RecyclerView.OnFlingListener() {
-          @Override
-          public boolean onFling(int velocityX, int velocityY) {
-            return startSmoothFling(velocityY);
-          }
-        });
+    // Intercept vertical flings with a custom ValueAnimator flinger only on vivo/iQOO devices so
+    // OEM OverScroller hooks (e.g. OriginOS 7 fling_curvelocity=7000) never throttle fast grid
+    // flings down to 90 Hz. Other devices keep native RecyclerView.fling() and GapWorker prefetch.
+    if (DisplayRefresh.needsOemMotionWorkaround()) {
+      view.setOnFlingListener(
+          new RecyclerView.OnFlingListener() {
+            @Override
+            public boolean onFling(int velocityX, int velocityY) {
+              return startSmoothFling(velocityY);
+            }
+          });
+    }
     view.addOnAttachStateChangeListener(
         new View.OnAttachStateChangeListener() {
           @Override
@@ -985,6 +988,102 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     if (h.bannerSilent.getVisibility() != silentVis) h.bannerSilent.setVisibility(silentVis);
   }
 
+  private TextView ensureFallback(Holder h) {
+    if (h.fallback != null) return h.fallback;
+    TextView fallback = Ui.label(a, "", 11, mutedColor);
+    fallback.setGravity(Gravity.CENTER);
+    fallback.setMaxLines(2);
+    fallback.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+    fallback.setAlpha(0.75f);
+    fallback.setPadding(pad8, a.dp(24), pad8, a.dp(28));
+    fallback.setVisibility(View.GONE);
+    fallback.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    h.tile.addView(fallback, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+    h.fallback = fallback;
+    return fallback;
+  }
+
+  private TextView ensureBadge(Holder h) {
+    if (h.badge != null) return h.badge;
+    TextView badgeView = Ui.label(a, "", 11, 0xffffffff);
+    badgeView.setBackground(Ui.shape(NORMAL_BADGE_COLOR, badgeRadius));
+    badgeView.setPadding(pad7, pad3, pad7, pad3);
+    badgeView.setVisibility(View.GONE);
+    badgeView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    FrameLayout.LayoutParams badge =
+        new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START);
+    badge.setMargins(badgeMargin, 0, badgeMargin, badgeMargin);
+    h.tile.addView(badgeView, badge);
+    h.badge = badgeView;
+    return badgeView;
+  }
+
+  private TextView ensureExpiry(Holder h) {
+    if (h.expiry != null) return h.expiry;
+    h.expiryNormalBg = Ui.shape(NORMAL_BADGE_COLOR, badgeRadius);
+    h.expiryUrgentBg = Ui.shape(URGENT_BADGE_COLOR, badgeRadius);
+    TextView expiry = Ui.label(a, "", 11, 0xffffffff);
+    expiry.setTypeface(HEADING_TYPEFACE);
+    expiry.setBackground(h.expiryNormalBg);
+    expiry.setPadding(pad7, pad3, pad7, pad3);
+    expiry.setVisibility(View.GONE);
+    expiry.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    FrameLayout.LayoutParams expiryParams =
+        new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
+    expiryParams.setMargins(badgeMargin, badgeMargin, badgeMargin, 0);
+    h.tile.addView(expiry, expiryParams);
+    h.expiry = expiry;
+    return expiry;
+  }
+
+  private TextView ensureCaption(Holder h) {
+    if (h.caption != null) return h.caption;
+    TextView caption = Ui.label(a, "", 15, -1);
+    caption.setPadding(pad12, pad22, pad12, pad12);
+    caption.setBackground(
+        new GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM, new int[] {0x00000000, 0xcb000000}));
+    caption.setMaxLines(2);
+    caption.setEllipsize(TextUtils.TruncateAt.END);
+    caption.setVisibility(View.GONE);
+    caption.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    h.tile.addView(caption, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+    h.caption = caption;
+    return caption;
+  }
+
+  private TextView ensureCheck(Holder h) {
+    if (h.check != null) return h.check;
+    TextView check = Ui.label(a, "✓", 15, 0xffffffff);
+    check.setGravity(Gravity.CENTER);
+    check.setBackground(Ui.shape(primaryColor, checkRadius));
+    check.setVisibility(View.GONE);
+    check.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    FrameLayout.LayoutParams flag =
+        new FrameLayout.LayoutParams(checkSize, checkSize, Gravity.TOP | Gravity.END);
+    flag.setMargins(0, checkMargin, checkMargin, 0);
+    h.tile.addView(check, flag);
+    h.check = check;
+    return check;
+  }
+
+  private ImageView ensureFavHeart(Holder h) {
+    if (h.favHeart != null) return h.favHeart;
+    ImageView favHeart = new ImageView(a);
+    favHeart.setImageResource(R.drawable.ic_heart);
+    favHeart.setImageTintList(android.content.res.ColorStateList.valueOf(0xffffffff));
+    favHeart.setBackground(Ui.shape(NORMAL_BADGE_COLOR, favSize));
+    favHeart.setPadding(pad3, pad3, pad3, pad3);
+    favHeart.setVisibility(View.GONE);
+    favHeart.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+    FrameLayout.LayoutParams heartParams =
+        new FrameLayout.LayoutParams(favSize, favSize, Gravity.TOP | Gravity.START);
+    heartParams.setMargins(badgeMargin, badgeMargin, 0, 0);
+    h.tile.addView(favHeart, heartParams);
+    h.favHeart = favHeart;
+    return favHeart;
+  }
+
   @Override
   public Holder onCreateViewHolder(ViewGroup parent, int type) {
     if (type == 0) return new Holder(heading());
@@ -1001,69 +1100,15 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     Holder h = new Holder(cell);
     h.tile = tile;
     h.tileBg = tileBg;
-    h.image = new ImageView(a);
+    h.image =
+        new androidx.appcompat.widget.AppCompatImageView(a) {
+          @Override
+          public boolean hasOverlappingRendering() {
+            return false;
+          }
+        };
     h.image.setScaleType(ImageView.ScaleType.CENTER_CROP);
     tile.addView(h.image, -1, -1);
-    h.fallback = Ui.label(a, "", 11, mutedColor);
-    h.fallback.setGravity(Gravity.CENTER);
-    h.fallback.setMaxLines(2);
-    h.fallback.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-    h.fallback.setAlpha(0.75f);
-    h.fallback.setPadding(pad8, a.dp(24), pad8, a.dp(28));
-    h.fallback.setVisibility(View.GONE);
-    h.fallback.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-    tile.addView(h.fallback, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
-    h.badge = Ui.label(a, "", 11, 0xffffffff);
-    h.badge.setBackground(Ui.shape(NORMAL_BADGE_COLOR, badgeRadius));
-    h.badge.setPadding(pad7, pad3, pad7, pad3);
-    h.badge.setVisibility(View.GONE);
-    h.badge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-    FrameLayout.LayoutParams badge =
-        new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START);
-    badge.setMargins(badgeMargin, 0, badgeMargin, badgeMargin);
-    tile.addView(h.badge, badge);
-    h.expiryNormalBg = Ui.shape(NORMAL_BADGE_COLOR, badgeRadius);
-    h.expiryUrgentBg = Ui.shape(URGENT_BADGE_COLOR, badgeRadius);
-    h.expiry = Ui.label(a, "", 11, 0xffffffff);
-    h.expiry.setTypeface(HEADING_TYPEFACE);
-    h.expiry.setBackground(h.expiryNormalBg);
-    h.expiry.setPadding(pad7, pad3, pad7, pad3);
-    h.expiry.setVisibility(View.GONE);
-    h.expiry.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-    FrameLayout.LayoutParams expiryParams =
-        new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
-    expiryParams.setMargins(badgeMargin, badgeMargin, badgeMargin, 0);
-    tile.addView(h.expiry, expiryParams);
-    h.caption = Ui.label(a, "", 15, -1);
-    h.caption.setPadding(pad12, pad22, pad12, pad12);
-    h.caption.setBackground(
-        new GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM, new int[] {0x00000000, 0xcb000000}));
-    h.caption.setMaxLines(2);
-    h.caption.setEllipsize(TextUtils.TruncateAt.END);
-    h.caption.setVisibility(View.GONE);
-    h.caption.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-    tile.addView(h.caption, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
-    h.check = Ui.label(a, "✓", 15, 0xffffffff);
-    h.check.setGravity(Gravity.CENTER);
-    h.check.setBackground(Ui.shape(primaryColor, checkRadius));
-    h.check.setVisibility(View.GONE);
-    h.check.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-    FrameLayout.LayoutParams flag =
-        new FrameLayout.LayoutParams(checkSize, checkSize, Gravity.TOP | Gravity.END);
-    flag.setMargins(0, checkMargin, checkMargin, 0);
-    tile.addView(h.check, flag);
-    h.favHeart = new ImageView(a);
-    h.favHeart.setImageResource(R.drawable.ic_heart);
-    h.favHeart.setImageTintList(android.content.res.ColorStateList.valueOf(0xffffffff));
-    h.favHeart.setBackground(Ui.shape(NORMAL_BADGE_COLOR, favSize));
-    h.favHeart.setPadding(pad3, pad3, pad3, pad3);
-    h.favHeart.setVisibility(View.GONE);
-    h.favHeart.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-    FrameLayout.LayoutParams heartParams =
-        new FrameLayout.LayoutParams(favSize, favSize, Gravity.TOP | Gravity.START);
-    heartParams.setMargins(badgeMargin, badgeMargin, 0, 0);
-    tile.addView(h.favHeart, heartParams);
     cell.setOnClickListener(
         v -> {
           Row r = h.row;
@@ -1074,11 +1119,13 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
           else {
             if (h.animatingSelection || h.fadingThumb) {
               h.image.animate().cancel();
-              h.check.animate().cancel();
+              if (h.check != null) {
+                h.check.animate().cancel();
+                h.check.setVisibility(View.GONE);
+              }
               h.image.setAlpha(1f);
               h.image.setScaleX(1f);
               h.image.setScaleY(1f);
-              h.check.setVisibility(View.GONE);
               h.animatingSelection = false;
               h.fadingThumb = false;
               updateTileBackground(h);
@@ -1137,17 +1184,27 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     boundEdge = edge;
     h.boundAppearanceVersion = appearanceVersion;
     boolean reuse = item.equals(h.item) && edge == h.edge;
+    int decodeEdge = Math.min(1280, edge);
+    Bitmap cached = null;
     if (!reuse) {
       h.release();
       h.fadingThumb = false;
       h.image.animate().cancel();
       h.item = item;
       h.edge = edge;
-      h.image.setImageDrawable(null);
-      updateTileBackground(h);
-      if (h.fallback.getVisibility() != View.GONE) {
+      if (h.fallback != null && h.fallback.getVisibility() != View.GONE) {
         h.fallback.setVisibility(View.GONE);
         h.fallback.setText("");
+      }
+      cached = images.cached(item, decodeEdge);
+      if (cached != null) {
+        h.image.setImageBitmap(cached);
+        h.hasOpaqueBitmap = !cached.hasAlpha();
+        updateTileBackground(h);
+      } else {
+        h.image.setImageDrawable(null);
+        h.hasOpaqueBitmap = false;
+        updateTileBackground(h);
       }
     }
     if (h.itemView.getPaddingLeft() != currentTilePad) {
@@ -1163,46 +1220,50 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     }
     String a11yBadge = bindBadgesAndFavorite(h, row);
     if (!row.expiryShort.isEmpty()) {
+      TextView expiry = ensureExpiry(h);
       if (!row.expiryShort.equals(h.expiryText)) {
         h.expiryText = row.expiryShort;
-        h.expiry.setText(row.expiryShort);
+        expiry.setText(row.expiryShort);
       }
       if (h.expiryUrgentState != row.expiryUrgent) {
         h.expiryUrgentState = row.expiryUrgent;
-        h.expiry.setBackground(row.expiryUrgent ? h.expiryUrgentBg : h.expiryNormalBg);
+        expiry.setBackground(row.expiryUrgent ? h.expiryUrgentBg : h.expiryNormalBg);
       }
-      if (h.expiry.getVisibility() != View.VISIBLE) h.expiry.setVisibility(View.VISIBLE);
+      if (expiry.getVisibility() != View.VISIBLE) expiry.setVisibility(View.VISIBLE);
       String expiryA11y = a.trashExpiryLabel(item);
       ViewCompat.setStateDescription(h.itemView, expiryA11y.isEmpty() ? null : expiryA11y);
       h.hasStateDescription = !expiryA11y.isEmpty();
     } else {
-      if (h.expiry.getVisibility() != View.GONE) h.expiry.setVisibility(View.GONE);
+      if (h.expiry != null && h.expiry.getVisibility() != View.GONE) h.expiry.setVisibility(View.GONE);
       if (h.hasStateDescription) {
         ViewCompat.setStateDescription(h.itemView, null);
         h.hasStateDescription = false;
       }
     }
     if (row.album) {
+      TextView captionView = ensureCaption(h);
       String caption = row.title + "\n" + row.subtitle;
       if (!caption.equals(h.captionText)) {
         h.captionText = caption;
-        h.caption.setText(caption);
+        captionView.setText(caption);
       }
-      if (h.caption.getVisibility() != View.VISIBLE) h.caption.setVisibility(View.VISIBLE);
-    } else if (h.caption.getVisibility() != View.GONE) {
+      if (captionView.getVisibility() != View.VISIBLE) captionView.setVisibility(View.VISIBLE);
+    } else if (h.caption != null && h.caption.getVisibility() != View.GONE) {
       h.caption.setVisibility(View.GONE);
     }
     if (!h.itemView.isLongClickable()) h.itemView.setLongClickable(true);
     h.itemView.setContentDescription(
-        row.album ? row.title + ", " + row.subtitle : item.name() + " " + a11yBadge);
+        row.album
+            ? row.title + ", " + row.subtitle
+            : a11yBadge.isEmpty() ? item.name() : item.name() + " " + a11yBadge);
     bindSelection(h, row, false);
-    if (reuse) return;
+    if (reuse || cached != null) return;
     int token = h.token;
     h.syncBinding = true;
     h.job =
         images.thumbnail(
             item,
-            Math.min(1280, edge),
+            decodeEdge,
             bitmap -> {
               if (h.token != token) return;
               if (bitmap != null) {
@@ -1236,8 +1297,9 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
                 h.hasOpaqueBitmap = false;
                 h.fadingThumb = false;
                 updateTileBackground(h);
-                h.fallback.setText(item.name());
-                h.fallback.setVisibility(View.VISIBLE);
+                TextView fb = ensureFallback(h);
+                fb.setText(item.name());
+                fb.setVisibility(View.VISIBLE);
               }
             });
     h.syncBinding = false;
@@ -1262,12 +1324,13 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
       if (!formatted.isEmpty()) visualBadge = "▶ " + formatted;
     }
     if (!visualBadge.isEmpty() && a.settings.showBadges()) {
+      TextView badgeView = ensureBadge(h);
       if (!visualBadge.equals(h.badgeText)) {
         h.badgeText = visualBadge;
-        h.badge.setText(visualBadge);
+        badgeView.setText(visualBadge);
       }
-      if (h.badge.getVisibility() != View.VISIBLE) h.badge.setVisibility(View.VISIBLE);
-    } else if (h.badge.getVisibility() != View.GONE) {
+      if (badgeView.getVisibility() != View.VISIBLE) badgeView.setVisibility(View.VISIBLE);
+    } else if (h.badge != null && h.badge.getVisibility() != View.GONE) {
       h.badge.setVisibility(View.GONE);
     }
     bindFavoriteHeart(h, row);
@@ -1275,15 +1338,18 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
   }
 
   private void bindFavoriteHeart(Holder h, Row row) {
-    if (h.favHeart == null) return;
     boolean showFav =
         !row.album
             && !trashGrid
             && row.expiryShort.isEmpty()
             && a.settings.showFavoriteHearts()
             && a.isFavorite(row.stack.cover());
-    int vis = showFav ? View.VISIBLE : View.GONE;
-    if (h.favHeart.getVisibility() != vis) h.favHeart.setVisibility(vis);
+    if (showFav) {
+      ImageView heart = ensureFavHeart(h);
+      if (heart.getVisibility() != View.VISIBLE) heart.setVisibility(View.VISIBLE);
+    } else if (h.favHeart != null && h.favHeart.getVisibility() != View.GONE) {
+      h.favHeart.setVisibility(View.GONE);
+    }
   }
 
   void updateSelection() {
@@ -1328,23 +1394,35 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
         holder.image.setScaleX(targetScale);
         holder.image.setScaleY(targetScale);
       }
-      int checkVis = selected ? View.VISIBLE : View.GONE;
-      if (holder.check.getVisibility() != checkVis) holder.check.setVisibility(checkVis);
+      if (selected) {
+        TextView check = ensureCheck(holder);
+        if (check.getVisibility() != View.VISIBLE) check.setVisibility(View.VISIBLE);
+      } else if (holder.check != null && holder.check.getVisibility() != View.GONE) {
+        holder.check.setVisibility(View.GONE);
+      }
       return;
     }
     holder.fadingThumb = false;
     holder.image.animate().cancel();
-    holder.check.animate().cancel();
+    if (holder.check != null) holder.check.animate().cancel();
     int dur = animate && changed ? a.settings.duration(180) : 0;
     if (dur == 0) {
       holder.animatingSelection = false;
       holder.image.setAlpha(targetAlpha);
       holder.image.setScaleX(targetScale);
       holder.image.setScaleY(targetScale);
-      holder.check.setVisibility(selected ? View.VISIBLE : View.GONE);
-      holder.check.setAlpha(selected ? 1f : 0f);
-      holder.check.setScaleX(selected ? 1f : .45f);
-      holder.check.setScaleY(selected ? 1f : .45f);
+      if (selected) {
+        TextView check = ensureCheck(holder);
+        check.setVisibility(View.VISIBLE);
+        check.setAlpha(1f);
+        check.setScaleX(1f);
+        check.setScaleY(1f);
+      } else if (holder.check != null) {
+        holder.check.setVisibility(View.GONE);
+        holder.check.setAlpha(0f);
+        holder.check.setScaleX(.45f);
+        holder.check.setScaleY(.45f);
+      }
     } else {
       holder.animatingSelection = true;
       holder
@@ -1358,12 +1436,12 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
           .withEndAction(() -> holder.animatingSelection = false)
           .start();
       if (selected) {
-        holder.check.setVisibility(View.VISIBLE);
-        holder.check.setAlpha(0f);
-        holder.check.setScaleX(.45f);
-        holder.check.setScaleY(.45f);
-        holder
-            .check
+        TextView check = ensureCheck(holder);
+        check.setVisibility(View.VISIBLE);
+        check.setAlpha(0f);
+        check.setScaleX(.45f);
+        check.setScaleY(.45f);
+        check
             .animate()
             .alpha(1f)
             .scaleX(1f)
@@ -1371,7 +1449,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
             .setDuration(a.settings.duration(210))
             .setInterpolator(Motion.SPRING_POP)
             .start();
-      } else {
+      } else if (holder.check != null) {
         holder
             .check
             .animate()
@@ -1382,7 +1460,9 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
             .setInterpolator(Motion.EMPHASIZED_ACCELERATE)
             .withEndAction(
                 () -> {
-                  if (!holder.selectedState) holder.check.setVisibility(View.GONE);
+                  if (!holder.selectedState && holder.check != null) {
+                    holder.check.setVisibility(View.GONE);
+                  }
                 })
             .start();
       }

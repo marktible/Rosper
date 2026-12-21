@@ -10,6 +10,7 @@ import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RadialGradient;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.os.Build;
@@ -39,6 +40,9 @@ final class PhotoEdit {
   static final float MIN_CROP_SIZE = 0.08f;
   static final float MAX_STRAIGHTEN_DEG = 45f;
   static final int MAX_EXPORT_EDGE = 4096;
+  static final int MAX_EXPORT_DIMENSION = 65500;
+  static final long MIN_EXPORT_PIXEL_BUDGET = 16_000_000L;
+  static final long MAX_EXPORT_PIXEL_BUDGET = 64_000_000L;
 
   static final int HANDLE_NONE = 0;
   static final int HANDLE_TL = 1;
@@ -75,7 +79,7 @@ final class PhotoEdit {
 
     Stroke(int color, float widthFrac, float[] points) {
       this.color = color;
-      this.widthFrac = Math.max(0.001f, Math.min(0.12f, widthFrac));
+      this.widthFrac = Math.max(0.00005f, Math.min(0.5f, widthFrac));
       this.points = points == null ? new float[0] : points.clone();
     }
 
@@ -85,7 +89,7 @@ final class PhotoEdit {
 
     boolean equalsStroke(Stroke o) {
       if (o == null) return false;
-      if (color != o.color || Math.abs(widthFrac - o.widthFrac) > 0.0001f) return false;
+      if (color != o.color || Math.abs(widthFrac - o.widthFrac) > 0.00001f) return false;
       if (points.length != o.points.length) return false;
       for (int i = 0; i < points.length; i++) {
         if (Math.abs(points[i] - o.points[i]) > 0.0001f) return false;
@@ -272,11 +276,13 @@ final class PhotoEdit {
     boolean prevFlipH = flipHorizontal;
     flipHorizontal = flipVertical;
     flipVertical = prevFlipH;
+    float prevSpan = Math.min(cropRight - cropLeft, cropBottom - cropTop);
+    float floor = Math.max(0.005f, Math.min(MIN_CROP_SIZE, prevSpan));
     float nextLeft = 1f - cropBottom;
     float nextTop = cropLeft;
     float nextRight = 1f - cropTop;
     float nextBottom = cropRight;
-    float[] clamped = clampCropRect(nextLeft, nextTop, nextRight, nextBottom, MIN_CROP_SIZE);
+    float[] clamped = clampCropRect(nextLeft, nextTop, nextRight, nextBottom, floor);
     cropLeft = clamped[0];
     cropTop = clamped[1];
     cropRight = clamped[2];
@@ -289,9 +295,10 @@ final class PhotoEdit {
   void toggleFlipHorizontal() {
     flipHorizontal = !flipHorizontal;
     straightenDegrees = -straightenDegrees;
+    float floor = Math.max(0.005f, Math.min(MIN_CROP_SIZE, cropRight - cropLeft));
     float nextLeft = 1f - cropRight;
     float nextRight = 1f - cropLeft;
-    float[] clamped = clampCropRect(nextLeft, cropTop, nextRight, cropBottom, MIN_CROP_SIZE);
+    float[] clamped = clampCropRect(nextLeft, cropTop, nextRight, cropBottom, floor);
     cropLeft = clamped[0];
     cropTop = clamped[1];
     cropRight = clamped[2];
@@ -304,9 +311,10 @@ final class PhotoEdit {
   void toggleFlipVertical() {
     flipVertical = !flipVertical;
     straightenDegrees = -straightenDegrees;
+    float floor = Math.max(0.005f, Math.min(MIN_CROP_SIZE, cropBottom - cropTop));
     float nextTop = 1f - cropBottom;
     float nextBottom = 1f - cropTop;
-    float[] clamped = clampCropRect(cropLeft, nextTop, cropRight, nextBottom, MIN_CROP_SIZE);
+    float[] clamped = clampCropRect(cropLeft, nextTop, cropRight, nextBottom, floor);
     cropLeft = clamped[0];
     cropTop = clamped[1];
     cropRight = clamped[2];
@@ -350,6 +358,158 @@ final class PhotoEdit {
   }
 
   /**
+   * Computes a safe maximum export pixel count derived from the process Java heap limit. When
+   * editing without crop/orientation changes, {@code singleBuffer} can filter in-place and budget
+   * more pixels safely.
+   */
+  static long maxExportPixelsForHeap(long maxHeapBytes, boolean singleBuffer) {
+    double fraction = singleBuffer ? 0.42 : 0.28;
+    long usable = Math.round(Math.max(0L, maxHeapBytes) * fraction / 4.0);
+    return Math.max(MIN_EXPORT_PIXEL_BUDGET, Math.min(MAX_EXPORT_PIXEL_BUDGET, usable));
+  }
+
+  /**
+   * Computes the base dimensions for export capped by both a maximum single dimension (e.g.
+   * {@link #MAX_EXPORT_DIMENSION}) and total pixel budget, preserving native resolution on tall or
+   * wide extreme-aspect photos instead of crushing them to a 4096 px longest edge.
+   */
+  static int[] exportSourceDimensionsForBudget(
+      int rawWidth, int rawHeight, int maxEdge, long maxPixels) {
+    if (rawWidth <= 0 || rawHeight <= 0) return new int[] {0, 0};
+    int capEdge = Math.max(1, maxEdge);
+    long capPixels = Math.max(1L, maxPixels);
+    double scale = 1.0;
+    int longest = Math.max(rawWidth, rawHeight);
+    if (longest > capEdge) {
+      scale = Math.min(scale, (double) capEdge / longest);
+    }
+    double pixels = (double) rawWidth * (double) rawHeight;
+    if (pixels * scale * scale > capPixels) {
+      scale = Math.min(scale, Math.sqrt((double) capPixels / pixels));
+    }
+    if (scale >= 0.999999) {
+      return new int[] {rawWidth, rawHeight};
+    }
+    return new int[] {
+      Math.max(1, (int) Math.round(rawWidth * scale)),
+      Math.max(1, (int) Math.round(rawHeight * scale))
+    };
+  }
+
+  /**
+   * Computes the expected exported output dimensions after orientation, crop, single-edge cap, and
+   * pixel budget cap.
+   */
+  static int[] computeExportOutputDimensions(
+      int rawWidth, int rawHeight, PhotoEdit edit, int maxEdge, long maxPixels) {
+    if (rawWidth <= 0 || rawHeight <= 0) return new int[] {0, 0};
+    if (edit == null) {
+      return exportSourceDimensionsForBudget(rawWidth, rawHeight, maxEdge, maxPixels);
+    }
+    int rot = ((edit.rotationDegrees % 360) + 360) % 360;
+    boolean swapped = rot % 180 != 0;
+    int ow = swapped ? rawHeight : rawWidth;
+    int oh = swapped ? rawWidth : rawHeight;
+    int cl = Math.max(0, Math.min(ow - 1, Math.round(edit.cropLeft * ow)));
+    int ct = Math.max(0, Math.min(oh - 1, Math.round(edit.cropTop * oh)));
+    int cr = Math.max(cl + 1, Math.min(ow, Math.round(edit.cropRight * ow)));
+    int cb = Math.max(ct + 1, Math.min(oh, Math.round(edit.cropBottom * oh)));
+    return exportSourceDimensionsForBudget(
+        Math.max(1, cr - cl), Math.max(1, cb - ct), maxEdge, maxPixels);
+  }
+
+  /**
+   * Returns a normalized minimum crop span tailored to the image's longest axis so extreme-aspect
+   * scrolling screenshots (e.g. 1272x61826) can be cropped down to normal screen-sized slices.
+   */
+  static float minCropSizeForLongestAxis(int longestAxisPx) {
+    if (longestAxisPx <= 4000) return MIN_CROP_SIZE;
+    return Math.max(0.008f, Math.min(MIN_CROP_SIZE, 320f / longestAxisPx));
+  }
+
+  /**
+   * Computes the minimal axis-aligned source rectangle {@code {left, top, right, bottom}} in
+   * EXIF-oriented source pixels {@code [0..rawW] x [0..rawH]} required to render {@code edit}'s
+   * crop region (accounting for rotation, flips, and straighten angle) plus {@code padPx}.
+   */
+  static int[] computeSourceRegionForCrop(int rawW, int rawH, PhotoEdit edit, int padPx) {
+    if (rawW <= 0 || rawH <= 0) return new int[] {0, 0, 0, 0};
+    if (edit == null) return new int[] {0, 0, rawW, rawH};
+    int rot = ((edit.rotationDegrees % 360) + 360) % 360;
+    boolean swapped = rot % 180 != 0;
+    float orientedW = swapped ? rawH : rawW;
+    float orientedH = swapped ? rawW : rawH;
+    float fx = edit.flipHorizontal ? -1f : 1f;
+    float fy = edit.flipVertical ? -1f : 1f;
+    float strScale =
+        Math.abs(edit.straightenDegrees) > 0.01f
+            ? straightenScale(orientedW, orientedH, edit.straightenDegrees)
+            : 1f;
+    double rad = -Math.toRadians(Math.abs(edit.straightenDegrees) > 0.01f ? edit.straightenDegrees : 0f);
+    double cos = Math.cos(rad);
+    double sin = Math.sin(rad);
+
+    float cl = edit.cropLeft * orientedW;
+    float ct = edit.cropTop * orientedH;
+    float cr = edit.cropRight * orientedW;
+    float cb = edit.cropBottom * orientedH;
+    float[] xs = {cl, cr, cr, cl};
+    float[] ys = {ct, ct, cb, cb};
+
+    float minX = Float.POSITIVE_INFINITY;
+    float minY = Float.POSITIVE_INFINITY;
+    float maxX = Float.NEGATIVE_INFINITY;
+    float maxY = Float.NEGATIVE_INFINITY;
+    for (int i = 0; i < 4; i++) {
+      // Inverse of forward transform:
+      // 1) subtract oriented center
+      double x = xs[i] - orientedW * 0.5;
+      double y = ys[i] - orientedH * 0.5;
+      // 2) inverse straighten rotation
+      double ux = x * cos - y * sin;
+      double uy = x * sin + y * cos;
+      // 3) inverse flip and straighten scale
+      double sx = ux / (fx * strScale);
+      double sy = uy / (fy * strScale);
+      // 4) inverse 90-degree rotation
+      double rx;
+      double ry;
+      switch (rot) {
+        case 90 -> {
+          rx = sy;
+          ry = -sx;
+        }
+        case 180 -> {
+          rx = -sx;
+          ry = -sy;
+        }
+        case 270 -> {
+          rx = -sy;
+          ry = sx;
+        }
+        default -> {
+          rx = sx;
+          ry = sy;
+        }
+      }
+      // 5) add source center
+      float srcX = (float) (rx + rawW * 0.5);
+      float srcY = (float) (ry + rawH * 0.5);
+      if (srcX < minX) minX = srcX;
+      if (srcY < minY) minY = srcY;
+      if (srcX > maxX) maxX = srcX;
+      if (srcY > maxY) maxY = srcY;
+    }
+
+    int pad = Math.max(2, padPx);
+    int left = Math.max(0, Math.min(rawW - 1, (int) Math.floor(minX) - pad));
+    int top = Math.max(0, Math.min(rawH - 1, (int) Math.floor(minY) - pad));
+    int right = Math.max(left + 1, Math.min(rawW, (int) Math.ceil(maxX) + pad));
+    int bottom = Math.max(top + 1, Math.min(rawH, (int) Math.ceil(maxY) + pad));
+    return new int[] {left, top, right, bottom};
+  }
+
+  /**
    * Computes the oriented base dimensions used for export after applying {@code maxEdge} capping
    * (matching {@code PhotoEditor.decodeSourceForSave()}).
    */
@@ -381,7 +541,7 @@ final class PhotoEdit {
       float orientedAspect,
       float targetAspect,
       float minSize) {
-    float min = Math.max(0.02f, Math.min(0.95f, minSize));
+    float min = Math.max(0.005f, Math.min(0.95f, minSize));
     if (handle == HANDLE_MOVE) {
       float w = Math.max(min, Math.min(1f, right - left));
       float h = Math.max(min, Math.min(1f, bottom - top));
@@ -599,7 +759,7 @@ final class PhotoEdit {
   }
 
   static float[] clampCropRect(float l, float t, float r, float b, float minSize) {
-    float min = Math.max(0.02f, Math.min(0.95f, minSize));
+    float min = Math.max(0.005f, Math.min(0.95f, minSize));
     float cl = Math.max(0f, Math.min(1f - min, l));
     float ct = Math.max(0f, Math.min(1f - min, t));
     float cr = Math.max(cl + min, Math.min(1f, r));
@@ -838,6 +998,187 @@ final class PhotoEdit {
     }
   }
 
+  /**
+   * Renders an edited bitmap from a cropped source region ({@code regionInRaw} inside a full
+   * {@code fullRawW x fullRawH} EXIF-oriented source) directly at {@code outW x outH}. Avoids
+   * allocating or downsampling the entire multi-megapixel source when exporting a crop.
+   */
+  static Bitmap renderEditedRegionBitmap(
+      Bitmap regionSource,
+      int fullRawW,
+      int fullRawH,
+      Rect regionInRaw,
+      PhotoEdit edit,
+      int outW,
+      int outH) {
+    if (regionSource == null
+        || regionSource.isRecycled()
+        || regionInRaw == null
+        || regionInRaw.isEmpty()
+        || fullRawW <= 0
+        || fullRawH <= 0
+        || outW <= 0
+        || outH <= 0) {
+      return null;
+    }
+    Bitmap drawSource = regionSource;
+    boolean copiedHardware = false;
+    if (regionSource.getConfig() == Bitmap.Config.HARDWARE) {
+      drawSource = regionSource.copy(Bitmap.Config.ARGB_8888, false);
+      if (drawSource == null) return null;
+      copiedHardware = true;
+    }
+    try {
+      int rot = ((edit.rotationDegrees % 360) + 360) % 360;
+      boolean swapped = rot % 180 != 0;
+      float orientedW = swapped ? fullRawH : fullRawW;
+      float orientedH = swapped ? fullRawW : fullRawH;
+      float cl = Math.max(0f, Math.min(orientedW - 1f, edit.cropLeft * orientedW));
+      float ct = Math.max(0f, Math.min(orientedH - 1f, edit.cropTop * orientedH));
+      float cr = Math.max(cl + 1f, Math.min(orientedW, edit.cropRight * orientedW));
+      float cb = Math.max(ct + 1f, Math.min(orientedH, edit.cropBottom * orientedH));
+      float cropW = Math.max(1f, cr - cl);
+      float cropH = Math.max(1f, cb - ct);
+      float outScaleX = outW / cropW;
+      float outScaleY = outH / cropH;
+
+      ColorSpace targetCs = resolveExportColorSpace(drawSource.getColorSpace());
+      Bitmap out;
+      try {
+        out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888, false, targetCs);
+      } catch (IllegalArgumentException ignored) {
+        out =
+            Bitmap.createBitmap(
+                outW, outH, Bitmap.Config.ARGB_8888, false, ColorSpace.get(ColorSpace.Named.SRGB));
+      }
+      Canvas canvas = new Canvas(out);
+      if (shouldFillOpaqueBackground(drawSource.hasAlpha())) {
+        canvas.drawColor(Color.WHITE);
+      }
+      Matrix matrix = new Matrix();
+      // 1) Map regionSource bitmap pixels into full EXIF-oriented source coordinates.
+      float regScaleX = (float) regionInRaw.width() / Math.max(1, drawSource.getWidth());
+      float regScaleY = (float) regionInRaw.height() / Math.max(1, drawSource.getHeight());
+      matrix.postScale(regScaleX, regScaleY);
+      matrix.postTranslate(regionInRaw.left, regionInRaw.top);
+      // 2) Full-source centered orientation, flip, straighten, and crop translation.
+      matrix.postTranslate(-fullRawW * 0.5f, -fullRawH * 0.5f);
+      if (rot != 0) matrix.postRotate(rot);
+      float sx = edit.flipHorizontal ? -1f : 1f;
+      float sy = edit.flipVertical ? -1f : 1f;
+      float strScale =
+          Math.abs(edit.straightenDegrees) > 0.01f
+              ? straightenScale(orientedW, orientedH, edit.straightenDegrees)
+              : 1f;
+      matrix.postScale(sx * strScale, sy * strScale);
+      if (Math.abs(edit.straightenDegrees) > 0.01f) {
+        matrix.postRotate(edit.straightenDegrees);
+      }
+      matrix.postTranslate(orientedW * 0.5f - cl, orientedH * 0.5f - ct);
+      // 3) Scale cropped oriented space into output bitmap dimensions.
+      matrix.postScale(outScaleX, outScaleY);
+
+      Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+      if (edit.hasColorEdits()) {
+        paint.setColorFilter(
+            new ColorMatrixColorFilter(new ColorMatrix(edit.buildColorMatrixValues())));
+      }
+      canvas.drawBitmap(drawSource, matrix, paint);
+      if (edit.hasVignette()) {
+        RectF bounds = new RectF(0f, 0f, outW, outH);
+        Paint vigPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        vigPaint.setShader(buildVignetteShader(bounds, edit.vignette));
+        canvas.drawRect(bounds, vigPaint);
+      }
+      if (edit.hasMarkup()) {
+        float outScale = Math.min(outScaleX, outScaleY);
+        drawStrokesOnCanvas(
+            canvas,
+            edit.strokes,
+            orientedW * outScaleX,
+            orientedH * outScaleY,
+            -cl * outScaleX,
+            -ct * outScaleY,
+            Math.min(orientedW, orientedH) * outScale);
+      }
+      return out;
+    } finally {
+      if (copiedHardware) drawSource.recycle();
+    }
+  }
+
+  /**
+   * Applies color edits, vignette, and markup directly onto a mutable source bitmap (used only when
+   * there are no crop/orientation changes), cutting peak export memory roughly in half for large
+   * 30-50 MP photos. Returns {@code mutableSource} itself so callers must NOT double-recycle.
+   */
+  static Bitmap renderEditedBitmapInPlace(Bitmap mutableSource, PhotoEdit edit) {
+    if (mutableSource == null || mutableSource.isRecycled() || !mutableSource.isMutable()) {
+      return renderEditedBitmap(mutableSource, edit);
+    }
+    int sw = mutableSource.getWidth();
+    int sh = mutableSource.getHeight();
+    if (sw <= 0 || sh <= 0) return null;
+
+    Canvas dstCanvas = new Canvas(mutableSource);
+    if (edit.hasColorEdits()) {
+      int stripH = Math.min(512, sh);
+      Bitmap scratch = null;
+      try {
+        ColorSpace cs = resolveExportColorSpace(mutableSource.getColorSpace());
+        try {
+          scratch = Bitmap.createBitmap(sw, stripH, Bitmap.Config.ARGB_8888, false, cs);
+        } catch (IllegalArgumentException ignored) {
+          scratch = Bitmap.createBitmap(sw, stripH, Bitmap.Config.ARGB_8888);
+        }
+        Canvas scratchCanvas = new Canvas(scratch);
+        Paint filterPaint = new Paint();
+        filterPaint.setColorFilter(
+            new ColorMatrixColorFilter(new ColorMatrix(edit.buildColorMatrixValues())));
+        Paint copyPaint = new Paint();
+        Rect srcRect = new Rect();
+        Rect dstRect = new Rect();
+        boolean fillBg = shouldFillOpaqueBackground(mutableSource.hasAlpha());
+        for (int y = 0; y < sh; y += stripH) {
+          int h = Math.min(stripH, sh - y);
+          srcRect.set(0, y, sw, y + h);
+          dstRect.set(0, 0, sw, h);
+          if (fillBg) {
+            scratchCanvas.drawColor(Color.WHITE);
+          } else {
+            scratch.eraseColor(Color.TRANSPARENT);
+          }
+          scratchCanvas.drawBitmap(mutableSource, srcRect, dstRect, filterPaint);
+          dstCanvas.drawBitmap(scratch, dstRect, srcRect, copyPaint);
+        }
+      } finally {
+        if (scratch != null && !scratch.isRecycled()) scratch.recycle();
+      }
+    }
+    if (edit.hasVignette()) {
+      RectF bounds = new RectF(0f, 0f, sw, sh);
+      Paint vigPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+      vigPaint.setShader(buildVignetteShader(bounds, edit.vignette));
+      dstCanvas.drawRect(bounds, vigPaint);
+    }
+    if (edit.hasMarkup()) {
+      drawStrokesOnCanvas(dstCanvas, edit.strokes, sw, sh, 0f, 0f, Math.min(sw, sh));
+    }
+    return mutableSource;
+  }
+
+  /**
+   * Converts a desired brush diameter in screen pixels into a normalized stroke {@code widthFrac}
+   * relative to {@code min(orientedScreenW, orientedScreenH)}, accounting for active zoom so the
+   * drawn stroke matches the slider dot consistently across resolutions, aspect ratios, and zooms.
+   */
+  static float brushWidthFracForScreenSize(
+      float desiredScreenPx, float orientedScreenW, float orientedScreenH, float zoom) {
+    float ref = Math.min(orientedScreenW, orientedScreenH) * Math.max(1f, zoom);
+    if (ref <= 0.001f || desiredScreenPx <= 0f) return 0.01f;
+    return Math.max(0.00005f, Math.min(0.5f, desiredScreenPx / ref));
+  }
+
   static void drawStrokesOnCanvas(
       Canvas canvas,
       List<Stroke> strokes,
@@ -846,16 +1187,29 @@ final class PhotoEdit {
       float offsetX,
       float offsetY,
       float widthRefPx) {
+    drawStrokesOnCanvas(canvas, strokes, orientedW, orientedH, offsetX, offsetY, widthRefPx, 1f);
+  }
+
+  static void drawStrokesOnCanvas(
+      Canvas canvas,
+      List<Stroke> strokes,
+      float orientedW,
+      float orientedH,
+      float offsetX,
+      float offsetY,
+      float widthRefPx,
+      float minStrokePx) {
     if (strokes == null || strokes.isEmpty() || orientedW <= 0f || orientedH <= 0f) return;
     Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
     p.setStyle(Paint.Style.STROKE);
     p.setStrokeCap(Paint.Cap.ROUND);
     p.setStrokeJoin(Paint.Join.ROUND);
     Path path = new Path();
+    float floor = Math.max(0.001f, minStrokePx);
     for (Stroke s : strokes) {
       if (s == null || s.points.length < 2) continue;
       p.setColor(s.color);
-      p.setStrokeWidth(Math.max(1f, s.widthFrac * widthRefPx));
+      p.setStrokeWidth(Math.max(floor, s.widthFrac * widthRefPx));
       float x0 = s.points[0] * orientedW + offsetX;
       float y0 = s.points[1] * orientedH + offsetY;
       if (s.points.length == 2) {

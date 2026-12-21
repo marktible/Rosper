@@ -7,6 +7,7 @@ import android.hardware.HardwareBuffer;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.util.DisplayMetrics;
 import android.view.AttachedSurfaceControl;
 import android.view.Display;
@@ -55,15 +56,47 @@ final class DisplayRefresh {
     return pickSeamlessPreferredMode(current, supported, null);
   }
 
+  static boolean isOemMotionWorkaroundDevice(String manufacturer, String brand) {
+    return "vivo".equalsIgnoreCase(manufacturer)
+        || "iqoo".equalsIgnoreCase(manufacturer)
+        || "vivo".equalsIgnoreCase(brand)
+        || "iqoo".equalsIgnoreCase(brand);
+  }
+
+  static boolean needsOemMotionWorkaround() {
+    return isOemMotionWorkaroundDevice(Build.MANUFACTURER, Build.BRAND);
+  }
+
   /**
    * Selects the highest refresh rate reachable without crossing seamless mode-group boundaries,
    * returning {@code 0f} when only 60 Hz or invalid rates are available.
    */
   static float pickSeamlessPeakRefreshRate(float currentHz, float[] alternativeRates) {
-    float peak = Float.isFinite(currentHz) && currentHz > 60.5f ? currentHz : 0f;
+    return pickSeamlessPeakRefreshRate(currentHz, alternativeRates, 0f);
+  }
+
+  /**
+   * Selects the highest refresh rate reachable without crossing seamless mode-group boundaries
+   * while honoring an optional system {@code peak_refresh_rate} cap.
+   */
+  static float pickSeamlessPeakRefreshRate(
+      float currentHz, float[] alternativeRates, float maxRefreshRateHz) {
+    if (Float.isFinite(maxRefreshRateHz) && maxRefreshRateHz > 0f && maxRefreshRateHz <= 60.5f) {
+      return 0f;
+    }
+    boolean hasCap = Float.isFinite(maxRefreshRateHz) && maxRefreshRateHz > 60.5f;
+    float peak =
+        Float.isFinite(currentHz)
+                && currentHz > 60.5f
+                && (!hasCap || currentHz <= maxRefreshRateHz + 0.5f)
+            ? currentHz
+            : 0f;
     if (alternativeRates != null) {
       for (float rate : alternativeRates) {
-        if (Float.isFinite(rate) && rate > 60.5f && rate > peak) {
+        if (Float.isFinite(rate)
+            && rate > 60.5f
+            && (!hasCap || rate <= maxRefreshRateHz + 0.5f)
+            && rate > peak) {
           peak = rate;
         }
       }
@@ -77,7 +110,23 @@ final class DisplayRefresh {
    */
   static ModeCandidate pickSeamlessPreferredMode(
       ModeCandidate current, List<ModeCandidate> supported, float[] currentAlternativeRates) {
+    return pickSeamlessPreferredMode(current, supported, currentAlternativeRates, 0f);
+  }
+
+  /**
+   * Selects the highest-refresh-rate mode at {@code current}'s physical resolution within the
+   * active seamless switch group while honoring an optional system {@code peak_refresh_rate} cap.
+   */
+  static ModeCandidate pickSeamlessPreferredMode(
+      ModeCandidate current,
+      List<ModeCandidate> supported,
+      float[] currentAlternativeRates,
+      float maxRefreshRateHz) {
     if (current == null || supported == null || supported.isEmpty()) return null;
+    if (Float.isFinite(maxRefreshRateHz) && maxRefreshRateHz > 0f && maxRefreshRateHz <= 60.5f) {
+      return null;
+    }
+    boolean hasCap = Float.isFinite(maxRefreshRateHz) && maxRefreshRateHz > 60.5f;
     boolean hasSeamlessGroup =
         currentAlternativeRates != null && currentAlternativeRates.length > 0;
     ModeCandidate best = null;
@@ -85,6 +134,9 @@ final class DisplayRefresh {
       if (candidate == null
           || candidate.width() != current.width()
           || candidate.height() != current.height()) {
+        continue;
+      }
+      if (hasCap && candidate.refreshRate() > maxRefreshRateHz + 0.5f) {
         continue;
       }
       if (hasSeamlessGroup && !matchesSeamlessGroup(candidate, current, currentAlternativeRates)) {
@@ -95,7 +147,10 @@ final class DisplayRefresh {
       }
     }
     if (best == null || best.refreshRate() <= 60.5f) return null;
-    if (current.refreshRate() >= best.refreshRate() - 0.5f) return current;
+    if (current.refreshRate() >= best.refreshRate() - 0.5f
+        && (!hasCap || current.refreshRate() <= maxRefreshRateHz + 0.5f)) {
+      return current;
+    }
     return best;
   }
 
@@ -141,7 +196,18 @@ final class DisplayRefresh {
     return wm != null ? wm.getDefaultDisplay() : null;
   }
 
-  private record DisplayTarget(ModeCandidate bestMode, float targetHz) {}
+  private record DisplayTarget(ModeCandidate currentMode, ModeCandidate bestMode, float targetHz) {}
+
+  private static float readSystemPeakRefreshRate(Activity activity) {
+    if (activity == null) return 0f;
+    try {
+      float peak =
+          Settings.System.getFloat(activity.getContentResolver(), "peak_refresh_rate", 0f);
+      return Float.isFinite(peak) && peak > 0f && peak < 1000f ? peak : 0f;
+    } catch (RuntimeException ignored) {
+      return 0f;
+    }
+  }
 
   private static DisplayTarget resolveDisplayTarget(Activity activity) {
     Display display = getDisplayCompat(activity);
@@ -156,18 +222,19 @@ final class DisplayRefresh {
               m.getModeId(), m.getPhysicalWidth(), m.getPhysicalHeight(), m.getRefreshRate()));
     }
     float[] altRates = Build.VERSION.SDK_INT >= 31 ? current.getAlternativeRefreshRates() : null;
+    float peakCapHz = readSystemPeakRefreshRate(activity);
+    ModeCandidate currentCandidate =
+        new ModeCandidate(
+            current.getModeId(),
+            current.getPhysicalWidth(),
+            current.getPhysicalHeight(),
+            current.getRefreshRate());
     ModeCandidate best =
-        pickSeamlessPreferredMode(
-            new ModeCandidate(
-                current.getModeId(),
-                current.getPhysicalWidth(),
-                current.getPhysicalHeight(),
-                current.getRefreshRate()),
-            supported,
-            altRates);
-    float seamlessPeak = pickSeamlessPeakRefreshRate(current.getRefreshRate(), altRates);
+        pickSeamlessPreferredMode(currentCandidate, supported, altRates, peakCapHz);
+    float seamlessPeak =
+        pickSeamlessPeakRefreshRate(current.getRefreshRate(), altRates, peakCapHz);
     float targetHz = best != null ? Math.max(best.refreshRate(), seamlessPeak) : seamlessPeak;
-    return new DisplayTarget(best, targetHz);
+    return new DisplayTarget(currentCandidate, best, targetHz);
   }
 
   /**
@@ -209,7 +276,9 @@ final class DisplayRefresh {
     }
     ModeCandidate best = target.bestMode();
     WindowManager.LayoutParams lp = window.getAttributes();
-    if (best != null) {
+    boolean needsModeRequest =
+        best != null && (target.currentMode() == null || best.id() != target.currentMode().id());
+    if (needsModeRequest) {
       if (lp.preferredDisplayModeId != best.id()
           || Float.compare(lp.preferredRefreshRate, best.refreshRate()) != 0) {
         lp.preferredDisplayModeId = best.id();
@@ -425,15 +494,17 @@ final class DisplayRefresh {
   static final class MotionLock {
     private static final long RELEASE_GRACE_MS = 180L;
     private static final long PULSE_COALESCE_NANOS = 2_000_000L;
+    private static final long VOTE_HEARTBEAT_NANOS = 100_000_000L;
     private static final long KEEPALIVE_DURATION_MS = 2200L;
     private static final long KEEPALIVE_RENEW_MS = 1800L;
     static final float FLING_HINT_VELOCITY_DP = 12_000f;
     static final int FLING_HINT_MIN_PX = 16_000;
     static final int FLING_HINT_MAX_PX = 48_000;
     static final float FLING_HINT_REFRESH_MIN_PX = 12_000f;
-    private static final int BUFFER_COUNT = 3;
+    private static final int BUFFER_COUNT = 6;
     static final float MOTION_LAYER_ALPHA = 1f / 512f;
 
+    private final boolean useOemWorkarounds;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable clearVote = this::clearNow;
     private final Runnable renewKeepalive = this::renewKeepaliveAnimator;
@@ -451,7 +522,16 @@ final class DisplayRefresh {
     private long lastPulseNanos;
     private long lastVoteNanos;
 
+    MotionLock() {
+      this(needsOemMotionWorkaround());
+    }
+
+    MotionLock(boolean useOemWorkarounds) {
+      this.useOemWorkarounds = useOemWorkarounds;
+    }
+
     void attachKeepalive(View view) {
+      if (!useOemWorkarounds) return;
       if (keepaliveView == view) return;
       stopKeepalive();
       keepaliveView = view;
@@ -465,6 +545,7 @@ final class DisplayRefresh {
     }
 
     private void startKeepalive() {
+      if (!useOemWorkarounds) return;
       View v = keepaliveView;
       if (v == null) return;
       if (keepaliveAnimator != null && keepaliveAnimator.isRunning()) return;
@@ -481,7 +562,7 @@ final class DisplayRefresh {
     private void renewKeepaliveAnimator() {
       main.removeCallbacks(renewKeepalive);
       View v = keepaliveView;
-      if (v == null || holders.isEmpty()) {
+      if (!useOemWorkarounds || v == null || holders.isEmpty()) {
         stopKeepalive();
         return;
       }
@@ -498,7 +579,10 @@ final class DisplayRefresh {
       next.setInterpolator(null);
       next.addUpdateListener(
           va -> {
-            if (Build.VERSION.SDK_INT >= 33 && !holders.isEmpty() && keepaliveView != null) {
+            if (useOemWorkarounds
+                && Build.VERSION.SDK_INT >= 33
+                && !holders.isEmpty()
+                && keepaliveView != null) {
               applyVote(keepaliveView, true);
             }
           });
@@ -527,6 +611,7 @@ final class DisplayRefresh {
       if (token == null || anchor == null) return;
       boolean wasEmpty = holders.isEmpty();
       holders.add(token);
+      if (!useOemWorkarounds) return;
       main.removeCallbacks(clearVote);
       startKeepalive();
       if (Build.VERSION.SDK_INT >= 33) {
@@ -538,18 +623,19 @@ final class DisplayRefresh {
     }
 
     /**
-     * Signals an active high-velocity post-touch animation. When {@link #keepaliveView} is
-     * attached, the shared {@link ObjectAnimator} keeps OEM VSync governors (e.g. OriginOS 7) in
-     * {@code 0x30c} (100% locked 120 Hz) without triggering {@code OverScroller} {@code 0x30b}
-     * 90 Hz throttling.
+     * Signals an active high-velocity post-touch animation. On vivo/iQOO devices with {@link
+     * #keepaliveView} attached, the shared {@link ObjectAnimator} keeps OriginOS 7 in {@code
+     * 0x30c} (100% locked 120 Hz) without triggering {@code OverScroller} {@code 0x30b} 90 Hz
+     * throttling. Non-OEM devices rely on native API 35 frame-rate hints directly.
      */
     void startFling(Object token, View anchor) {
       if (token == null || anchor == null) return;
       if (!holders.contains(token)) {
         acquire(token, anchor);
       }
-      main.removeCallbacks(clearVote);
       flingHolders.add(token);
+      if (!useOemWorkarounds) return;
+      main.removeCallbacks(clearVote);
       if (keepaliveView != null) {
         abortFlingHint();
         startKeepalive();
@@ -577,6 +663,7 @@ final class DisplayRefresh {
 
     void pulse(Object token, View anchor) {
       if (token == null || anchor == null || !holders.contains(token)) return;
+      if (!useOemWorkarounds) return;
       main.removeCallbacks(clearVote);
       long now = System.nanoTime();
       boolean coalesced = lastPulseNanos != 0L && (now - lastPulseNanos) < PULSE_COALESCE_NANOS;
@@ -597,6 +684,7 @@ final class DisplayRefresh {
       if (token == null) return;
       boolean removedFling = flingHolders.remove(token);
       boolean removedHolder = holders.remove(token);
+      if (!useOemWorkarounds) return;
       if (removedFling && flingHolders.isEmpty()) {
         abortFlingHint();
       }
@@ -757,7 +845,8 @@ final class DisplayRefresh {
     }
 
     @androidx.annotation.RequiresApi(33)
-    private void applyVote(View anchor, boolean onDraw) {
+    private void applyVote(View anchor, boolean heartbeat) {
+      if (!useOemWorkarounds) return;
       float targetHz = targetRefreshRate(anchor);
       if (targetHz <= 60.5f) return;
       AttachedSurfaceControl parent = anchor.getRootSurfaceControl();
@@ -767,9 +856,9 @@ final class DisplayRefresh {
           && control != null
           && control.isValid()
           && voting
-          && onDraw
+          && heartbeat
           && lastVoteNanos != 0L
-          && (now - lastVoteNanos) < PULSE_COALESCE_NANOS) {
+          && (now - lastVoteNanos) < VOTE_HEARTBEAT_NANOS) {
         return;
       }
       try {
@@ -799,20 +888,10 @@ final class DisplayRefresh {
           }
           attachedParent = parent;
         } else {
-          // Only update the buffer/vote on draw; avoid setVisibility(true) here so a late queued
-          // onDraw transaction can never re-show the layer after clearNow() hides it.
+          // Always submit asynchronously so SurfaceFlinger LayerHistory stays active without
+          // creating a BLAST applyTransactionOnDraw sync barrier that stalls dequeueBuffer().
           try (SurfaceControl.Transaction tx = new SurfaceControl.Transaction()) {
-            tx.setBuffer(control, nextBuffer)
-                .setAlpha(control, MOTION_LAYER_ALPHA);
-            if (!onDraw || !parent.applyTransactionOnDraw(tx)) {
-              tx.setVisibility(control, true)
-                  .setFrameRate(
-                      control,
-                      targetHz,
-                      Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                      Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS)
-                  .apply();
-            }
+            tx.setBuffer(control, nextBuffer).setAlpha(control, MOTION_LAYER_ALPHA).apply();
           }
         }
         voting = true;

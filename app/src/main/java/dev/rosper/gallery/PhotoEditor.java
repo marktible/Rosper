@@ -10,6 +10,7 @@ import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.BitmapRegionDecoder;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ColorFilter;
@@ -28,16 +29,19 @@ import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.text.TextUtils;
 import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
 import android.view.View;
 import android.view.ViewOutlineProvider;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -63,6 +67,8 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
 
@@ -91,7 +97,7 @@ final class PhotoEditor {
 
   private record HistoryState(PhotoEdit edit, int selectedAspectIdx, boolean aspectPortrait) {}
 
-  private record SaveSource(Bitmap bitmap, byte[] jxlExif) {}
+  private record SaveResult(Bitmap bitmap, byte[] jxlExif) {}
 
   private static final int MAX_HISTORY = 32;
   private static final String[] ADJUST_LABELS = {
@@ -107,8 +113,8 @@ final class PhotoEditor {
     0xFF4A8FE7,
     0xFF8B6CE0
   };
-  private static final float MIN_BRUSH_FRAC = 0.004f;
-  private static final float MAX_BRUSH_FRAC = 0.036f;
+  private static final float MIN_BRUSH_DP = 3f;
+  private static final float MAX_BRUSH_DP = 24f;
 
   final FrameLayout view;
   private final MainActivity a;
@@ -142,9 +148,16 @@ final class PhotoEditor {
   private final View tabIndicator;
   private final ImageButton closeButton, undoButton, redoButton, compareButton;
   private final MaterialButton resetButton, saveButton;
-  private final TextView beforeBadge, dimsBadge;
+  private final TextView beforeBadge, dimsBadge, zoomBadge;
   private final LinearLayout savingPill;
   private final EditorCanvas canvasView;
+  private final ExecutorService detailExec =
+      Executors.newSingleThreadExecutor(
+          r -> {
+            Thread t = new Thread(r, "rosper-editor-detail");
+            t.setDaemon(true);
+            return t;
+          });
   private final TextView[] modeTabs = new TextView[TAB_COUNT];
   private final List<TextView> aspectChips = new ArrayList<>();
   private final List<LinearLayout> filterCards = new ArrayList<>();
@@ -171,7 +184,7 @@ final class PhotoEditor {
   private Bitmap filterThumb;
   private float[] autoEnhanceParams = new float[] {0f, 0f, 0f, 0f};
   private boolean autoEnhanceReady, pendingAutoApply;
-  private int sourceExportWidth, sourceExportHeight;
+  private volatile int trueSourceWidth, trueSourceHeight;
   private int activeTab = TAB_CROP;
   private int activeAdjustTool = 0;
   private int selectedAspectIdx = 0; // 0=Free, 1=Original, 2=1:1, 3=4:5, 4=4:3, 5=3:2, 6=16:9
@@ -202,8 +215,8 @@ final class PhotoEditor {
     this.onClose = onClose;
     this.onSaved = onSaved;
     if (initialPreview != null && !initialPreview.isRecycled()) {
-      this.sourceExportWidth = initialPreview.getWidth();
-      this.sourceExportHeight = initialPreview.getHeight();
+      this.trueSourceWidth = initialPreview.getWidth();
+      this.trueSourceHeight = initialPreview.getHeight();
     }
 
     surfaceColor = a.color(R.color.surface);
@@ -369,6 +382,28 @@ final class PhotoEditor {
     var dimsLp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
     dimsLp.bottomMargin = a.dp(10);
     previewWrap.addView(dimsBadge, dimsLp);
+
+    zoomBadge = Ui.label(a, "", 11, 0xFFFFFFFF);
+    zoomBadge.setTypeface(mediumTypeface);
+    zoomBadge.setFontFeatureSettings("tnum");
+    GradientDrawable zoomBg = Ui.shape(0xC01E1814, a.dp(12));
+    zoomBg.setStroke(Math.max(1, a.dp(0.75f)), 0x33FFFFFF);
+    zoomBadge.setBackground(zoomBg);
+    Ui.pad(zoomBadge, 11, 5, 11, 5);
+    zoomBadge.setVisibility(View.GONE);
+    zoomBadge.setOnClickListener(
+        v -> {
+          if (canvasView.currentZoom() > 1.05f) {
+            canvasView.resetInspectZoomAnimated();
+          } else {
+            canvasView.zoomToCoverAnimated();
+          }
+          a.haptic(zoomBadge, HapticFeedbackConstants.CLOCK_TICK);
+        });
+    var zoomLp = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.END);
+    zoomLp.setMarginEnd(a.dp(12));
+    zoomLp.bottomMargin = a.dp(10);
+    previewWrap.addView(zoomBadge, zoomLp);
 
     rootCol.addView(previewWrap, new LinearLayout.LayoutParams(-1, 0, 1f));
 
@@ -814,6 +849,7 @@ final class PhotoEditor {
   }
 
   private void disposeThumbnails() {
+    canvasView.disposeDetailResources();
     for (ImageView iv : filterThumbViews) iv.setImageDrawable(null);
     if (filterThumb != null && !filterThumb.isRecycled()) {
       filterThumb.recycle();
@@ -896,13 +932,10 @@ final class PhotoEditor {
               if (readyThumb != null && !readyThumb.isRecycled()) readyThumb.recycle();
               return;
             }
-            int[] exportDims =
-                PhotoEdit.exportSourceDimensions(
-                    probedDims[0], probedDims[1], PhotoEdit.MAX_EXPORT_EDGE);
             final Bitmap finalThumb = readyThumb;
             final float[] finalAuto = readyAuto;
-            final int exportW = exportDims[0];
-            final int exportH = exportDims[1];
+            final int probedW = probedDims[0];
+            final int probedH = probedDims[1];
             main.post(
                 () -> {
                   if (closed || forceClosed || a.isDestroyed()) {
@@ -927,10 +960,12 @@ final class PhotoEditor {
                       if (!autoApplied) toggleAutoEnhance();
                     }
                   }
-                  if (exportW > 0 && exportH > 0) {
-                    sourceExportWidth = exportW;
-                    sourceExportHeight = exportH;
+                  if (probedW > 0 && probedH > 0) {
+                    trueSourceWidth = probedW;
+                    trueSourceHeight = probedH;
+                    canvasView.onTrueDimensionsReady();
                     updateDimsBadge(false);
+                    updateZoomBadge();
                   }
                 });
           });
@@ -970,9 +1005,13 @@ final class PhotoEditor {
   }
 
   private static void probeSessionDimensions(Context ctx, Library.Item item, int[] outDims) {
-    try (Images.Session session = new Images.Session(ctx, item, PhotoEdit.MAX_EXPORT_EDGE, 1)) {
-      int w = session.info.optInt("output_width");
-      int h = session.info.optInt("output_height");
+    try (Images.Session session = new Images.Session(ctx, item, 64, 1)) {
+      int w = session.sourceWidth();
+      int h = session.sourceHeight();
+      if (w <= 0 || h <= 0) {
+        w = session.info.optInt("width", session.info.optInt("output_width"));
+        h = session.info.optInt("height", session.info.optInt("output_height"));
+      }
       if (w > 0 && h > 0) {
         outDims[0] = w;
         outDims[1] = h;
@@ -1672,15 +1711,15 @@ final class PhotoEditor {
     return panel;
   }
 
-  private float currentBrushWidthFrac() {
+  private float brushDiameterPx() {
     float t = Math.max(0f, Math.min(1f, markupSizeProgress / 100f));
-    return MIN_BRUSH_FRAC + (MAX_BRUSH_FRAC - MIN_BRUSH_FRAC) * t;
+    return a.dp(MIN_BRUSH_DP + (MAX_BRUSH_DP - MIN_BRUSH_DP) * t);
   }
 
   private void updateMarkupBrushDot() {
     if (markupBrushDot == null) return;
     int color = MARKUP_COLORS[markupColorIndex];
-    int px = Math.max(a.dp(4), Math.min(a.dp(22), a.dp(4 + (markupSizeProgress / 100f) * 18f)));
+    int px = Math.max(a.dp(3), Math.min(a.dp(24), Math.round(brushDiameterPx())));
     var lp = (FrameLayout.LayoutParams) markupBrushDot.getLayoutParams();
     lp.width = px;
     lp.height = px;
@@ -1866,17 +1905,28 @@ final class PhotoEditor {
     }
 
     canvasView.setCropModeAnimated(tab == TAB_CROP, prevTab != tab);
-    if (tab == TAB_CROP || tab == TAB_MARKUP) {
+    if ((tab == TAB_CROP || prevTab == TAB_CROP) && edit.hasCropOrOrientationEdits()) {
       canvasView.resetInspectZoomAnimated();
+    } else {
+      canvasView.clampZoomAndRefresh();
     }
     updateDimsBadge(prevTab != tab);
+    updateZoomBadge();
   }
 
   private float originalOrientedAspect() {
-    if (preview == null || preview.getWidth() <= 0 || preview.getHeight() <= 0) return 1f;
+    int baseW =
+        trueSourceWidth > 0
+            ? trueSourceWidth
+            : (preview != null && !preview.isRecycled() ? preview.getWidth() : 0);
+    int baseH =
+        trueSourceHeight > 0
+            ? trueSourceHeight
+            : (preview != null && !preview.isRecycled() ? preview.getHeight() : 0);
+    if (baseW <= 0 || baseH <= 0) return 1f;
     boolean swapped = edit.rotationDegrees % 180 != 0;
-    float w = swapped ? preview.getHeight() : preview.getWidth();
-    float h = swapped ? preview.getWidth() : preview.getHeight();
+    float w = swapped ? baseH : baseW;
+    float h = swapped ? baseW : baseH;
     return h > 0f ? w / h : 1f;
   }
 
@@ -1928,21 +1978,22 @@ final class PhotoEditor {
 
   private void updateDimsBadge(boolean animate) {
     int baseW =
-        sourceExportWidth > 0
-            ? sourceExportWidth
+        trueSourceWidth > 0
+            ? trueSourceWidth
             : (preview != null && !preview.isRecycled() ? preview.getWidth() : 0);
     int baseH =
-        sourceExportHeight > 0
-            ? sourceExportHeight
+        trueSourceHeight > 0
+            ? trueSourceHeight
             : (preview != null && !preview.isRecycled() ? preview.getHeight() : 0);
     boolean show = activeTab == TAB_CROP && baseW > 0 && baseH > 0;
     if (show) {
-      boolean swapped = edit.rotationDegrees % 180 != 0;
-      int ow = swapped ? baseH : baseW;
-      int oh = swapped ? baseW : baseH;
-      int cw = Math.max(1, Math.round((edit.cropRight - edit.cropLeft) * ow));
-      int ch = Math.max(1, Math.round((edit.cropBottom - edit.cropTop) * oh));
-      dimsBadge.setText(a.getString(R.string.editor_dims_format, cw, ch));
+      long maxPixels =
+          PhotoEdit.maxExportPixelsForHeap(
+              Runtime.getRuntime().maxMemory(), !edit.hasCropOrOrientationEdits());
+      int[] outDims =
+          PhotoEdit.computeExportOutputDimensions(
+              baseW, baseH, edit, PhotoEdit.MAX_EXPORT_DIMENSION, maxPixels);
+      dimsBadge.setText(a.getString(R.string.editor_dims_format, outDims[0], outDims[1]));
     }
     int dur = animate ? a.settings.duration(140) : 0;
     dimsBadge.animate().cancel();
@@ -1969,8 +2020,26 @@ final class PhotoEditor {
     }
   }
 
+  private void updateZoomBadge() {
+    if (zoomBadge == null || canvasView == null) return;
+    float z = canvasView.currentZoom();
+    float cover = canvasView.coverZoom();
+    if (z > 1.05f) {
+      zoomBadge.setText(String.format(Locale.ROOT, "%.1f× · Fit", z));
+      zoomBadge.setContentDescription("Reset zoom to fit");
+      zoomBadge.setVisibility(View.VISIBLE);
+    } else if (cover > 1.5f) {
+      zoomBadge.setText("Zoom in");
+      zoomBadge.setContentDescription("Zoom in to edit detail");
+      zoomBadge.setVisibility(View.VISIBLE);
+    } else {
+      zoomBadge.setVisibility(View.GONE);
+    }
+  }
+
   private void onEditMutated() {
     updateDimsBadge(false);
+    updateZoomBadge();
     updateToolbarButtons();
     canvasView.invalidate();
   }
@@ -2139,23 +2208,13 @@ final class PhotoEditor {
     try {
       a.ioExecutor.execute(
           () -> {
-            Bitmap full = null;
             Bitmap rendered = null;
-            boolean ownsFull = false;
             ContentResolver resolver = appCtx.getContentResolver();
             Uri pendingUri = null;
             try {
-              SaveSource source = decodeSourceForSave(appCtx);
-              byte[] jxlExif = source != null ? source.jxlExif() : null;
-              if (source != null && source.bitmap() != null) {
-                full = source.bitmap();
-                ownsFull = true;
-              } else if (preview != null && !preview.isRecycled()) {
-                full = preview;
-              } else {
-                throw new IOException("No image data available");
-              }
-              rendered = PhotoEdit.renderEditedBitmap(full, snapshot);
+              SaveResult result = decodeAndRenderForSave(appCtx, snapshot);
+              byte[] jxlExif = result != null ? result.jxlExif() : null;
+              rendered = result != null ? result.bitmap() : null;
               if (rendered == null) throw new IOException("Render failed");
               String displayName =
                   PhotoEdit.editedFileName(item.name(), System.currentTimeMillis() / 1000L);
@@ -2218,8 +2277,7 @@ final class PhotoEditor {
                             e.getMessage() != null ? ": " + e.getMessage() : ""));
                   });
             } finally {
-              if (rendered != null) rendered.recycle();
-              if (ownsFull && full != null) full.recycle();
+              if (rendered != null && !rendered.isRecycled()) rendered.recycle();
             }
           });
     } catch (RejectedExecutionException ignored) {
@@ -2315,45 +2373,256 @@ final class PhotoEditor {
     }
   }
 
-  private SaveSource decodeSourceForSave(Context ctx) {
-    if (!item.jxl()) {
-      try {
-        Bitmap decoded =
-            ImageDecoder.decodeBitmap(
-                Images.source(ctx, item),
-                (decoder, info, src) -> {
-                  decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
-                  int w = info.getSize().getWidth();
-                  int h = info.getSize().getHeight();
-                  int[] capped =
-                      PhotoEdit.exportSourceDimensions(w, h, PhotoEdit.MAX_EXPORT_EDGE);
-                  if (capped[0] != w || capped[1] != h) {
-                    decoder.setTargetSize(capped[0], capped[1]);
-                  }
-                });
-        if (decoded != null) return new SaveSource(decoded, null);
-      } catch (IOException | IllegalArgumentException | OutOfMemoryError ignored) {
+  @SuppressWarnings("deprecation")
+  private static BitmapRegionDecoder openRegionDecoderForUri(Context ctx, Uri uri)
+      throws IOException {
+    ContentResolver resolver = ctx.getContentResolver();
+    if (Build.VERSION.SDK_INT >= 31) {
+      try (ParcelFileDescriptor pfd = resolver.openFileDescriptor(uri, "r")) {
+        if (pfd != null) return BitmapRegionDecoder.newInstance(pfd);
       }
     }
-    if (item.cameraRaw()) {
-      try {
-        Bitmap raw = Images.rawPreview(ctx, item, PhotoEdit.MAX_EXPORT_EDGE);
-        if (raw != null) return new SaveSource(raw, null);
-      } catch (IOException | RuntimeException | OutOfMemoryError ignored) {
-      }
+    try (InputStream in = resolver.openInputStream(uri)) {
+      if (in != null) return BitmapRegionDecoder.newInstance(in, false);
     }
-    try (Images.Session session = new Images.Session(ctx, item, PhotoEdit.MAX_EXPORT_EDGE, 1)) {
-      byte[] jxlExif = null;
+    return null;
+  }
+
+  private static int readExifOrientation(Context ctx, Uri uri) {
+    try (InputStream in = ctx.getContentResolver().openInputStream(uri)) {
+      if (in != null) {
+        return new ExifInterface(in)
+            .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
+      }
+    } catch (IOException | RuntimeException ignored) {
+    }
+    return ExifInterface.ORIENTATION_NORMAL;
+  }
+
+  private SaveResult decodeAndRenderForSave(Context ctx, PhotoEdit snapshot) throws IOException {
+    int rawW = trueSourceWidth;
+    int rawH = trueSourceHeight;
+    if (rawW <= 0 || rawH <= 0) {
+      int[] probed = {0, 0};
       if (item.jxl()) {
-        try {
-          jxlExif = session.exifBytes();
-        } catch (IOException | RuntimeException ignored) {
+        probeSessionDimensions(ctx, item, probed);
+      } else {
+        probeBitmapFactoryDimensions(ctx, item.uri(), probed);
+        if (probed[0] <= 0 && !item.cameraRaw()) {
+          probeSessionDimensions(ctx, item, probed);
         }
       }
-      return new SaveSource(session.render(0), jxlExif);
-    } catch (Exception | OutOfMemoryError ignored) {
-      return null;
+      if (probed[0] > 0 && probed[1] > 0) {
+        rawW = probed[0];
+        rawH = probed[1];
+      }
     }
+    boolean singleBuffer = !snapshot.hasCropOrOrientationEdits();
+    long maxPixels =
+        PhotoEdit.maxExportPixelsForHeap(Runtime.getRuntime().maxMemory(), singleBuffer);
+    int[] targetDims =
+        rawW > 0 && rawH > 0
+            ? PhotoEdit.computeExportOutputDimensions(
+                rawW, rawH, snapshot, PhotoEdit.MAX_EXPORT_DIMENSION, maxPixels)
+            : new int[] {0, 0};
+    boolean useRegionPath =
+        !item.cameraRaw()
+            && rawW > 0
+            && rawH > 0
+            && (snapshot.hasCropOrOrientationEdits() || (long) rawW * rawH > maxPixels);
+
+    byte[] jxlExif = null;
+    OutOfMemoryError lastOom = null;
+    float[] scales = {1f, 0.75f, 0.55f, 0.40f};
+    for (float scale : scales) {
+      Bitmap intermediate = null;
+      Bitmap rendered = null;
+      try {
+        int outW = targetDims[0] > 0 ? Math.max(1, Math.round(targetDims[0] * scale)) : 0;
+        int outH = targetDims[1] > 0 ? Math.max(1, Math.round(targetDims[1] * scale)) : 0;
+
+        // 1) Region-cropped hi-res path (keeps native detail on tall/large photos!)
+        if (useRegionPath && outW > 0 && outH > 0) {
+          int[] reg = PhotoEdit.computeSourceRegionForCrop(rawW, rawH, snapshot, 4);
+          Rect regionInRaw = new Rect(reg[0], reg[1], reg[2], reg[3]);
+          boolean swapped = (snapshot.rotationDegrees % 180) != 0;
+          float orientedW = swapped ? rawH : rawW;
+          float orientedH = swapped ? rawW : rawH;
+          float cropW = Math.max(1f, (snapshot.cropRight - snapshot.cropLeft) * orientedW);
+          float cropH = Math.max(1f, (snapshot.cropBottom - snapshot.cropTop) * orientedH);
+          float outScale = Math.max(outW / cropW, outH / cropH);
+          int reqW =
+              Math.max(
+                  1, Math.min(PhotoEdit.MAX_EXPORT_DIMENSION, Math.round(regionInRaw.width() * outScale)));
+          int reqH =
+              Math.max(
+                  1,
+                  Math.min(PhotoEdit.MAX_EXPORT_DIMENSION, Math.round(regionInRaw.height() * outScale)));
+          if (item.jxl()) {
+            try (Images.Session session = new Images.Session(ctx, item, 256, 1)) {
+              if (jxlExif == null) {
+                try {
+                  jxlExif = session.exifBytes();
+                } catch (IOException | RuntimeException ignored) {
+                }
+              }
+              intermediate =
+                  session.detail(regionInRaw, reqW, reqH, PhotoEdit.MAX_EXPORT_DIMENSION);
+            } catch (Exception ignored) {
+              intermediate = null;
+            }
+          } else {
+            BitmapRegionDecoder decoder = null;
+            try {
+              int orientation = readExifOrientation(ctx, item.uri());
+              decoder = openRegionDecoderForUri(ctx, item.uri());
+              if (decoder != null) {
+                int decRawW = decoder.getWidth();
+                int decRawH = decoder.getHeight();
+                boolean orientSwapped = orientation >= 5 && orientation <= 8;
+                int orientW = orientSwapped ? decRawH : decRawW;
+                int orientH = orientSwapped ? decRawW : decRawH;
+                if (orientW == rawW && orientH == rawH) {
+                  Rect rawArea =
+                      Images.mapOrientedRectToRaw(regionInRaw, decRawW, decRawH, orientation);
+                  if (!rawArea.isEmpty()) {
+                    int sample =
+                        Images.detailRegionSampleSize(
+                            rawArea.width(),
+                            rawArea.height(),
+                            outScale,
+                            PhotoEdit.MAX_EXPORT_DIMENSION);
+                    BitmapFactory.Options opts = new BitmapFactory.Options();
+                    opts.inSampleSize = sample;
+                    opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                    Bitmap rawChunk = decoder.decodeRegion(rawArea, opts);
+                    if (rawChunk != null) {
+                      intermediate =
+                          orientation > 1
+                              ? Images.applyExifOrientation(rawChunk, orientation)
+                              : rawChunk;
+                    }
+                  }
+                }
+              }
+            } catch (Exception ignored) {
+              intermediate = null;
+            } finally {
+              if (decoder != null) decoder.recycle();
+            }
+          }
+          if (intermediate != null) {
+            rendered =
+                PhotoEdit.renderEditedRegionBitmap(
+                    intermediate, rawW, rawH, regionInRaw, snapshot, outW, outH);
+            if (rendered != null) {
+              return new SaveResult(rendered, jxlExif);
+            }
+          }
+        }
+
+        // 2) Full-image pixel-budget path (supports single-buffer in-place filtering!)
+        long scaledBudget = Math.max(4_000_000L, Math.round(maxPixels * scale * scale));
+        int[] srcDims =
+            rawW > 0 && rawH > 0
+                ? PhotoEdit.exportSourceDimensionsForBudget(
+                    rawW, rawH, PhotoEdit.MAX_EXPORT_DIMENSION, scaledBudget)
+                : new int[] {0, 0};
+        if (!item.jxl()) {
+          final int targetW = srcDims[0];
+          final int targetH = srcDims[1];
+          try {
+            intermediate =
+                ImageDecoder.decodeBitmap(
+                    Images.source(ctx, item),
+                    (decoder, info, src) -> {
+                      decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                      if (singleBuffer) decoder.setMutableRequired(true);
+                      int w = info.getSize().getWidth();
+                      int h = info.getSize().getHeight();
+                      int[] capped =
+                          PhotoEdit.exportSourceDimensionsForBudget(
+                              w, h, PhotoEdit.MAX_EXPORT_DIMENSION, scaledBudget);
+                      if (targetW > 0 && targetH > 0 && (targetW < w || targetH < h)) {
+                        decoder.setTargetSize(targetW, targetH);
+                      } else if (capped[0] != w || capped[1] != h) {
+                        decoder.setTargetSize(capped[0], capped[1]);
+                      }
+                    });
+          } catch (IOException | IllegalArgumentException ignored) {
+            intermediate = null;
+          }
+          if (intermediate != null) {
+            if (singleBuffer && intermediate.isMutable()) {
+              rendered = PhotoEdit.renderEditedBitmapInPlace(intermediate, snapshot);
+              if (rendered == intermediate) {
+                intermediate = null; // Ownership transferred to SaveResult
+                return new SaveResult(rendered, jxlExif);
+              }
+            } else {
+              rendered = PhotoEdit.renderEditedBitmap(intermediate, snapshot);
+            }
+            if (rendered != null) return new SaveResult(rendered, jxlExif);
+          }
+        }
+        if (item.cameraRaw()) {
+          int rawEdge =
+              srcDims[0] > 0 && srcDims[1] > 0
+                  ? Math.max(srcDims[0], srcDims[1])
+                  : PhotoEdit.MAX_EXPORT_EDGE;
+          try {
+            intermediate = Images.rawPreview(ctx, item, rawEdge);
+          } catch (IOException | RuntimeException ignored) {
+            intermediate = null;
+          }
+          if (intermediate != null) {
+            rendered = PhotoEdit.renderEditedBitmap(intermediate, snapshot);
+            if (rendered != null) return new SaveResult(rendered, jxlExif);
+          }
+        }
+        int sessionEdge =
+            srcDims[0] > 0 && srcDims[1] > 0
+                ? Math.max(srcDims[0], srcDims[1])
+                : PhotoEdit.MAX_EXPORT_EDGE;
+        try (Images.Session session = new Images.Session(ctx, item, sessionEdge, 1)) {
+          if (item.jxl() && jxlExif == null) {
+            try {
+              jxlExif = session.exifBytes();
+            } catch (IOException | RuntimeException ignored) {
+            }
+          }
+          intermediate = session.render(0);
+        } catch (Exception ignored) {
+          intermediate = null;
+        }
+        if (intermediate != null) {
+          rendered = PhotoEdit.renderEditedBitmap(intermediate, snapshot);
+          if (rendered != null) return new SaveResult(rendered, jxlExif);
+        }
+        break; // Non-OOM failure; fall back to preview below.
+      } catch (OutOfMemoryError oom) {
+        lastOom = oom;
+        if (rendered != null && rendered != intermediate && !rendered.isRecycled()) {
+          rendered.recycle();
+        }
+        rendered = null;
+        if (intermediate != null && !intermediate.isRecycled()) {
+          intermediate.recycle();
+        }
+        intermediate = null;
+        System.gc();
+      } finally {
+        if (intermediate != null && !intermediate.isRecycled()) {
+          intermediate.recycle();
+        }
+      }
+    }
+    if (preview != null && !preview.isRecycled()) {
+      Bitmap rendered = PhotoEdit.renderEditedBitmap(preview, snapshot);
+      if (rendered != null) return new SaveResult(rendered, jxlExif);
+    }
+    if (lastOom != null) throw lastOom;
+    throw new IOException("No image data available");
   }
 
   void requestClose() {
@@ -2394,6 +2663,7 @@ final class PhotoEditor {
     beforeBadge.animate().setListener(null).setUpdateListener(null).cancel();
     savingPill.animate().setListener(null).setUpdateListener(null).cancel();
     dimsBadge.animate().setListener(null).setUpdateListener(null).cancel();
+    zoomBadge.animate().setListener(null).setUpdateListener(null).cancel();
     filterStrengthRow.animate().setListener(null).setUpdateListener(null).cancel();
     for (LinearLayout card : filterCards) card.animate().cancel();
     for (FrameLayout swatch : markupSwatchViews) swatch.animate().cancel();
@@ -2786,9 +3056,14 @@ final class PhotoEditor {
     private final Paint liveStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path liveStrokePath = new Path();
     private final Matrix drawMatrix = new Matrix();
+    private final Matrix invDrawMatrix = new Matrix();
+    private final Matrix detailMatrix = new Matrix();
     private final RectF displayRect = new RectF();
+    private final RectF displayScreenRect = new RectF();
     private final RectF cropScreen = new RectF();
+    private final RectF cropOverlayRect = new RectF();
     private final RectF vigRect = new RectF();
+    private final RectF tmpVisibleRect = new RectF();
     private final ColorMatrix colorMatrix = new ColorMatrix();
     private ColorMatrixColorFilter activeFilter;
     private Shader cachedVigShader;
@@ -2801,9 +3076,14 @@ final class PhotoEditor {
     private float orientedScreenW, orientedScreenH;
     private float lastFrameL, lastFrameT, lastFrameW = 1f, lastFrameH = 1f;
     private HistoryState cropStartSnapshot;
+    private long cropTouchDownMs;
+    private float cropTouchStartX, cropTouchStartY;
+    private boolean cropMovedFar;
 
     // Live markup stroke buffer (primitive array to avoid per-move allocations at 120 Hz)
     private boolean drawingStroke;
+    private long strokeDownMs;
+    private float lastStrokeScreenX, lastStrokeScreenY;
     private HistoryState strokeStartSnapshot;
     private int activeStrokeColor;
     private float activeStrokeWidthFrac;
@@ -2811,8 +3091,30 @@ final class PhotoEditor {
     private int activeStrokeLen;
 
     private final GestureDetector inspectDetector;
-    private ValueAnimator animDriver;
+    private final GestureDetector cropTapDetector;
+    private final ScaleGestureDetector scaleDetector;
+    private boolean pinching;
+    private float prevFocusX, prevFocusY;
+    private long lastPinchEndMs;
     private boolean draggingCrop, draggingInspect, canvasLockHeld;
+    private boolean panGestureOnCrop;
+
+    // Hi-res zoomed detail tile overlay (main-thread bitmap; decoder/session exclusively on detailExec)
+    private Bitmap detailTile;
+    private final Rect detailSrcRect = new Rect();
+    private int detailTileW, detailTileH;
+    private int detailGen;
+    private volatile boolean detailDisposed;
+    private boolean detailPendingImmediate;
+    private final Runnable detailDebounceTask = () -> dispatchDetailTileLoad(detailPendingImmediate);
+    // Accessed exclusively on detailExec:
+    private BitmapRegionDecoder editorRegionDecoder;
+    private int editorRegionOrientation = ExifInterface.ORIENTATION_NORMAL;
+    private boolean editorRegionFailed;
+    private Images.Session editorJxlSession;
+    private boolean editorJxlFailed;
+
+    private ValueAnimator animDriver;
 
     // 1. Discrete 90-degree rotation
     private boolean rotAnimating;
@@ -2908,24 +3210,16 @@ final class PhotoEditor {
 
                 @Override
                 public boolean onDoubleTap(MotionEvent e) {
-                  if (inspectZoomTarget > 1.05f || inspectZoom > 1.05f) {
-                    animateInspectTo(1f, 0f, 0f);
-                  } else {
-                    float cx = getWidth() * 0.5f, cy = getHeight() * 0.5f;
-                    float targetX = (cx - e.getX()) * 1.5f;
-                    float targetY = (cy - e.getY()) * 1.5f;
-                    float maxPanX = Math.max(0f, displayRect.width() * 0.5f * 1.5f);
-                    float maxPanY = Math.max(0f, displayRect.height() * 0.5f * 1.5f);
-                    targetX = Math.max(-maxPanX, Math.min(maxPanX, targetX));
-                    targetY = Math.max(-maxPanY, Math.min(maxPanY, targetY));
-                    animateInspectTo(2.5f, targetX, targetY);
-                  }
+                  toggleDoubleTapZoom(e.getX(), e.getY());
                   c.haptic(EditorCanvas.this, HapticFeedbackConstants.CLOCK_TICK);
                   return true;
                 }
 
                 @Override
                 public boolean onScroll(MotionEvent a, MotionEvent b, float dx, float dy) {
+                  if (pinching || SystemClock.uptimeMillis() - lastPinchEndMs < 120) {
+                    return false;
+                  }
                   if (inspectZoom > 1.05f) {
                     inspectAnimating = false;
                     inspectZoomTarget = inspectZoom;
@@ -2940,12 +3234,203 @@ final class PhotoEditor {
                     inspectPanYTarget = inspectPanY;
                     pulseRefreshLock();
                     invalidate();
+                    scheduleDetailTileLoad(false);
                     return true;
                   }
                   return false;
                 }
               });
+      cropTapDetector =
+          new GestureDetector(
+              c,
+              new GestureDetector.SimpleOnGestureListener() {
+                @Override
+                public boolean onDoubleTap(MotionEvent e) {
+                  if (activeHandle != HANDLE_NONE && activeHandle != HANDLE_MOVE) return false;
+                  cancelActiveCropDragWithoutHistory();
+                  toggleDoubleTapZoom(e.getX(), e.getY());
+                  c.haptic(EditorCanvas.this, HapticFeedbackConstants.CLOCK_TICK);
+                  return true;
+                }
+              });
+      scaleDetector =
+          new ScaleGestureDetector(
+              c,
+              new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                @Override
+                public boolean onScaleBegin(ScaleGestureDetector detector) {
+                  pinching = true;
+                  prevFocusX = detector.getFocusX();
+                  prevFocusY = detector.getFocusY();
+                  inspectAnimating = false;
+                  inspectZoomTarget = inspectZoom;
+                  inspectPanXTarget = inspectPanX;
+                  inspectPanYTarget = inspectPanY;
+                  long now = SystemClock.uptimeMillis();
+                  if (activeTab == TAB_CROP
+                      && activeHandle != HANDLE_NONE
+                      && (now - cropTouchDownMs < 160 || !cropMovedFar)) {
+                    cancelActiveCropDragWithoutHistory();
+                  }
+                  if (activeTab == TAB_MARKUP
+                      && drawingStroke
+                      && (activeStrokeLen <= 12 || now - strokeDownMs < 160)) {
+                    discardActiveStroke();
+                  }
+                  draggingInspect = true;
+                  updateRefreshLock();
+                  return true;
+                }
+
+                @Override
+                public boolean onScale(ScaleGestureDetector detector) {
+                  float factor = detector.getScaleFactor();
+                  if (!Float.isFinite(factor) || factor <= 0f) return false;
+                  float prevZoom = Math.max(0.5f, inspectZoom);
+                  float nextZoom = Math.max(1f, Math.min(maxZoom(), prevZoom * factor));
+                  float ratio = nextZoom / prevZoom;
+                  float fx = detector.getFocusX();
+                  float fy = detector.getFocusY();
+                  float dfx = fx - prevFocusX;
+                  float dfy = fy - prevFocusY;
+                  prevFocusX = fx;
+                  prevFocusY = fy;
+                  float cx = getWidth() * 0.5f;
+                  float cy = getHeight() * 0.5f;
+                  inspectPanX = (fx - cx) - ((fx - cx) - inspectPanX) * ratio + dfx;
+                  inspectPanY = (fy - cy) - ((fy - cy) - inspectPanY) * ratio + dfy;
+                  inspectZoom = nextZoom;
+                  clampInspectPan();
+                  inspectZoomTarget = inspectZoom;
+                  inspectPanXTarget = inspectPanX;
+                  inspectPanYTarget = inspectPanY;
+                  pulseRefreshLock();
+                  invalidate();
+                  updateZoomBadge();
+                  scheduleDetailTileLoad(false);
+                  return true;
+                }
+
+                @Override
+                public void onScaleEnd(ScaleGestureDetector detector) {
+                  pinching = false;
+                  draggingInspect = false;
+                  lastPinchEndMs = SystemClock.uptimeMillis();
+                  if (inspectZoom < 1.04f) {
+                    animateInspectTo(1f, 0f, 0f);
+                  } else {
+                    clampInspectPan();
+                    inspectPanXTarget = inspectPanX;
+                    inspectPanYTarget = inspectPanY;
+                    scheduleDetailTileLoad(true);
+                  }
+                  updateRefreshLock();
+                  updateZoomBadge();
+                }
+              });
+      scaleDetector.setQuickScaleEnabled(false);
       invalidateFilterOnly();
+    }
+
+    float currentZoom() {
+      return inspectZoom;
+    }
+
+    float coverZoom() {
+      if (displayRect.isEmpty() || getWidth() <= 0 || getHeight() <= 0) return 1f;
+      float availW = Math.max(1f, getWidth() - padPx * 2f);
+      float availH = Math.max(1f, getHeight() - padPx * 2f);
+      return Math.max(1f, Math.max(availW / displayRect.width(), availH / displayRect.height()));
+    }
+
+    float maxZoom() {
+      float cover = coverZoom();
+      float srcScale = 1f;
+      int tw = trueSourceWidth;
+      int th = trueSourceHeight;
+      if (tw > 0 && th > 0 && !displayRect.isEmpty()) {
+        boolean swapped = (edit.rotationDegrees % 180) != 0;
+        float ow = swapped ? th : tw;
+        float oh = swapped ? tw : th;
+        srcScale = Math.max(ow / Math.max(1f, displayRect.width()), oh / Math.max(1f, displayRect.height()));
+      }
+      return Math.max(8f, Math.min(64f, Math.max(cover * 3f, srcScale * 2.5f)));
+    }
+
+    private float doubleTapZoom() {
+      float cover = coverZoom();
+      if (cover > 1.35f) {
+        return Math.min(maxZoom(), Math.max(2.5f, cover));
+      }
+      return 2.5f;
+    }
+
+    private void toggleDoubleTapZoom(float focusX, float focusY) {
+      if (inspectZoomTarget > 1.05f || inspectZoom > 1.05f) {
+        animateInspectTo(1f, 0f, 0f);
+      } else {
+        zoomToPointAnimated(doubleTapZoom(), focusX, focusY);
+      }
+    }
+
+    void zoomToCoverAnimated() {
+      float target = Math.min(maxZoom(), Math.max(2f, coverZoom()));
+      animateInspectTo(target, 0f, 0f);
+    }
+
+    private void zoomToPointAnimated(float targetZoom, float focusX, float focusY) {
+      float z = Math.max(1f, Math.min(maxZoom(), targetZoom));
+      float cx = getWidth() * 0.5f;
+      float cy = getHeight() * 0.5f;
+      float tx = (cx - focusX) * (z - 1f);
+      float ty = (cy - focusY) * (z - 1f);
+      float[] clamped = computeClampedPan(z, tx, ty);
+      animateInspectTo(z, clamped[0], clamped[1]);
+    }
+
+    void onTrueDimensionsReady() {
+      invalidate();
+      updateZoomBadge();
+      if (inspectZoom > 1.08f) {
+        scheduleDetailTileLoad(true);
+      }
+    }
+
+    void clampZoomAndRefresh() {
+      clampInspectPan();
+      inspectPanXTarget = inspectPanX;
+      inspectPanYTarget = inspectPanY;
+      invalidate();
+      if (inspectZoom > 1.08f) {
+        scheduleDetailTileLoad(true);
+      }
+    }
+
+    private void discardActiveStroke() {
+      drawingStroke = false;
+      activeStrokeLen = 0;
+      activeStrokeColor = 0;
+      strokeStartSnapshot = null;
+      updateRefreshLock();
+      invalidate();
+    }
+
+    private void cancelActiveCropDragWithoutHistory() {
+      if (activeHandle == HANDLE_NONE && !draggingCrop) return;
+      if (cropStartSnapshot != null) {
+        restoreState(cropStartSnapshot);
+        cropStartSnapshot = null;
+        snapCropToEdit();
+        updateDimsBadge(false);
+        updateToolbarButtons();
+      }
+      activeHandle = HANDLE_NONE;
+      activePointerId = MotionEvent.INVALID_POINTER_ID;
+      draggingCrop = false;
+      cropMovedFar = false;
+      setRuleOfThirds(false, true);
+      updateRefreshLock();
+      invalidate();
     }
 
     private boolean hasActiveCanvasAnimations() {
@@ -3191,12 +3676,19 @@ final class PhotoEditor {
           inspectZoom = inspectZoomTarget;
           inspectPanX = inspectPanXTarget;
           inspectPanY = inspectPanYTarget;
+          updateZoomBadge();
+          if (inspectZoom > 1.08f) {
+            scheduleDetailTileLoad(true);
+          } else {
+            clearDetailTile();
+          }
         } else {
           float e = Motion.EMPHASIZED.getInterpolation(frac);
           inspectZoom = inspectZoomFrom + (inspectZoomTarget - inspectZoomFrom) * e;
           inspectPanX = inspectPanXFrom + (inspectPanXTarget - inspectPanXFrom) * e;
           inspectPanY = inspectPanYFrom + (inspectPanYTarget - inspectPanYFrom) * e;
           anyActive = true;
+          updateZoomBadge();
         }
       }
 
@@ -3258,6 +3750,9 @@ final class PhotoEditor {
         inspectPanY = inspectPanYTarget = targetPanY;
         ensureAnimDriver();
         invalidate();
+        updateZoomBadge();
+        if (inspectZoom > 1.08f) scheduleDetailTileLoad(true);
+        else clearDetailTile();
         return;
       }
       inspectZoomFrom = inspectZoom;
@@ -3434,10 +3929,20 @@ final class PhotoEditor {
       activePointerId = MotionEvent.INVALID_POINTER_ID;
       draggingCrop = false;
       draggingInspect = false;
+      pinching = false;
+      panGestureOnCrop = false;
       drawingStroke = false;
       activeStrokeLen = 0;
       activeStrokeColor = 0;
       releaseRefreshLock();
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+      super.onSizeChanged(w, h, oldw, oldh);
+      if (w > 0 && h > 0) {
+        post(PhotoEditor.this::updateZoomBadge);
+      }
     }
 
     @Override
@@ -3458,11 +3963,270 @@ final class PhotoEditor {
       invalidate();
     }
 
+    private float[] computeClampedPan(float zoom, float panX, float panY) {
+      int vw = getWidth(), vh = getHeight();
+      if (vw <= 0 || vh <= 0 || displayRect.isEmpty()) return new float[] {0f, 0f};
+      float availW = Math.max(1f, vw - padPx * 2f);
+      float availH = Math.max(1f, vh - padPx * 2f);
+      float scaledW = displayRect.width() * zoom;
+      float scaledH = displayRect.height() * zoom;
+      float margin = activeTab == TAB_CROP ? padPx : 0f;
+      float maxPanX = Math.max(0f, (scaledW - availW) * 0.5f + (scaledW > availW ? margin : 0f));
+      float maxPanY = Math.max(0f, (scaledH - availH) * 0.5f + (scaledH > availH ? margin : 0f));
+      return new float[] {
+        Math.max(-maxPanX, Math.min(maxPanX, panX)),
+        Math.max(-maxPanY, Math.min(maxPanY, panY))
+      };
+    }
+
     private void clampInspectPan() {
-      float maxPanX = Math.max(0f, displayRect.width() * 0.5f * (inspectZoom - 1f));
-      float maxPanY = Math.max(0f, displayRect.height() * 0.5f * (inspectZoom - 1f));
-      inspectPanX = Math.max(-maxPanX, Math.min(maxPanX, inspectPanX));
-      inspectPanY = Math.max(-maxPanY, Math.min(maxPanY, inspectPanY));
+      float[] clamped = computeClampedPan(inspectZoom, inspectPanX, inspectPanY);
+      inspectPanX = clamped[0];
+      inspectPanY = clamped[1];
+    }
+
+    private float toScreenX(float x) {
+      if (inspectZoom <= 1.005f) return x;
+      float cx = getWidth() * 0.5f;
+      return cx + (x - cx) * inspectZoom + inspectPanX;
+    }
+
+    private float toScreenY(float y) {
+      if (inspectZoom <= 1.005f) return y;
+      float cy = getHeight() * 0.5f;
+      return cy + (y - cy) * inspectZoom + inspectPanY;
+    }
+
+    private float fromScreenX(float sx) {
+      if (inspectZoom <= 1.005f) return sx;
+      float cx = getWidth() * 0.5f;
+      return cx + (sx - inspectPanX - cx) / inspectZoom;
+    }
+
+    private float fromScreenY(float sy) {
+      if (inspectZoom <= 1.005f) return sy;
+      float cy = getHeight() * 0.5f;
+      return cy + (sy - inspectPanY - cy) / inspectZoom;
+    }
+
+    private void clearDetailTile() {
+      detailGen++;
+      main.removeCallbacks(detailDebounceTask);
+      if (detailTile != null && !detailTile.isRecycled()) {
+        detailTile.recycle();
+      }
+      detailTile = null;
+      detailSrcRect.setEmpty();
+      detailTileW = 0;
+      detailTileH = 0;
+    }
+
+    void disposeDetailResources() {
+      detailDisposed = true;
+      clearDetailTile();
+      try {
+        detailExec.execute(
+            () -> {
+              if (editorRegionDecoder != null) {
+                editorRegionDecoder.recycle();
+                editorRegionDecoder = null;
+              }
+              if (editorJxlSession != null) {
+                editorJxlSession.close();
+                editorJxlSession = null;
+              }
+            });
+      } catch (RejectedExecutionException ignored) {
+      }
+      detailExec.shutdown();
+    }
+
+    private void scheduleDetailTileLoad(boolean immediate) {
+      if (detailDisposed || closed || forceClosed || preview == null || preview.isRecycled()) return;
+      if (item.cameraRaw() || inspectZoom <= 1.08f) {
+        if (inspectZoom <= 1.05f) clearDetailTile();
+        return;
+      }
+      int tw = trueSourceWidth;
+      int th = trueSourceHeight;
+      int pw = preview.getWidth();
+      int ph = preview.getHeight();
+      if (tw <= 0 || th <= 0 || (long) tw * th <= Math.round((double) pw * ph * 1.25)) return;
+      main.removeCallbacks(detailDebounceTask);
+      detailPendingImmediate = immediate;
+      if (immediate) {
+        dispatchDetailTileLoad(true);
+      } else {
+        main.postDelayed(detailDebounceTask, 60L);
+      }
+    }
+
+    private void dispatchDetailTileLoad(boolean immediate) {
+      if (detailDisposed || closed || forceClosed || preview == null || preview.isRecycled()) return;
+      int vw = getWidth();
+      int vh = getHeight();
+      if (vw <= 0 || vh <= 0 || displayRect.isEmpty()) return;
+      int tw = trueSourceWidth;
+      int th = trueSourceHeight;
+      int pw = preview.getWidth();
+      int ph = preview.getHeight();
+      if (tw <= 0 || th <= 0 || pw <= 0 || ph <= 0) return;
+      if (!drawMatrix.invert(invDrawMatrix)) return;
+
+      // Map visible viewport into unzoomed canvas coords, then into preview bitmap coords.
+      tmpVisibleRect.set(
+          fromScreenX(0f), fromScreenY(0f), fromScreenX(vw), fromScreenY(vh));
+      if (!tmpVisibleRect.intersect(displayRect)) return;
+      invDrawMatrix.mapRect(tmpVisibleRect);
+
+      float scaleX = (float) tw / pw;
+      float scaleY = (float) th / ph;
+      float visSrcL = Math.max(0f, tmpVisibleRect.left * scaleX);
+      float visSrcT = Math.max(0f, tmpVisibleRect.top * scaleY);
+      float visSrcR = Math.min(tw, tmpVisibleRect.right * scaleX);
+      float visSrcB = Math.min(th, tmpVisibleRect.bottom * scaleY);
+      float visSrcW = visSrcR - visSrcL;
+      float visSrcH = visSrcB - visSrcT;
+      if (visSrcW < 4f || visSrcH < 4f) return;
+
+      float reqScreenScale = Math.max(vw / Math.max(1f, visSrcW), vh / Math.max(1f, visSrcH));
+      float desiredScale = Math.min(1f, reqScreenScale);
+      if (detailTile != null
+          && !detailTile.isRecycled()
+          && !detailSrcRect.isEmpty()
+          && detailSrcRect.left <= visSrcL + 2f
+          && detailSrcRect.top <= visSrcT + 2f
+          && detailSrcRect.right >= visSrcR - 2f
+          && detailSrcRect.bottom >= visSrcB - 2f) {
+        float tileDensity = (float) detailTileW / Math.max(1, detailSrcRect.width());
+        if (tileDensity >= desiredScale * 0.72f) {
+          return;
+        }
+      }
+
+      // Pad visible source rect by 30% so small pans stay crisp.
+      float padX = visSrcW * 0.30f;
+      float padY = visSrcH * 0.30f;
+      int reqL = Math.max(0, (int) Math.floor(visSrcL - padX));
+      int reqT = Math.max(0, (int) Math.floor(visSrcT - padY));
+      int reqR = Math.min(tw, (int) Math.ceil(visSrcR + padX));
+      int reqB = Math.min(th, (int) Math.ceil(visSrcB + padY));
+      if (reqR <= reqL || reqB <= reqT) return;
+      final Rect reqRect = new Rect(reqL, reqT, reqR, reqB);
+      final int reqW = Math.max(1, Math.min(2048, Math.round(reqRect.width() * desiredScale)));
+      final int reqH = Math.max(1, Math.min(2048, Math.round(reqRect.height() * desiredScale)));
+      final int gen = ++detailGen;
+      final Context appCtx = a.getApplicationContext();
+      final Library.Item sourceItem = item;
+      final int expectedW = tw;
+      final int expectedH = th;
+
+      try {
+        detailExec.execute(
+            () -> {
+              if (detailDisposed || closed || gen != detailGen) return;
+              Bitmap decoded = null;
+              try {
+                if (sourceItem.jxl()) {
+                  if (editorJxlFailed) return;
+                  if (editorJxlSession == null) {
+                    editorJxlSession = new Images.Session(appCtx, sourceItem, 256, 1);
+                    editorJxlSession.warmDetail();
+                  }
+                  if (detailDisposed || closed || gen != detailGen) return;
+                  decoded = editorJxlSession.detail(reqRect, reqW, reqH, 2048);
+                } else {
+                  if (editorRegionFailed) return;
+                  if (editorRegionDecoder == null || editorRegionDecoder.isRecycled()) {
+                    editorRegionOrientation = readExifOrientation(appCtx, sourceItem.uri());
+                    editorRegionDecoder = openRegionDecoderForUri(appCtx, sourceItem.uri());
+                    if (editorRegionDecoder == null) {
+                      editorRegionFailed = true;
+                      return;
+                    }
+                  }
+                  if (detailDisposed || closed || gen != detailGen) return;
+                  int decRawW = editorRegionDecoder.getWidth();
+                  int decRawH = editorRegionDecoder.getHeight();
+                  boolean orientSwapped =
+                      editorRegionOrientation >= 5 && editorRegionOrientation <= 8;
+                  int orientW = orientSwapped ? decRawH : decRawW;
+                  int orientH = orientSwapped ? decRawW : decRawH;
+                  if (orientW != expectedW || orientH != expectedH) {
+                    editorRegionFailed = true;
+                    return;
+                  }
+                  Rect rawArea =
+                      Images.mapOrientedRectToRaw(
+                          reqRect, decRawW, decRawH, editorRegionOrientation);
+                  if (rawArea.isEmpty()) return;
+                  float reqScale = Math.min((float) reqW / reqRect.width(), (float) reqH / reqRect.height());
+                  int sample =
+                      Images.detailRegionSampleSize(rawArea.width(), rawArea.height(), reqScale, 2048);
+                  BitmapFactory.Options opts = new BitmapFactory.Options();
+                  opts.inSampleSize = sample;
+                  Bitmap raw = editorRegionDecoder.decodeRegion(rawArea, opts);
+                  if (raw != null) {
+                    decoded =
+                        editorRegionOrientation > 1
+                            ? Images.applyExifOrientation(raw, editorRegionOrientation)
+                            : raw;
+                    Images.stripGainmap(decoded);
+                  }
+                }
+              } catch (Exception | OutOfMemoryError ignored) {
+                if (decoded != null && !decoded.isRecycled()) decoded.recycle();
+                decoded = null;
+                if (sourceItem.jxl()) editorJxlFailed = true;
+                else editorRegionFailed = true;
+              }
+              if (decoded == null) return;
+              if (detailDisposed || closed || gen != detailGen) {
+                decoded.recycle();
+                return;
+              }
+              final Bitmap readyTile = decoded;
+              main.post(
+                  () -> {
+                    if (detailDisposed || closed || forceClosed || gen != detailGen) {
+                      readyTile.recycle();
+                      return;
+                    }
+                    Bitmap old = detailTile;
+                    detailTile = readyTile;
+                    detailSrcRect.set(reqRect);
+                    detailTileW = readyTile.getWidth();
+                    detailTileH = readyTile.getHeight();
+                    if (old != null && old != readyTile && !old.isRecycled()) {
+                      old.recycle();
+                    }
+                    invalidate();
+                  });
+            });
+      } catch (RejectedExecutionException ignored) {
+      }
+    }
+
+    private void drawDetailTileIfAvailable(Canvas canvas, int previewW, int previewH) {
+      if (detailTile == null
+          || detailTile.isRecycled()
+          || detailSrcRect.isEmpty()
+          || trueSourceWidth <= 0
+          || trueSourceHeight <= 0
+          || previewW <= 0
+          || previewH <= 0
+          || inspectZoom <= 1.04f) {
+        return;
+      }
+      float sx = (float) previewW / trueSourceWidth;
+      float sy = (float) previewH / trueSourceHeight;
+      detailMatrix.reset();
+      detailMatrix.postScale(
+          (detailSrcRect.width() * sx) / Math.max(1, detailTile.getWidth()),
+          (detailSrcRect.height() * sy) / Math.max(1, detailTile.getHeight()));
+      detailMatrix.postTranslate(detailSrcRect.left * sx, detailSrcRect.top * sy);
+      detailMatrix.postConcat(drawMatrix);
+      canvas.drawBitmap(detailTile, detailMatrix, imagePaint);
     }
 
     @Override
@@ -3485,7 +4249,14 @@ final class PhotoEditor {
         drawMatrix.postScale(scale, scale);
         drawMatrix.postTranslate(displayRect.left, displayRect.top);
         imagePaint.setColorFilter(null);
+        int saveBefore = canvas.save();
+        if (inspectZoom > 1.005f) {
+          canvas.translate(inspectPanX, inspectPanY);
+          canvas.scale(inspectZoom, inspectZoom, vw * 0.5f, vh * 0.5f);
+        }
         canvas.drawBitmap(preview, drawMatrix, imagePaint);
+        drawDetailTileIfAvailable(canvas, sw, sh);
+        canvas.restoreToCount(saveBefore);
         return;
       }
 
@@ -3548,6 +4319,14 @@ final class PhotoEditor {
       float cb = dTop + ((visCropB - frameT) / frameH) * drawH;
       cropScreen.set(cl, ct, cr, cb);
 
+      displayScreenRect.set(
+          toScreenX(displayRect.left),
+          toScreenY(displayRect.top),
+          toScreenX(displayRect.right),
+          toScreenY(displayRect.bottom));
+      cropOverlayRect.set(
+          toScreenX(cl), toScreenY(ct), toScreenX(cr), toScreenY(cb));
+
       int save = canvas.save();
       if (inspectZoom > 1.005f) {
         canvas.translate(inspectPanX, inspectPanY);
@@ -3555,28 +4334,46 @@ final class PhotoEditor {
       }
       canvas.clipRect(displayRect);
       canvas.drawBitmap(preview, drawMatrix, imagePaint);
+      drawDetailTileIfAvailable(canvas, sw, sh);
       drawVignetteIfNeeded(canvas, blend > 0.005f ? cropScreen : displayRect);
 
       float strokeOffX = dLeft - frameL * orientedScreenW;
       float strokeOffY = dTop - frameT * orientedScreenH;
       float widthRef = Math.min(orientedScreenW, orientedScreenH);
+      float minStrokePx = 1f / Math.max(1f, inspectZoom);
       if (edit.hasMarkup()) {
         PhotoEdit.drawStrokesOnCanvas(
-            canvas, edit.strokes, orientedScreenW, orientedScreenH, strokeOffX, strokeOffY, widthRef);
+            canvas,
+            edit.strokes,
+            orientedScreenW,
+            orientedScreenH,
+            strokeOffX,
+            strokeOffY,
+            widthRef,
+            minStrokePx);
       }
       if (drawingStroke && activeStrokeLen >= 2) {
-        drawLiveStroke(canvas, strokeOffX, strokeOffY, widthRef);
+        drawLiveStroke(canvas, strokeOffX, strokeOffY, widthRef, minStrokePx);
       }
       canvas.restoreToCount(save);
 
       if (blend > 0.005f) {
-        drawCropOverlay(canvas, cl, ct, cr, cb, blend);
+        drawCropOverlay(
+            canvas,
+            cropOverlayRect.left,
+            cropOverlayRect.top,
+            cropOverlayRect.right,
+            cropOverlayRect.bottom,
+            displayScreenRect,
+            blend);
       }
     }
 
-    private void drawLiveStroke(Canvas canvas, float offX, float offY, float widthRef) {
+    private void drawLiveStroke(
+        Canvas canvas, float offX, float offY, float widthRef, float minStrokePx) {
       liveStrokePaint.setColor(activeStrokeColor);
-      liveStrokePaint.setStrokeWidth(Math.max(1f, activeStrokeWidthFrac * widthRef));
+      liveStrokePaint.setStrokeWidth(
+          Math.max(Math.max(0.001f, minStrokePx), activeStrokeWidthFrac * widthRef));
       float x0 = activeStrokePoints[0] * orientedScreenW + offX;
       float y0 = activeStrokePoints[1] * orientedScreenH + offY;
       if (activeStrokeLen == 2) {
@@ -3619,14 +4416,28 @@ final class PhotoEditor {
     }
 
     private void drawCropOverlay(
-        Canvas canvas, float cl, float ct, float cr, float cb, float alphaScale) {
+        Canvas canvas,
+        float cl,
+        float ct,
+        float cr,
+        float cb,
+        RectF boundsScreen,
+        float alphaScale) {
       int aScrim = Math.round(0x9E * alphaScale);
       if (aScrim > 0) {
         scrimPaint.setAlpha(aScrim);
-        canvas.drawRect(displayRect.left, displayRect.top, displayRect.right, ct, scrimPaint);
-        canvas.drawRect(displayRect.left, cb, displayRect.right, displayRect.bottom, scrimPaint);
-        canvas.drawRect(displayRect.left, ct, cl, cb, scrimPaint);
-        canvas.drawRect(cr, ct, displayRect.right, cb, scrimPaint);
+        float bL = Math.max(0f, boundsScreen.left);
+        float bT = Math.max(0f, boundsScreen.top);
+        float bR = Math.min(getWidth(), boundsScreen.right);
+        float bB = Math.min(getHeight(), boundsScreen.bottom);
+        float cL = Math.max(bL, Math.min(bR, cl));
+        float cT = Math.max(bT, Math.min(bB, ct));
+        float cR = Math.max(cL, Math.min(bR, cr));
+        float cB = Math.max(cT, Math.min(bB, cb));
+        canvas.drawRect(bL, bT, bR, cT, scrimPaint);
+        canvas.drawRect(bL, cB, bR, bB, scrimPaint);
+        canvas.drawRect(bL, cT, cL, cB, scrimPaint);
+        canvas.drawRect(cR, cT, bR, cB, scrimPaint);
       }
 
       float w = cr - cl;
@@ -3653,11 +4464,11 @@ final class PhotoEditor {
 
       int shadowAlpha = Math.round(0x44 * alphaScale);
       borderShadowPaint.setAlpha(shadowAlpha);
-      canvas.drawRect(cropScreen, borderShadowPaint);
+      canvas.drawRect(cl, ct, cr, cb, borderShadowPaint);
 
       int strokeAlpha = Math.round(255f * alphaScale);
       borderPaint.setAlpha(strokeAlpha);
-      canvas.drawRect(cropScreen, borderPaint);
+      canvas.drawRect(cl, ct, cr, cb, borderPaint);
 
       float len = Math.min(handleLen, Math.min(w, h) * 0.4f);
       float halfBarW = Math.min(midBarLen * 0.5f, w * 0.18f);
@@ -3707,16 +4518,38 @@ final class PhotoEditor {
     public boolean onTouchEvent(MotionEvent event) {
       if (preview == null || preview.isRecycled() || saving) return false;
 
+      // Universal pinch-to-zoom + two-finger pan across ALL 4 tabs!
+      scaleDetector.onTouchEvent(event);
+      int action = event.getActionMasked();
+      long now = SystemClock.uptimeMillis();
+      if (pinching || scaleDetector.isInProgress() || event.getPointerCount() >= 2) {
+        if (action == MotionEvent.ACTION_POINTER_DOWN && activeTab == TAB_MARKUP && drawingStroke) {
+          if (activeStrokeLen <= 12 || now - strokeDownMs < 160) {
+            discardActiveStroke();
+          } else {
+            commitActiveStroke();
+          }
+        }
+        return true;
+      }
+
       if (activeTab == TAB_MARKUP) {
         if (displayRect.isEmpty()) return false;
-        switch (event.getActionMasked()) {
+        switch (action) {
           case MotionEvent.ACTION_DOWN -> {
+            if (now - lastPinchEndMs < 120) return true;
             float x = event.getX(0);
             float y = event.getY(0);
-            if (!displayRect.contains(x, y)) return false;
+            RectF hitRect = displayScreenRect.isEmpty() ? displayRect : displayScreenRect;
+            if (!hitRect.contains(x, y)) return false;
             drawingStroke = true;
+            strokeDownMs = now;
+            lastStrokeScreenX = x;
+            lastStrokeScreenY = y;
             activeStrokeColor = MARKUP_COLORS[markupColorIndex];
-            activeStrokeWidthFrac = currentBrushWidthFrac();
+            activeStrokeWidthFrac =
+                PhotoEdit.brushWidthFracForScreenSize(
+                    brushDiameterPx(), orientedScreenW, orientedScreenH, inspectZoom);
             activeStrokeLen = 0;
             strokeStartSnapshot = captureState();
             appendStrokePoint(screenToOrientedX(x), screenToOrientedY(y));
@@ -3726,14 +4559,14 @@ final class PhotoEditor {
           }
           case MotionEvent.ACTION_MOVE -> {
             if (!drawingStroke) return false;
-            float ox = screenToOrientedX(event.getX(0));
-            float oy = screenToOrientedY(event.getY(0));
-            if (activeStrokeLen >= 2) {
-              float dx = ox - activeStrokePoints[activeStrokeLen - 2];
-              float dy = oy - activeStrokePoints[activeStrokeLen - 1];
-              if (dx * dx + dy * dy < 0.000009f) return true;
+            float x = event.getX(0);
+            float y = event.getY(0);
+            if (activeStrokeLen >= 2 && distSq(x, y, lastStrokeScreenX, lastStrokeScreenY) < 4f) {
+              return true;
             }
-            appendStrokePoint(ox, oy);
+            lastStrokeScreenX = x;
+            lastStrokeScreenY = y;
+            appendStrokePoint(screenToOrientedX(x), screenToOrientedY(y));
             pulseRefreshLock();
             invalidate();
             return true;
@@ -3752,24 +4585,44 @@ final class PhotoEditor {
 
       if (activeTab != TAB_CROP) {
         boolean handled = inspectDetector.onTouchEvent(event);
-        int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
           if (draggingInspect) {
             draggingInspect = false;
             updateRefreshLock();
+            if (inspectZoom > 1.08f) scheduleDetailTileLoad(true);
           }
         }
         return handled;
       }
 
+      // TAB_CROP: double-tap zoom + screen-space crop handles + 1-finger pan when zoomed
+      cropTapDetector.onTouchEvent(event);
       if (displayRect.isEmpty()) return false;
-      switch (event.getActionMasked()) {
+      switch (action) {
         case MotionEvent.ACTION_DOWN -> {
+          if (now - lastPinchEndMs < 120) return true;
           float x = event.getX(0);
           float y = event.getY(0);
-          activeHandle = hitHandle(x, y);
+          cropTouchDownMs = now;
+          cropTouchStartX = x;
+          cropTouchStartY = y;
+          cropMovedFar = false;
           lastTouchX = x;
           lastTouchY = y;
+          activeHandle = hitHandle(x, y);
+          boolean fullCrop =
+              (edit.cropRight - edit.cropLeft) > 0.99f && (edit.cropBottom - edit.cropTop) > 0.99f;
+          panGestureOnCrop =
+              inspectZoom > 1.05f
+                  && (activeHandle == HANDLE_NONE || (activeHandle == HANDLE_MOVE && fullCrop));
+          if (panGestureOnCrop) {
+            activeHandle = HANDLE_NONE;
+            activePointerId = event.getPointerId(0);
+            draggingInspect = true;
+            inspectAnimating = false;
+            updateRefreshLock();
+            return true;
+          }
           if (activeHandle != HANDLE_NONE) {
             activePointerId = event.getPointerId(0);
             draggingCrop = true;
@@ -3780,35 +4633,44 @@ final class PhotoEditor {
           } else {
             activePointerId = MotionEvent.INVALID_POINTER_ID;
           }
-          return activeHandle != HANDLE_NONE;
-        }
-        case MotionEvent.ACTION_POINTER_DOWN -> {
-          return activeHandle != HANDLE_NONE;
+          return true;
         }
         case MotionEvent.ACTION_MOVE -> {
-          if (activeHandle == HANDLE_NONE || activePointerId == MotionEvent.INVALID_POINTER_ID) {
-            return false;
-          }
+          if (activePointerId == MotionEvent.INVALID_POINTER_ID) return false;
           int idx = event.findPointerIndex(activePointerId);
           if (idx < 0) return true;
           float x = event.getX(idx);
           float y = event.getY(idx);
-          float spanW = orientedScreenW > 1f ? orientedScreenW : displayRect.width();
-          float spanH = orientedScreenH > 1f ? orientedScreenH : displayRect.height();
-          float dx = (x - lastTouchX) / Math.max(1f, spanW);
-          float dy = (y - lastTouchY) / Math.max(1f, spanH);
+          float rawDx = x - lastTouchX;
+          float rawDy = y - lastTouchY;
           lastTouchX = x;
           lastTouchY = y;
-          dragCrop(activeHandle, dx, dy);
+          if (panGestureOnCrop) {
+            inspectPanX += rawDx;
+            inspectPanY += rawDy;
+            clampInspectPan();
+            inspectPanXTarget = inspectPanX;
+            inspectPanYTarget = inspectPanY;
+            pulseRefreshLock();
+            invalidate();
+            scheduleDetailTileLoad(false);
+            return true;
+          }
+          if (activeHandle == HANDLE_NONE) return false;
+          if (!cropMovedFar
+              && distSq(x, y, cropTouchStartX, cropTouchStartY) > a.dp(6) * a.dp(6)) {
+            cropMovedFar = true;
+          }
+          float spanW = Math.max(1f, (orientedScreenW > 1f ? orientedScreenW : displayRect.width()) * inspectZoom);
+          float spanH = Math.max(1f, (orientedScreenH > 1f ? orientedScreenH : displayRect.height()) * inspectZoom);
+          dragCrop(activeHandle, rawDx / spanW, rawDy / spanH);
           snapCropToEdit();
           pulseRefreshLock();
           onEditMutated();
           return true;
         }
         case MotionEvent.ACTION_POINTER_UP -> {
-          if (activeHandle == HANDLE_NONE || activePointerId == MotionEvent.INVALID_POINTER_ID) {
-            return false;
-          }
+          if (activePointerId == MotionEvent.INVALID_POINTER_ID) return false;
           int pointerIndex = event.getActionIndex();
           int pointerId = event.getPointerId(pointerIndex);
           if (pointerId == activePointerId) {
@@ -3824,9 +4686,18 @@ final class PhotoEditor {
           return true;
         }
         case MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+          if (panGestureOnCrop) {
+            panGestureOnCrop = false;
+            draggingInspect = false;
+            activePointerId = MotionEvent.INVALID_POINTER_ID;
+            updateRefreshLock();
+            if (inspectZoom > 1.08f) scheduleDetailTileLoad(true);
+            return true;
+          }
           activeHandle = HANDLE_NONE;
           activePointerId = MotionEvent.INVALID_POINTER_ID;
           draggingCrop = false;
+          cropMovedFar = false;
           setRuleOfThirds(false, true);
           updateRefreshLock();
           if (cropStartSnapshot != null) {
@@ -3843,8 +4714,7 @@ final class PhotoEditor {
     }
 
     private float screenToOrientedX(float x) {
-      float cx = getWidth() * 0.5f;
-      float unzoomed = inspectZoom > 1.005f ? cx + (x - inspectPanX - cx) / inspectZoom : x;
+      float unzoomed = fromScreenX(x);
       float t =
           Math.max(
               0f, Math.min(1f, (unzoomed - displayRect.left) / Math.max(1f, displayRect.width())));
@@ -3852,8 +4722,7 @@ final class PhotoEditor {
     }
 
     private float screenToOrientedY(float y) {
-      float cy = getHeight() * 0.5f;
-      float unzoomed = inspectZoom > 1.005f ? cy + (y - inspectPanY - cy) / inspectZoom : y;
+      float unzoomed = fromScreenY(y);
       float t =
           Math.max(
               0f, Math.min(1f, (unzoomed - displayRect.top) / Math.max(1f, displayRect.height())));
@@ -3861,11 +4730,12 @@ final class PhotoEditor {
     }
 
     private int hitHandle(float x, float y) {
-      if (cropScreen.isEmpty()) return HANDLE_NONE;
-      float cl = cropScreen.left;
-      float ct = cropScreen.top;
-      float cr = cropScreen.right;
-      float cb = cropScreen.bottom;
+      RectF hit = cropOverlayRect.isEmpty() ? cropScreen : cropOverlayRect;
+      if (hit.isEmpty()) return HANDLE_NONE;
+      float cl = hit.left;
+      float ct = hit.top;
+      float cr = hit.right;
+      float cb = hit.bottom;
       float cSq = cornerHitRadius * cornerHitRadius;
       if (distSq(x, y, cl, ct) <= cSq) return HANDLE_TL;
       if (distSq(x, y, cr, ct) <= cSq) return HANDLE_TR;
@@ -3891,6 +4761,11 @@ final class PhotoEditor {
     }
 
     private void dragCrop(int handle, float dx, float dy) {
+      int longest = Math.max(trueSourceWidth, trueSourceHeight);
+      if (longest <= 0 && preview != null) {
+        longest = Math.max(preview.getWidth(), preview.getHeight());
+      }
+      float minCrop = PhotoEdit.minCropSizeForLongestAxis(longest);
       float[] next =
           PhotoEdit.dragCropRect(
               edit.cropLeft,
@@ -3902,7 +4777,7 @@ final class PhotoEditor {
               dy,
               originalOrientedAspect(),
               activeAspectRatio(),
-              PhotoEdit.MIN_CROP_SIZE);
+              minCrop);
       edit.cropLeft = next[0];
       edit.cropTop = next[1];
       edit.cropRight = next[2];

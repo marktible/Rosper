@@ -531,4 +531,167 @@ public class PhotoEditTest {
     assertFalse(PhotoEdit.crossedZero(2, 10));
     assertFalse(PhotoEdit.crossedZero(-10, -2));
   }
+
+  @Test
+  public void exportSourceDimensionsForBudgetPreservesTallAndHiResPhotos() {
+    // 1272x24901 = 31.7 MP: stays 100% native under 48 MP budget (no 4096 px crush!).
+    int[] tall =
+        PhotoEdit.exportSourceDimensionsForBudget(
+            1272, 24901, PhotoEdit.MAX_EXPORT_DIMENSION, 48_000_000L);
+    assertArrayEquals(new int[] {1272, 24901}, tall);
+
+    // 50 MP (8192x6144 = 50.3 MP): stays native under 52 MP, scales proportionally under 24 MP.
+    int[] fiftyMpFull =
+        PhotoEdit.exportSourceDimensionsForBudget(
+            8192, 6144, PhotoEdit.MAX_EXPORT_DIMENSION, 52_000_000L);
+    assertArrayEquals(new int[] {8192, 6144}, fiftyMpFull);
+    int[] fiftyMpScaled =
+        PhotoEdit.exportSourceDimensionsForBudget(
+            8192, 6144, PhotoEdit.MAX_EXPORT_DIMENSION, 24_000_000L);
+    assertTrue((long) fiftyMpScaled[0] * fiftyMpScaled[1] <= 24_050_000L);
+    assertEquals(8192f / 6144f, (float) fiftyMpScaled[0] / fiftyMpScaled[1], 0.01f);
+
+    // Exceeds MAX_EXPORT_DIMENSION: caps longest edge cleanly.
+    int[] ultraTall =
+        PhotoEdit.exportSourceDimensionsForBudget(
+            1000, 80000, PhotoEdit.MAX_EXPORT_DIMENSION, 100_000_000L);
+    assertEquals(PhotoEdit.MAX_EXPORT_DIMENSION, ultraTall[1]);
+    assertEquals(Math.round(1000f * PhotoEdit.MAX_EXPORT_DIMENSION / 80000f), ultraTall[0]);
+  }
+
+  @Test
+  public void computeExportOutputDimensionsCropsTallPhotoAtNativeResolution() {
+    PhotoEdit edit = new PhotoEdit();
+    edit.cropLeft = 0f;
+    edit.cropRight = 1f;
+    edit.cropTop = 0.10f;
+    edit.cropBottom = 0.15f; // 5% slice of 1272x61826 = 1272x3091 native!
+    int[] out =
+        PhotoEdit.computeExportOutputDimensions(
+            1272, 61826, edit, PhotoEdit.MAX_EXPORT_DIMENSION, 24_000_000L);
+    assertArrayEquals(new int[] {1272, 3091}, out);
+
+    // With 90-degree rotation, output axes swap cleanly.
+    edit.rotate90();
+    int[] rotated =
+        PhotoEdit.computeExportOutputDimensions(
+            1272, 61826, edit, PhotoEdit.MAX_EXPORT_DIMENSION, 24_000_000L);
+    assertEquals(3091, rotated[0]);
+    assertEquals(1272, rotated[1]);
+  }
+
+  @Test
+  public void minCropSizeForLongestAxisAllowsFineCropsOnTallPhotos() {
+    assertEquals(PhotoEdit.MIN_CROP_SIZE, PhotoEdit.minCropSizeForLongestAxis(1200), 0.0001f);
+    assertEquals(PhotoEdit.MIN_CROP_SIZE, PhotoEdit.minCropSizeForLongestAxis(4000), 0.0001f);
+    float tallMin = PhotoEdit.minCropSizeForLongestAxis(24901);
+    assertTrue("tall photo min crop must be < 0.02, was " + tallMin, tallMin < 0.02f);
+    assertTrue(tallMin >= 0.008f);
+    float ultraTallMin = PhotoEdit.minCropSizeForLongestAxis(61826);
+    assertEquals(0.008f, ultraTallMin, 0.0001f);
+
+    // clampCropRect & dragCropRect respect sub-0.02 normalized minimum sizes.
+    float[] clamped = PhotoEdit.clampCropRect(0.2f, 0.50f, 0.8f, 0.501f, 0.008f);
+    assertEquals(0.008f, clamped[3] - clamped[1], 0.0001f);
+  }
+
+  @Test
+  public void maxExportPixelsForHeapIsMonotonicAndClamped() {
+    long tiny = PhotoEdit.maxExportPixelsForHeap(64L * 1024 * 1024, false);
+    assertEquals(PhotoEdit.MIN_EXPORT_PIXEL_BUDGET, tiny);
+    long huge = PhotoEdit.maxExportPixelsForHeap(4096L * 1024 * 1024, true);
+    assertEquals(PhotoEdit.MAX_EXPORT_PIXEL_BUDGET, huge);
+    long dual256 = PhotoEdit.maxExportPixelsForHeap(256L * 1024 * 1024, false);
+    long single256 = PhotoEdit.maxExportPixelsForHeap(256L * 1024 * 1024, true);
+    assertTrue(single256 > dual256);
+    assertTrue(dual256 >= PhotoEdit.MIN_EXPORT_PIXEL_BUDGET);
+    assertTrue(single256 <= PhotoEdit.MAX_EXPORT_PIXEL_BUDGET);
+  }
+
+  @Test
+  public void computeSourceRegionForCropCoversAllRotationsFlipsAndStraighten() {
+    int rawW = 1000;
+    int rawH = 2000;
+    int[] rotations = {0, 90, 180, 270};
+    float[] straightens = {0f, -15f, 20f};
+    boolean[] flips = {false, true};
+
+    for (int rot : rotations) {
+      for (boolean fh : flips) {
+        for (boolean fv : flips) {
+          for (float str : straightens) {
+            PhotoEdit edit = new PhotoEdit();
+            edit.rotationDegrees = rot;
+            edit.flipHorizontal = fh;
+            edit.flipVertical = fv;
+            edit.straightenDegrees = str;
+            edit.cropLeft = 0.15f;
+            edit.cropTop = 0.20f;
+            edit.cropRight = 0.65f;
+            edit.cropBottom = 0.70f;
+            int[] reg = PhotoEdit.computeSourceRegionForCrop(rawW, rawH, edit, 4);
+            assertTrue(reg[0] >= 0 && reg[0] < reg[2] && reg[2] <= rawW);
+            assertTrue(reg[1] >= 0 && reg[1] < reg[3] && reg[3] <= rawH);
+
+            // Sample crop corners forward-check: every corner mapped backward must sit inside reg.
+            boolean swapped = rot % 180 != 0;
+            float ow = swapped ? rawH : rawW;
+            float oh = swapped ? rawW : rawH;
+            float fx = fh ? -1f : 1f;
+            float fy = fv ? -1f : 1f;
+            float strScale = Math.abs(str) > 0.01f ? PhotoEdit.straightenScale(ow, oh, str) : 1f;
+            double rad = -Math.toRadians(str);
+            double cos = Math.cos(rad);
+            double sin = Math.sin(rad);
+            float[] cxs = {edit.cropLeft * ow, edit.cropRight * ow, edit.cropRight * ow, edit.cropLeft * ow};
+            float[] cys = {edit.cropTop * oh, edit.cropTop * oh, edit.cropBottom * oh, edit.cropBottom * oh};
+            for (int k = 0; k < 4; k++) {
+              double x = cxs[k] - ow * 0.5;
+              double y = cys[k] - oh * 0.5;
+              double ux = x * cos - y * sin;
+              double uy = x * sin + y * cos;
+              double sx = ux / (fx * strScale);
+              double sy = uy / (fy * strScale);
+              double rx = rot == 90 ? sy : rot == 180 ? -sx : rot == 270 ? -sy : sx;
+              double ry = rot == 90 ? -sx : rot == 180 ? -sy : rot == 270 ? sx : sy;
+              double srcX = rx + rawW * 0.5;
+              double srcY = ry + rawH * 0.5;
+              assertTrue("srcX outside reg", srcX >= reg[0] && srcX <= reg[2]);
+              assertTrue("srcY outside reg", srcY >= reg[1] && srcY <= reg[3]);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  public void brushWidthFracScalesConsistentlyAcrossResolutionsAndZoom() {
+    float desiredPx = 24f;
+
+    // Different aspect ratios at 1x zoom yield identical rendered screen stroke width.
+    float frac43 = PhotoEdit.brushWidthFracForScreenSize(desiredPx, 1000f, 750f, 1f);
+    float frac169 = PhotoEdit.brushWidthFracForScreenSize(desiredPx, 1200f, 675f, 1f);
+    float fracSquare = PhotoEdit.brushWidthFracForScreenSize(desiredPx, 900f, 900f, 1f);
+    assertEquals(desiredPx, frac43 * 750f, 0.001f);
+    assertEquals(desiredPx, frac169 * 675f, 0.001f);
+    assertEquals(desiredPx, fracSquare * 900f, 0.001f);
+
+    // Zooming in reduces widthFrac proportionally and Stroke preserves fine sub-0.001 values.
+    float fracZoom10 = PhotoEdit.brushWidthFracForScreenSize(desiredPx, 1000f, 750f, 10f);
+    assertEquals(frac43 / 10f, fracZoom10, 0.00001f);
+    float fineFrac = PhotoEdit.brushWidthFracForScreenSize(8f, 1000f, 1000f, 16f);
+    assertTrue("fineFrac should be < 0.001, was " + fineFrac, fineFrac < 0.001f);
+    PhotoEdit.Stroke fineStroke = new PhotoEdit.Stroke(0xFFFFFFFF, fineFrac, new float[] {0.5f, 0.5f});
+    assertEquals(fineFrac, fineStroke.widthFrac, 0.000001f);
+
+    // Extreme-aspect tall photo (1272x61826 fitted to 40x1950 px) at 31x zoom scales smoothly.
+    float small = PhotoEdit.brushWidthFracForScreenSize(10f, 40f, 1950f, 31f);
+    float med = PhotoEdit.brushWidthFracForScreenSize(42f, 40f, 1950f, 31f);
+    float large = PhotoEdit.brushWidthFracForScreenSize(84f, 40f, 1950f, 31f);
+    assertEquals(10f, small * 40f * 31f, 0.01f);
+    assertEquals(42f, med * 40f * 31f, 0.01f);
+    assertEquals(84f, large * 40f * 31f, 0.01f);
+    assertTrue(small < med && med < large);
+  }
 }

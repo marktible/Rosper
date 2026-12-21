@@ -330,14 +330,16 @@ public final class MainActivity extends AppCompatActivity {
         standaloneTitle.setText(settings.activeTitle());
       }
     }
-    View motionKeepalive = new View(this);
-    motionKeepalive.setClickable(false);
-    motionKeepalive.setFocusable(false);
-    motionKeepalive.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-    motionKeepalive.setVisibility(View.INVISIBLE);
-    DisplayRefresh.requestHighFrameRate(motionKeepalive);
-    root.addView(motionKeepalive, -1, -1);
-    motionRefreshLock.attachKeepalive(motionKeepalive);
+    if (DisplayRefresh.needsOemMotionWorkaround()) {
+      View motionKeepalive = new View(this);
+      motionKeepalive.setClickable(false);
+      motionKeepalive.setFocusable(false);
+      motionKeepalive.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+      motionKeepalive.setVisibility(View.INVISIBLE);
+      DisplayRefresh.requestHighFrameRate(motionKeepalive);
+      root.addView(motionKeepalive, -1, -1);
+      motionRefreshLock.attachKeepalive(motionKeepalive);
+    }
     setContentView(root);
     DisplayRefresh.applyWindow(this);
     getWindow().setBackgroundDrawable(null);
