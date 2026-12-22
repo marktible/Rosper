@@ -4301,9 +4301,9 @@ final class Viewer {
               Bitmap b = null;
               if (selected.jxl()) {
                 if (allowJxlStrips) {
-                  if (!a.images.hasDetailStrips(selected)) {
-                    a.images.warmDetailStrips(selected, sw, sh, session);
-                  } else {
+                  // Consume strips as soon as the builder has written the needed files, even
+                  // before meta.txt marks the whole cache complete.
+                  if (a.images.detailStripsAvailable(selected)) {
                     b =
                         a.images.decodeDetailStripRegion(
                             selected,
@@ -4314,6 +4314,9 @@ final class Viewer {
                             false,
                             () -> closed || task != detailRequest || token != generation);
                     if (b != null) perfVia = "strips";
+                  }
+                  if (b == null) {
+                    a.images.warmDetailStrips(selected, sw, sh, session);
                   }
                 }
                 if (b == null && !closed && task == detailRequest && token == generation) {
@@ -4669,10 +4672,15 @@ final class Viewer {
             }
             return;
           }
-          // Do not build hi-res strips or eagerly open a JXL session while unzoomed; only warm
-          // the center tile if strips are already on disk from a previous zoom.
-          if (canWarmCenterJxl && a.images.hasDetailStrips(target)) {
-            if (!viewerZoomed && !closed && !closing && token == generation) {
+          // Start building the strip cache as soon as an extreme-aspect JXL is opened so the
+          // first fast scroll has random-access detail available sooner. Once strips exist,
+          // also warm the center tile for the unzoomed whole-image view.
+          if (canWarmCenterJxl) {
+            if (!a.images.hasDetailStrips(target)) {
+              if (!closed && !closing && token == generation) {
+                a.images.warmDetailStrips(target, sw, sh, active);
+              }
+            } else if (!viewerZoomed && !closed && !closing && token == generation) {
               Rect centerArea = computeCenterWarmRegion(sw, sh, 3072);
               if (!centerArea.isEmpty()) {
                 Bitmap center =

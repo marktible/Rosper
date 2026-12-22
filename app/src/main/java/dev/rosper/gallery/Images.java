@@ -100,6 +100,7 @@ final class Images {
   private int viewerDiskWrites = 1;
   private final ConcurrentHashMap<String, DetailStripJob> detailStripJobs =
       new ConcurrentHashMap<>();
+  private final Set<String> detailStripFailures = ConcurrentHashMap.newKeySet();
   private final AtomicInteger stripThreadId = new AtomicInteger();
   private final ThreadPoolExecutor detailStripExec =
       new ThreadPoolExecutor(
@@ -439,6 +440,7 @@ final class Images {
               if (detailStripDir.isDirectory()) {
                 deleteTree(detailStripDir);
               }
+              detailStripFailures.clear();
               if (done != null && !closed) main.post(done);
             },
             true);
@@ -842,6 +844,14 @@ final class Images {
     return new File(new File(detailStripDir, detailStripKey(item)), "meta.txt").isFile();
   }
 
+  boolean detailStripsAvailable(Library.Item item) {
+    if (item == null || closed) return false;
+    String key = detailStripKey(item);
+    if (new File(new File(detailStripDir, key), "meta.txt").isFile()) return true;
+    DetailStripJob job = detailStripJobs.get(key);
+    return job != null && !job.failed;
+  }
+
   private static void deleteTree(File dir) {
     File[] children = dir.listFiles();
     if (children != null) {
@@ -894,6 +904,7 @@ final class Images {
   void warmDetailStrips(Library.Item item, int sw, int sh, Session activeSession) {
     if (closed || item == null || !shouldUseDetailStripCache(item, sw, sh)) return;
     String key = detailStripKey(item);
+    if (detailStripFailures.contains(key)) return;
     File dir = new File(detailStripDir, key);
     if (new File(dir, "meta.txt").isFile()) {
       long now = System.currentTimeMillis();
@@ -918,6 +929,7 @@ final class Images {
               if (new File(dir, "meta.txt").isFile()) return;
               if (!detailStripDir.isDirectory() && !detailStripDir.mkdirs()) {
                 job.failed = true;
+                detailStripFailures.add(key);
                 return;
               }
               if (isJxl) {
@@ -943,6 +955,7 @@ final class Images {
               if (!isJxl && !isPng) {
                 if (!buildAndroidStrips(item, sw, sh, dir)) {
                   job.failed = true;
+                  detailStripFailures.add(key);
                   return;
                 }
                 dir.setLastModified(System.currentTimeMillis());
@@ -963,6 +976,7 @@ final class Images {
                   ctx.getContentResolver().openFileDescriptor(item.uri(), "r")) {
                 if (pfd == null) {
                   job.failed = true;
+                  detailStripFailures.add(key);
                   return;
                 }
                 if (isJxl) {
@@ -985,6 +999,7 @@ final class Images {
               }
             } catch (Exception | OutOfMemoryError ex) {
               job.failed = true;
+              detailStripFailures.add(key);
               Log.w("Rosper", via + " strip cache build failed", ex);
             } finally {
               job.finished.countDown();

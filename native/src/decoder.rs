@@ -3839,7 +3839,12 @@ pub(crate) fn build_jxl_strips_from_file(
     std::fs::create_dir_all(out_dir)?;
     let strip_h = strip_height.clamp(256, 4096);
     let mut input = BufReader::with_capacity(256 * 1024, file);
-    let (tracker, limit_mib) = session_tracker(false);
+    // Strip cache builds only run for extreme-aspect viewer images. Give the one-off decode the
+    // same dedicated ceiling as a foreground viewer session so large Modular images do not fail
+    // against the small shared background tracker, while keeping it on the background worker pool
+    // so it does not contend with foreground zoom detail decoding.
+    let limit_mib = jxl_budget().ceiling_mib;
+    let tracker = AllocTracker::with_limit(limit_mib * MIB);
     let (mut image, _) =
         read_jxl_with_tracker(&mut input, false, false, 0, &tracker, limit_mib, false)?;
     if image.num_loaded_keyframes() != 1
