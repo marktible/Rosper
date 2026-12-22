@@ -18,8 +18,7 @@ const BASE_JXL_BUDGET_MIB: usize = 256;
 const MAX_JXL_BUDGET_MIB: usize = 384;
 const MIN_FG_JXL_BUDGET_MIB: usize = 384;
 const MAX_FG_JXL_BUDGET_MIB: usize = 512;
-const HARD_CEILING_JXL_BUDGET_MIB: usize = 896;
-const OOM_RETRY_STEP_MIB: usize = 256;
+const HARD_CEILING_JXL_BUDGET_MIB: usize = 2560;
 const MIN_BAND_PIXELS: u64 = 2_000_000;
 const BASE_BAND_PIXELS: u64 = 6_000_000;
 const MAX_BAND_PIXELS: u64 = 12_000_000;
@@ -65,10 +64,7 @@ fn hard_ceiling_mib(total_memory: u64, low_ram: bool, is_64_bit: bool) -> usize 
     if low_ram || !is_64_bit {
         return 512;
     }
-    if total_memory == 0 {
-        return 768;
-    }
-    (total_memory / (6 * MIB as u64)).clamp(640, HARD_CEILING_JXL_BUDGET_MIB as u64) as usize
+    (total_memory / (3 * MIB as u64)).clamp(1024, HARD_CEILING_JXL_BUDGET_MIB as u64) as usize
 }
 
 fn band_pixel_budget(budget_mib: usize) -> u64 {
@@ -1683,9 +1679,9 @@ impl Photo {
         }
         state.cached_rgba = None;
         state.img.set_image_region(jxl_oxide::CropInfo::default());
-        let extra = (ceiling - state.limit_mib).min(OOM_RETRY_STEP_MIB);
+        let extra = ceiling - state.limit_mib;
         state.tracker.expand_limit(extra * MIB);
-        state.limit_mib += extra;
+        state.limit_mib = ceiling;
         state.expanded = true;
         true
     }
@@ -4172,7 +4168,12 @@ mod tests {
         assert_eq!(foreground_jxl_budget_mib(16 * gib, true, true), 384);
         assert_eq!(foreground_jxl_budget_mib(16 * gib, false, false), 384);
 
-        assert_eq!(hard_ceiling_mib(12 * gib, false, true), 896);
+        assert_eq!(hard_ceiling_mib(0, false, true), 1024);
+        assert_eq!(hard_ceiling_mib(3 * gib, false, true), 1024);
+        assert_eq!(hard_ceiling_mib(4 * gib, false, true), 1365);
+        assert_eq!(hard_ceiling_mib(6 * gib, false, true), 2048);
+        assert_eq!(hard_ceiling_mib(12 * gib, false, true), 2560);
+        assert_eq!(hard_ceiling_mib(16 * gib, false, true), 2560);
         assert_eq!(hard_ceiling_mib(16 * gib, true, true), 512);
     }
     #[test]
