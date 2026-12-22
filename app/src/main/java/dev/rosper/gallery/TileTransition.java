@@ -42,6 +42,7 @@ final class TileTransition extends View {
   private boolean refreshLockHeld, deferLockRelease;
   private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
   private final Paint targetPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+  private final Paint placeholderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
   private final Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
   private final BitmapShader shader;
   private Bitmap targetBitmap;
@@ -69,6 +70,7 @@ final class TileTransition extends View {
   private float fromBackdrop, fromChrome, fromCorner, fromProgress;
   private float settleFraction, mediaAlpha = 1f;
   private int targetAspectWidth, targetAspectHeight;
+  private float targetCrossStartProgress = 0.04f;
   private boolean fadeOutCroppedTile;
   private boolean customPath;
   private RectF midFlightStartBounds;
@@ -131,6 +133,7 @@ final class TileTransition extends View {
             ? null
             : new BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
     paint.setShader(shader);
+    placeholderPaint.setColor(0xFF23201E);
     var context = getContext();
     settings = context instanceof MainActivity ma ? ma.settings : null;
     refreshLock = context instanceof MainActivity ma ? ma.motionRefreshLock : null;
@@ -360,8 +363,54 @@ final class TileTransition extends View {
       targetBitmap = target;
       targetShader = new BitmapShader(target, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
       targetPaint.setShader(targetShader);
+      targetCrossStartProgress = 0.04f;
       setTargetAspect(target.getWidth(), target.getHeight());
     }
+  }
+
+  void upgradeTargetBitmap(Bitmap target) {
+    if (finished
+        || !towardViewer
+        || target == null
+        || target.isRecycled()
+        || target.getWidth() <= 0
+        || target.getHeight() <= 0) {
+      return;
+    }
+    if (targetBitmap == target) return;
+    boolean wasFadeOut = fadeOutCroppedTile;
+    float oldL = end.left, oldT = end.top, oldR = end.right, oldB = end.bottom;
+    targetBitmap = target;
+    targetShader = new BitmapShader(target, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+    targetPaint.setShader(targetShader);
+    setTargetAspect(target.getWidth(), target.getHeight());
+    fadeOutCroppedTile = false;
+    if (pending != null) {
+      targetCrossStartProgress = 0.04f;
+      return;
+    }
+    viewer.getLocationInWindow(tmpOrigin);
+    media.getLocationInWindow(tmpPoint);
+    setMediaBounds(tmpPoint[0] - tmpOrigin[0], tmpPoint[1] - tmpOrigin[1]);
+    boolean boundsChanged =
+        wasFadeOut
+            || Math.abs(oldL - end.left) > 2f
+            || Math.abs(oldT - end.top) > 2f
+            || Math.abs(oldR - end.right) > 2f
+            || Math.abs(oldB - end.bottom) > 2f;
+    targetCrossStartProgress = Math.max(0.04f, Math.min(0.82f, progress));
+    if (boundsChanged && !dragging && animRunning) {
+      captureCurrentFrameInto(fromBounds, fromClip);
+      fromCorner = lastDrawnCorner;
+      fromBackdrop = currentBackdropFactor;
+      fromChrome = currentChromeFactor;
+      fromProgress = progress;
+      customPath = true;
+      driftX = 0f;
+      driftY = 0f;
+      settleCustom(true, Math.max(120, scaledRemainingDuration(true)), 0f, 0f);
+    }
+    invalidate();
   }
 
   void setFadeOutCroppedTile(boolean fade) {
@@ -648,47 +697,81 @@ final class TileTransition extends View {
       exitMedia.draw(canvas);
       canvas.restoreToCount(mediaSave);
     }
-    if (shader != null) {
+    if (shader != null || targetShader != null) {
       if (exitMedia != null) {
         // A video's current frame may look different from its thumbnail.
-        float blend = Math.max(0f, 1f - progress / .65f);
-        if (blend > 0f) {
-          int alpha = Math.round(255 * Motion.smoothstep(blend));
-          if (alpha > 0) {
-            updateShaderMatrix(bitmap, shader, transform);
-            paint.setAlpha(alpha);
-            canvas.drawRect(bounds, paint);
+        if (shader != null) {
+          float blend = Math.max(0f, 1f - progress / .65f);
+          if (blend > 0f) {
+            int alpha = Math.round(255 * Motion.smoothstep(blend));
+            if (alpha > 0) {
+              updateShaderMatrix(bitmap, shader, transform);
+              paint.setAlpha(alpha);
+              canvas.drawRect(bounds, paint);
+            }
           }
         }
       } else if (targetShader != null) {
         float drawCorner = Math.max(0.01f, corner);
-        float cross = Motion.smoothstep(Math.max(0f, Math.min(1f, (progress - 0.04f) / 0.36f)));
-        if (cross > 0f) {
-          updateShaderMatrix(targetBitmap, targetShader, targetTransform);
-          targetPaint.setAlpha(255);
-          canvas.drawRoundRect(bounds, drawCorner, drawCorner, targetPaint);
-        }
-        if (cross < 1f) {
-          int alpha = Math.round(255f * (1f - cross));
-          if (alpha > 0) {
-            updateShaderMatrix(bitmap, shader, transform);
-            paint.setAlpha(alpha);
-            canvas.drawRoundRect(bounds, drawCorner, drawCorner, paint);
+        float span =
+            shader == null
+                ? 0.22f
+                : targetCrossStartProgress <= 0.05f
+                    ? 0.36f
+                    : Math.max(0.18f, (1f - targetCrossStartProgress) * 0.65f);
+        float cross =
+            Motion.smoothstep(
+                Math.max(0f, Math.min(1f, (progress - targetCrossStartProgress) / span)));
+        if (shader == null) {
+          if (cross < 1f) {
+            placeholderPaint.setAlpha(255);
+            canvas.drawRoundRect(bounds, drawCorner, drawCorner, placeholderPaint);
+          }
+          if (cross > 0f) {
+            updateShaderMatrix(targetBitmap, targetShader, targetTransform);
+            targetPaint.setAlpha(Math.round(255f * cross));
+            canvas.drawRoundRect(bounds, drawCorner, drawCorner, targetPaint);
+          }
+        } else {
+          if (cross > 0f) {
+            updateShaderMatrix(targetBitmap, targetShader, targetTransform);
+            targetPaint.setAlpha(255);
+            canvas.drawRoundRect(bounds, drawCorner, drawCorner, targetPaint);
+          }
+          if (cross < 1f) {
+            int alpha = Math.round(255f * (1f - cross));
+            if (alpha > 0) {
+              updateShaderMatrix(bitmap, shader, transform);
+              paint.setAlpha(alpha);
+              canvas.drawRoundRect(bounds, drawCorner, drawCorner, paint);
+            }
           }
         }
       } else if (fadeOutCroppedTile && towardViewer) {
-        int alpha = Math.round(255f * (1f - Motion.smoothstep(Math.min(1f, progress / 0.65f))));
-        if (alpha > 0) {
-          updateShaderMatrix(bitmap, shader, transform);
-          paint.setAlpha(alpha);
-          float drawCorner = Math.max(0.01f, corner);
-          canvas.drawRoundRect(bounds, drawCorner, drawCorner, paint);
+        if (shader != null) {
+          int alpha = Math.round(255f * (1f - Motion.smoothstep(Math.min(1f, progress / 0.65f))));
+          if (alpha > 0) {
+            updateShaderMatrix(bitmap, shader, transform);
+            paint.setAlpha(alpha);
+            float drawCorner = Math.max(0.01f, corner);
+            canvas.drawRoundRect(bounds, drawCorner, drawCorner, paint);
+          }
         }
-      } else {
+      } else if (shader != null) {
         updateShaderMatrix(bitmap, shader, transform);
         paint.setAlpha(255);
         float drawCorner = Math.max(0.01f, corner);
         canvas.drawRoundRect(bounds, drawCorner, drawCorner, paint);
+      }
+    } else if (exitMedia == null) {
+      int alpha =
+          fadeOutCroppedTile && towardViewer
+              ? Math.round(255f * (1f - Motion.smoothstep(Math.min(1f, progress / 0.65f))))
+              : 255;
+      if (alpha > 0) {
+        placeholderPaint.setAlpha(alpha);
+        float drawCorner = Math.max(0.01f, corner);
+        canvas.drawRoundRect(bounds, drawCorner, drawCorner, placeholderPaint);
       }
     }
     if (saved != -1) canvas.restoreToCount(saved);

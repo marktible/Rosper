@@ -46,6 +46,25 @@ fn call<'j, T: Default>(mut env: JNIEnv<'j>, f: impl FnOnce(&mut JNIEnv<'j>) -> 
     T::default()
 }
 
+#[cfg(target_os = "android")]
+unsafe extern "C" {
+    fn mallopt(param: i32, value: i32) -> i32;
+}
+
+fn purge_native_allocator() {
+    #[cfg(target_os = "android")]
+    unsafe {
+        if mallopt(-104, 0) == 0 {
+            let _ = mallopt(-101, 0);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rosper_gallery_Native_purgeMemory(_: JNIEnv, _: JClass) {
+    purge_native_allocator();
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_rosper_gallery_Native_setJxlBudget(
     _: JNIEnv,
@@ -272,6 +291,7 @@ pub extern "system" fn Java_dev_rosper_gallery_Native_buildPngStrips<'j>(
             std::path::Path::new(dir.as_ref()),
             strip_height.max(256) as u32,
         )?;
+        purge_native_allocator();
         let arr = env.new_int_array(3)?;
         env.set_int_array_region(&arr, 0, &[w as i32, h as i32, count as i32])?;
         Ok(arr.into_raw())
@@ -295,6 +315,7 @@ pub extern "system" fn Java_dev_rosper_gallery_Native_buildJxlStrips<'j>(
             std::path::Path::new(dir.as_ref()),
             strip_height.max(256) as u32,
         )?;
+        purge_native_allocator();
         let arr = env.new_int_array(3)?;
         env.set_int_array_region(&arr, 0, &[w as i32, h as i32, count as i32])?;
         Ok(arr.into_raw())
@@ -312,10 +333,12 @@ pub extern "system" fn Java_dev_rosper_gallery_Native_buildJxlStripsFromSession<
     call(env, |env| {
         let dir_str = env.get_string(&out_dir)?;
         let dir: Cow<str> = (&dir_str).into();
-        match photo(id)?.build_jxl_strips_from_cache(
+        let res = photo(id)?.build_jxl_strips_from_cache(
             std::path::Path::new(dir.as_ref()),
             strip_height.max(256) as u32,
-        )? {
+        )?;
+        purge_native_allocator();
+        match res {
             Some((w, h, count)) => {
                 let arr = env.new_int_array(3)?;
                 env.set_int_array_region(&arr, 0, &[w as i32, h as i32, count as i32])?;
@@ -328,5 +351,14 @@ pub extern "system" fn Java_dev_rosper_gallery_Native_buildJxlStripsFromSession<
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_rosper_gallery_Native_close(_: JNIEnv, _: JClass, id: jlong) {
-    PHOTOS.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    let (removed, empty) = {
+        let mut guard = PHOTOS.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = guard.remove(&id);
+        let empty = guard.is_empty();
+        (removed, empty)
+    };
+    drop(removed);
+    if empty {
+        purge_native_allocator();
+    }
 }

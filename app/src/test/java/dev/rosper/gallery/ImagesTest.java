@@ -29,8 +29,18 @@ public class ImagesTest {
     var jp2 = new Library.Item(null, "scan.jp2", "image/jp2", "DCIM/", 0, 100, 0, false);
     var exr = new Library.Item(null, "hdr.exr", "", "DCIM/", 0, 100, 0, false);
     var tiff = new Library.Item(null, "print.TIFF", "image/tiff", "DCIM/", 0, 100, 0, false);
+    var avif = new Library.Item(null, "shot.avif", "image/avif", "DCIM/", 0, 100, 0, false);
+    var av2 = new Library.Item(null, "shot.av2", "image/av2", "DCIM/", 0, 100, 0, false);
+    var av2f = new Library.Item(null, "shot.av2f", "", "DCIM/", 0, 100, 0, false);
     var jpg = new Library.Item(null, "pic.jpg", "image/jpeg", "DCIM/", 0, 100, 0, false);
     var heic = new Library.Item(null, "pic.heic", "image/heic", "DCIM/", 0, 100, 0, false);
+    var largePng =
+        new Library.Item(null, "tall.png", "image/png", "DCIM/", 0, 12L * 1024 * 1024, 0, false);
+    var largeJpg =
+        new Library.Item(null, "tall.jpg", "image/jpeg", "DCIM/", 0, 8L * 1024 * 1024, 0, false);
+    var smallPng = new Library.Item(null, "small.png", "image/png", "DCIM/", 0, 1024, 0, false);
+    var largeVideo =
+        new Library.Item(null, "clip.mp4", "video/mp4", "DCIM/", 0, 50L * 1024 * 1024, 0, true);
 
     assertTrue(Images.shouldDiskCache(jxl));
     assertTrue(Images.shouldDiskCache(raw));
@@ -38,6 +48,13 @@ public class ImagesTest {
     assertTrue(Images.shouldDiskCache(jp2));
     assertTrue(Images.shouldDiskCache(exr));
     assertTrue(Images.shouldDiskCache(tiff));
+    assertTrue(Images.shouldDiskCache(avif));
+    assertTrue(Images.shouldDiskCache(av2));
+    assertTrue(Images.shouldDiskCache(av2f));
+    assertTrue(Images.shouldDiskCache(largePng));
+    assertTrue(Images.shouldDiskCache(largeJpg));
+    assertFalse(Images.shouldDiskCache(smallPng));
+    assertFalse(Images.shouldDiskCache(largeVideo));
     assertFalse(Images.shouldDiskCache(jpg));
     assertFalse(Images.shouldDiskCache(heic));
 
@@ -175,7 +192,11 @@ public class ImagesTest {
   public void viewerJxlEdgeAndPngStripEligibility() {
     // Normal 3:4 photo (3072x4096) on 1260x2800 viewport fits comfortably within 2560 px (not 3780!).
     int edge12mp = Images.viewerJxlEdge(1260, 2800, 3072, 4096);
-    assertTrue("expected <= 2560 or vp, got " + edge12mp, edge12mp <= 2800 && edge12mp >= 2100);
+    assertTrue("expected <= 2800 && >= 2100, got " + edge12mp, edge12mp <= 2800 && edge12mp >= 2100);
+    // Tablet landscape viewport (3504x2190) for portrait 3072x4096 scales to 2738px (1.25x display).
+    assertEquals(2738, Images.viewerEdge(3504, 2190, 3072, 4096));
+    // Landscape 4096x3072 on 3504x2190 scales to 3650px (1.25x fitted, capped only at 4096 GPU limit).
+    assertEquals(3650, Images.viewerEdge(3504, 2190, 4096, 3072));
     // Extreme-aspect tall image keeps 4096 overview cap.
     assertEquals(4096, Images.viewerJxlEdge(1260, 2800, 1272, 61826));
     // Unknown dims capped to 2560 (fits inside nearby cache cleanly).
@@ -195,12 +216,80 @@ public class ImagesTest {
     assertFalse(Images.shouldUseJxlStripCache(false, 1272, 61826));
 
     var tallJxl = new Library.Item(null, "tall.jxl", "image/jxl", "DCIM/", 0, 100, 0, false);
+    var scheduleJxl =
+        new Library.Item(null, "schedule_lossless.jxl", "image/jxl", "DCIM/", 0, 100, 0, false);
     var normalJxl = new Library.Item(null, "n.jxl", "image/jxl", "DCIM/", 0, 100, 0, false);
     var tallPng = new Library.Item(null, "tall.png", "image/png", "DCIM/", 0, 100, 0, false);
+    var tallJpg = new Library.Item(null, "tall.jpg", "image/jpeg", "DCIM/", 0, 100, 0, false);
+    var tallWebp = new Library.Item(null, "tall.webp", "image/webp", "DCIM/", 0, 100, 0, false);
+    var tallHeic = new Library.Item(null, "tall.heic", "image/heic", "DCIM/", 0, 100, 0, false);
+    var largeAvif = new Library.Item(null, "shot.avif", "image/avif", "DCIM/", 0, 100, 0, false);
+    var tallGif = new Library.Item(null, "anim.gif", "image/gif", "DCIM/", 0, 100, 0, false);
     var tallVideo = new Library.Item(null, "v.mp4", "video/mp4", "DCIM/", 0, 100, 0, true);
+
+    assertTrue(Images.isExtremeAspect(1200, 5527));
+    assertTrue(Images.shouldUseDetailStripCache(scheduleJxl, 1200, 5527));
     assertTrue(Images.shouldUseDetailStripCache(tallJxl, 1272, 61826));
     assertFalse(Images.shouldUseDetailStripCache(normalJxl, 3072, 4096));
     assertTrue(Images.shouldUseDetailStripCache(tallPng, 1272, 61826));
+    assertTrue(Images.shouldUseAndroidStripCache("image/jpeg", "tall.jpg", 1272, 61826));
+    assertTrue(Images.shouldUseAndroidStripCache("image/webp", "tall.webp", 1272, 24901));
+    assertTrue(Images.shouldUseAndroidStripCache("image/heic", "tall.heic", 1272, 10000));
+    assertTrue(Images.shouldUseAndroidStripCache("image/avif", "shot.avif", 4096, 3072));
+    assertFalse(Images.shouldUseAndroidStripCache("image/jpeg", "normal.jpg", 4096, 3072));
+    assertFalse(Images.shouldUseAndroidStripCache("image/jpeg", "banner.jpg", 1272, 309));
+    assertFalse(Images.shouldUseAndroidStripCache("image/gif", "anim.gif", 1272, 10000));
+    assertTrue(Images.shouldUseDetailStripCache(tallJpg, 1272, 61826));
+    assertTrue(Images.shouldUseDetailStripCache(tallWebp, 1272, 24901));
+    assertTrue(Images.shouldUseDetailStripCache(tallHeic, 1272, 10000));
+    assertTrue(Images.shouldUseDetailStripCache(largeAvif, 4096, 3072));
+    assertTrue(Images.shouldUseAndroidStripCache("image/av2", "shot.av2f", 4096, 3072));
+    assertFalse(Images.shouldUseDetailStripCache(tallGif, 1272, 10000));
     assertFalse(Images.shouldUseDetailStripCache(tallVideo, 1272, 61826));
+  }
+
+  @Test
+  public void avifDecoderAndViewerDiskCacheHelpers() {
+    assertTrue(AvifDecoder.isAvifOrAv2Name("image/avif", "a.avif"));
+    assertTrue(AvifDecoder.isAvifOrAv2Name("image/av2", "a.bin"));
+    assertTrue(AvifDecoder.isAvifOrAv2Name("", "photo.AV2F"));
+    assertTrue(AvifDecoder.isAvifOrAv2Name("", "photo.av2"));
+    assertFalse(AvifDecoder.isAvifOrAv2Name("image/heic", "a.heic"));
+    assertTrue(AvifDecoder.isHeifFamily("image/heic", "a.heic"));
+    assertTrue(AvifDecoder.isHeifFamily("", "a.hif"));
+    assertTrue(AvifDecoder.isHeifFamily("image/avif", "a.avif"));
+    assertFalse(AvifDecoder.isHeifFamily("image/jpeg", "a.jpg"));
+
+    assertArrayEquals(new int[] {2560, 1920}, AvifDecoder.computeTargetSize(4096, 3072, 2560));
+    assertArrayEquals(new int[] {1080, 1440}, AvifDecoder.computeTargetSize(1080, 1440, 2560));
+    assertArrayEquals(new int[] {0, 0}, AvifDecoder.computeTargetSize(0, 100, 2560));
+
+    var jxl = new Library.Item(null, "a.jxl", "image/jxl", "DCIM/", 0, 100, 0, false);
+    var av2 = new Library.Item(null, "a.av2f", "image/avif", "DCIM/", 0, 100, 0, false);
+    var tiff = new Library.Item(null, "a.tiff", "image/tiff", "DCIM/", 0, 100, 0, false);
+    var jpg = new Library.Item(null, "a.jpg", "image/jpeg", "DCIM/", 0, 100, 0, false);
+    var png = new Library.Item(null, "a.png", "image/png", "DCIM/", 0, 100, 0, false);
+    var webp = new Library.Item(null, "a.webp", "image/webp", "DCIM/", 0, 100, 0, false);
+    var heic = new Library.Item(null, "a.heic", "image/heic", "DCIM/", 0, 100, 0, false);
+    var gif = new Library.Item(null, "a.gif", "image/gif", "DCIM/", 0, 100, 0, false);
+    var video = new Library.Item(null, "v.mp4", "video/mp4", "DCIM/", 0, 100, 0, true);
+    assertTrue(Images.shouldDiskCacheViewer(jxl));
+    assertTrue(Images.shouldDiskCacheViewer(av2));
+    assertTrue(Images.shouldDiskCacheViewer(tiff));
+    assertTrue(Images.shouldDiskCacheViewer(jpg));
+    assertTrue(Images.shouldDiskCacheViewer(png));
+    assertTrue(Images.shouldDiskCacheViewer(webp));
+    assertTrue(Images.shouldDiskCacheViewer(heic));
+    assertFalse(Images.shouldDiskCacheViewer(gif));
+    assertFalse(Images.shouldDiskCacheViewer(video));
+
+    assertArrayEquals(
+        new int[] {4096, 3072},
+        Images.parseViewerDiskDims("12345678-1234-1234-1234-1234567890ab_4096x3072_P3.webp"));
+    assertTrue(
+        Images.isViewerDiskP3("12345678-1234-1234-1234-1234567890ab_4096x3072_P3.webp"));
+    assertFalse(
+        Images.isViewerDiskP3("12345678-1234-1234-1234-1234567890ab_4096x3072_SRGB.webp"));
+    assertNull(Images.parseViewerDiskDims("bad.webp"));
   }
 }

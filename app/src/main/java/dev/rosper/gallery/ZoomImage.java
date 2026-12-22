@@ -13,9 +13,9 @@ import java.util.ArrayList;
 @SuppressLint("ViewConstructor")
 final class ZoomImage extends androidx.appcompat.widget.AppCompatImageView
     implements MediaGestures.Viewport {
-  private static final int MAX_DETAIL_TILES = 14;
+  private static final int MAX_DETAIL_TILES = 8;
   private static final long MAX_DETAIL_PIXELS =
-      Runtime.getRuntime().maxMemory() >= 256L * 1024 * 1024 ? 64_000_000L : 32_000_000L;
+      Runtime.getRuntime().maxMemory() >= 256L * 1024 * 1024 ? 24_000_000L : 12_000_000L;
 
   private static final class DetailTile {
     final Bitmap bitmap;

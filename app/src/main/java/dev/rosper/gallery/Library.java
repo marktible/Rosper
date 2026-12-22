@@ -299,8 +299,9 @@ final class Library {
     // instead of a full-table scan across audio/documents/APKs caused by OR _display_name LIKE.
     String[] selections = {
       "media_type IN (1,3) AND is_pending=0",
-      "media_type=0 AND (_display_name LIKE '%.jxl' OR _display_name LIKE '%.jpxl')"
-          + " AND is_pending=0"
+      "media_type=0 AND (_display_name LIKE '%.jxl' OR _display_name LIKE '%.jpxl'"
+          + " OR _display_name LIKE '%.avif' OR _display_name LIKE '%.av2'"
+          + " OR _display_name LIKE '%.av2f') AND is_pending=0"
     };
     String[] projection = trashed ? TRASH_COLUMNS : MEDIA_COLUMNS;
     boolean primaryOk = false;
@@ -853,8 +854,11 @@ final class Library {
           "gif",
           "webp",
           "avif",
+          "av2",
+          "av2f",
           "heic",
           "heif",
+          "hif",
           "bmp",
           "dib",
           "dng",

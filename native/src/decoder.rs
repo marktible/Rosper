@@ -14,15 +14,15 @@ use std::{
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const MIB: usize = 1024 * 1024;
-const BASE_JXL_BUDGET_MIB: usize = 384;
-const MAX_JXL_BUDGET_MIB: usize = 1536;
-const MIN_FG_JXL_BUDGET_MIB: usize = 768;
-const MAX_FG_JXL_BUDGET_MIB: usize = 2048;
-const HARD_CEILING_JXL_BUDGET_MIB: usize = 2560;
-const OOM_RETRY_STEP_MIB: usize = 512;
+const BASE_JXL_BUDGET_MIB: usize = 256;
+const MAX_JXL_BUDGET_MIB: usize = 384;
+const MIN_FG_JXL_BUDGET_MIB: usize = 384;
+const MAX_FG_JXL_BUDGET_MIB: usize = 512;
+const HARD_CEILING_JXL_BUDGET_MIB: usize = 896;
+const OOM_RETRY_STEP_MIB: usize = 256;
 const MIN_BAND_PIXELS: u64 = 2_000_000;
-const BASE_BAND_PIXELS: u64 = 8_000_000;
-const MAX_BAND_PIXELS: u64 = 24_000_000;
+const BASE_BAND_PIXELS: u64 = 6_000_000;
+const MAX_BAND_PIXELS: u64 = 12_000_000;
 const MAX_JXL_PIXELS: u64 = 250_000_000;
 const PREVIEW_READ_LIMIT: usize = 1024 * 1024;
 static FG_POOL: OnceLock<JxlThreadPool> = OnceLock::new();
@@ -41,22 +41,21 @@ fn jxl_budget_mib(total_memory: u64, low_ram: bool, is_64_bit: bool) -> usize {
     if low_ram || !is_64_bit {
         return BASE_JXL_BUDGET_MIB;
     }
-    (total_memory / (4 * MIB as u64)).clamp(
+    (total_memory / (8 * MIB as u64)).clamp(
         BASE_JXL_BUDGET_MIB as u64,
         MAX_JXL_BUDGET_MIB as u64,
     ) as usize
 }
 
-// Per-session foreground budget so concurrent thumbnails cannot starve viewer opens
-// and Modular+squeeze images (e.g. 4096x3072 RGBA needing ~600-900 MiB transiently) never fail.
+// Per-session foreground budget so concurrent thumbnails cannot starve viewer opens.
 fn foreground_jxl_budget_mib(total_memory: u64, low_ram: bool, is_64_bit: bool) -> usize {
     if low_ram || !is_64_bit {
-        return 512;
+        return 384;
     }
     if total_memory == 0 {
-        return 1024;
+        return 512;
     }
-    (total_memory / (4 * MIB as u64)).clamp(
+    (total_memory / (8 * MIB as u64)).clamp(
         MIN_FG_JXL_BUDGET_MIB as u64,
         MAX_FG_JXL_BUDGET_MIB as u64,
     ) as usize
@@ -64,21 +63,21 @@ fn foreground_jxl_budget_mib(total_memory: u64, low_ram: bool, is_64_bit: bool) 
 
 fn hard_ceiling_mib(total_memory: u64, low_ram: bool, is_64_bit: bool) -> usize {
     if low_ram || !is_64_bit {
-        return 640;
+        return 512;
     }
     if total_memory == 0 {
-        return 1536;
+        return 768;
     }
-    (total_memory / (3 * MIB as u64)).clamp(1024, HARD_CEILING_JXL_BUDGET_MIB as u64) as usize
+    (total_memory / (6 * MIB as u64)).clamp(640, HARD_CEILING_JXL_BUDGET_MIB as u64) as usize
 }
 
 fn band_pixel_budget(budget_mib: usize) -> u64 {
     if budget_mib <= BASE_JXL_BUDGET_MIB {
         BASE_BAND_PIXELS
-    } else if budget_mib >= 768 {
+    } else if budget_mib >= MAX_FG_JXL_BUDGET_MIB {
         MAX_BAND_PIXELS
     } else {
-        let span_mib = (768 - BASE_JXL_BUDGET_MIB) as u64;
+        let span_mib = (MAX_FG_JXL_BUDGET_MIB - BASE_JXL_BUDGET_MIB) as u64;
         BASE_BAND_PIXELS
             + (budget_mib - BASE_JXL_BUDGET_MIB) as u64 * (MAX_BAND_PIXELS - BASE_BAND_PIXELS)
                 / span_mib
@@ -110,11 +109,11 @@ fn jxl_budget() -> &'static JxlBudget {
         } else {
             BASE_JXL_BUDGET_MIB
         };
-        let fg_mib = if host_64 { MAX_FG_JXL_BUDGET_MIB } else { 1024 };
+        let fg_mib = if host_64 { MAX_FG_JXL_BUDGET_MIB } else { 512 };
         let ceiling_mib = if host_64 {
             HARD_CEILING_JXL_BUDGET_MIB
         } else {
-            1536
+            768
         };
         JxlBudget {
             bg_tracker: AllocTracker::with_limit(bg_mib * MIB),
@@ -308,8 +307,8 @@ fn jxl_fg_pool() -> &'static JxlThreadPool {
         let threads = std::thread::available_parallelism()
             .map_or(2, |n| n.get())
             .saturating_sub(1)
-            .clamp(2, 6);
-        build_jxl_pool(threads, "rosper-jxl-fg", 2)
+            .clamp(2, 8);
+        build_jxl_pool(threads, "rosper-jxl-fg", 0)
     })
 }
 
@@ -965,8 +964,11 @@ impl Photo {
             || signature.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n")
         {
             let is_container = signature.starts_with(b"\0\0\0\x0c");
+            let bg_preload = display >= 16;
+            let display = if bg_preload { display - 16 } else { display };
             let preview = display == -1;
             let is_thumb = display == -2 || display == -3;
+            let foreground = !is_thumb && !preview && !bg_preload;
             // Dedicated per-session tracker for foreground viewer opens (display >= 0) and
             // serialized thumbnail retries (display == -3) so background work cannot cause OOM.
             let dedicated = display >= 0 || display == -3;
@@ -977,7 +979,7 @@ impl Photo {
                 let mut kept = 0;
                 let mut total = 0;
                 let (mut image, header_done) =
-                    init_jxl_header(&mut input, &tracker, &mut chunk, &mut kept, &mut total, true)?;
+                    init_jxl_header(&mut input, &tracker, &mut chunk, &mut kept, &mut total, foreground)?;
                 let mut paused = false;
                 if !header_done {
                     loop {
@@ -1069,7 +1071,7 @@ impl Photo {
                 thumb_edge,
                 &tracker,
                 limit_mib,
-                display >= 0,
+                foreground,
             )?;
             let mut photo = Self::jxl_with_state(
                 image,
@@ -1225,8 +1227,11 @@ impl Photo {
         preview_dims: (u32, u32),
     ) -> (Info, Encoding) {
         let hdr = image.hdr_type();
-        let intent = RenderingIntent::Relative;
         let meta = &image.image_header().metadata;
+        let intent = match &meta.colour_encoding {
+            jxl_oxide::color::ColourEncoding::Enum(e) => e.rendering_intent,
+            _ => RenderingIntent::Relative,
+        };
         let orientation = meta.orientation;
         let grayscale = meta.grayscale();
         let native_srgb = meta.colour_encoding.is_srgb();
@@ -1688,7 +1693,6 @@ impl Photo {
     #[allow(clippy::too_many_arguments)]
     fn should_cache_rgba(
         dedicated_tracker: bool,
-        limit_mib: usize,
         is_modular: bool,
         wide: bool,
         frames: usize,
@@ -1696,25 +1700,19 @@ impl Photo {
         has_preview: bool,
         sw: u32,
         sh: u32,
+        full_output: bool,
     ) -> bool {
         if !dedicated_tracker || wide || frames != 1 || channel >= 0 || has_preview {
             return false;
         }
         let pixels = sw as u64 * sh as u64;
         if is_modular {
-            pixels
-                <= if limit_mib >= 768 {
-                    100_000_000
-                } else {
-                    48_000_000
-                }
+            pixels <= 24_000_000
         } else {
-            pixels
-                <= if limit_mib >= 768 {
-                    32_000_000
-                } else {
-                    16_000_000
-                }
+            // Only cache full-res VarDct RGBA when the caller already requested native 1:1 output;
+            // downscaled VarDct viewer opens write directly in a single pass and zoom uses cropped
+            // jxl-oxide decoding.
+            full_output && pixels <= 16_000_000
         }
     }
 
@@ -1961,7 +1959,6 @@ impl Photo {
                     let duration = full.duration();
                     if Self::should_cache_rgba(
                         state.dedicated_tracker,
-                        state.limit_mib,
                         is_modular,
                         self.info.half_float,
                         frames,
@@ -1969,6 +1966,7 @@ impl Photo {
                         has_preview,
                         sw as u32,
                         sh as u32,
+                        w == sw && h == sh,
                     ) && self.populate_cached_rgba(&mut state, &full, index, associated, modular_8bit)
                     {
                         if let Some((ref rgba, rw, rh)) = state.cached_rgba {
@@ -2482,7 +2480,6 @@ impl Photo {
                 if fetch_region == full_region
                     && Self::should_cache_rgba(
                         state.dedicated_tracker,
-                        state.limit_mib,
                         is_modular,
                         self.info.half_float,
                         1,
@@ -2490,6 +2487,7 @@ impl Photo {
                         false,
                         sw,
                         sh,
+                        false,
                     )
                     && self.populate_cached_rgba(&mut state, &frame, 0, associated, modular_8bit)
                     && let Some((ref rgba, rw, rh)) = state.cached_rgba
@@ -4159,23 +4157,23 @@ mod tests {
     #[test]
     fn jxl_budget_is_bounded_and_respects_low_memory_devices() {
         let gib = 1024 * MIB as u64;
-        assert_eq!(jxl_budget_mib(0, false, true), 384);
-        assert_eq!(jxl_budget_mib(2 * gib, false, true), 512);
-        assert_eq!(jxl_budget_mib(3 * gib, false, true), 768);
-        assert_eq!(jxl_budget_mib(8 * gib, false, true), 1536);
-        assert_eq!(jxl_budget_mib(16 * gib, false, true), 1536);
-        assert_eq!(jxl_budget_mib(16 * gib, true, true), 384);
-        assert_eq!(jxl_budget_mib(16 * gib, false, false), 384);
+        assert_eq!(jxl_budget_mib(0, false, true), 256);
+        assert_eq!(jxl_budget_mib(2 * gib, false, true), 256);
+        assert_eq!(jxl_budget_mib(3 * gib, false, true), 384);
+        assert_eq!(jxl_budget_mib(8 * gib, false, true), 384);
+        assert_eq!(jxl_budget_mib(16 * gib, false, true), 384);
+        assert_eq!(jxl_budget_mib(16 * gib, true, true), 256);
+        assert_eq!(jxl_budget_mib(16 * gib, false, false), 256);
 
-        assert_eq!(foreground_jxl_budget_mib(0, false, true), 1024);
-        assert_eq!(foreground_jxl_budget_mib(4 * gib, false, true), 1024);
-        assert_eq!(foreground_jxl_budget_mib(12 * gib, false, true), 2048);
-        assert_eq!(foreground_jxl_budget_mib(16 * gib, false, true), 2048);
-        assert_eq!(foreground_jxl_budget_mib(16 * gib, true, true), 512);
-        assert_eq!(foreground_jxl_budget_mib(16 * gib, false, false), 512);
+        assert_eq!(foreground_jxl_budget_mib(0, false, true), 512);
+        assert_eq!(foreground_jxl_budget_mib(4 * gib, false, true), 512);
+        assert_eq!(foreground_jxl_budget_mib(12 * gib, false, true), 512);
+        assert_eq!(foreground_jxl_budget_mib(16 * gib, false, true), 512);
+        assert_eq!(foreground_jxl_budget_mib(16 * gib, true, true), 384);
+        assert_eq!(foreground_jxl_budget_mib(16 * gib, false, false), 384);
 
-        assert_eq!(hard_ceiling_mib(12 * gib, false, true), 2560);
-        assert_eq!(hard_ceiling_mib(16 * gib, true, true), 640);
+        assert_eq!(hard_ceiling_mib(12 * gib, false, true), 896);
+        assert_eq!(hard_ceiling_mib(16 * gib, true, true), 512);
     }
     #[test]
     fn lossless_alpha_and_extra_channel() {
@@ -4327,9 +4325,9 @@ mod tests {
 
     #[test]
     fn band_pixel_budget_scales_with_memory_budget() {
-        assert_eq!(band_pixel_budget(384), 8_000_000);
-        assert_eq!(band_pixel_budget(576), 16_000_000);
-        assert_eq!(band_pixel_budget(768), 24_000_000);
+        assert_eq!(band_pixel_budget(256), 6_000_000);
+        assert_eq!(band_pixel_budget(384), 9_000_000);
+        assert_eq!(band_pixel_budget(512), 12_000_000);
     }
 
     #[test]

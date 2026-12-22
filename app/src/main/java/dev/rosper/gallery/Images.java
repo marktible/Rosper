@@ -38,10 +38,11 @@ final class Images {
   static final int DETAIL_STRIP_HEIGHT = 2048;
   static final int PNG_STRIP_HEIGHT = DETAIL_STRIP_HEIGHT;
   private static final long DETAIL_STRIP_CACHE_MAX_BYTES = 128L * 1024 * 1024;
+  private static final long VIEWER_DISK_CACHE_MAX_BYTES = 96L * 1024 * 1024;
   private static final Set<String> SLOW_FALLBACK_EXTS =
       Set.of(
-          "jp2", "j2k", "j2c", "jpc", "exr", "hdr", "tif", "tiff", "dds", "tga", "qoi", "ff",
-          "farbfeld", "pnm", "ppm", "pgm", "pam", "pbm");
+          "avif", "av2", "av2f", "jp2", "j2k", "j2c", "jpc", "exr", "hdr", "tif", "tiff", "dds",
+          "tga", "qoi", "ff", "farbfeld", "pnm", "ppm", "pgm", "pam", "pbm");
 
   private record CacheKey(Uri uri, long modified, long size, int edge) {
     String diskKey() {
@@ -89,6 +90,14 @@ final class Images {
   private final File overviewDir;
   private final File pngStripDir;
   private final File detailStripDir;
+  private final File viewerDiskDir;
+  private final ConcurrentHashMap<String, File> knownViewerDiskFiles = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, Long> viewerDiskLastTouched = new ConcurrentHashMap<>();
+  private final ConcurrentLinkedQueue<Library.Item> pendingOverviewWarms =
+      new ConcurrentLinkedQueue<>();
+  private final Set<String> overviewWarmInFlight = ConcurrentHashMap.newKeySet();
+  private volatile boolean diskIndexReady;
+  private int viewerDiskWrites = 1;
   private final ConcurrentHashMap<String, DetailStripJob> detailStripJobs =
       new ConcurrentHashMap<>();
   private final AtomicInteger stripThreadId = new AtomicInteger();
@@ -110,18 +119,23 @@ final class Images {
   private final ConcurrentHashMap<Uri, int[]> trueDims = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, int[]> knownTrueDims = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, File> knownOverviewFiles = new ConcurrentHashMap<>();
-  private final LruCache<Uri, Bitmap> overviewCache =
-      new LruCache<>(8 * 1024) {
+  private final LruCache<String, Bitmap> overviewCache =
+      new LruCache<>(
+          Math.min(
+              20 * 1024,
+              Math.max(12 * 1024, (int) (Runtime.getRuntime().maxMemory() / 16 / 1024)))) {
         @Override
-        protected int sizeOf(Uri k, Bitmap b) {
+        protected int sizeOf(String k, Bitmap b) {
           return Math.max(1, b.getAllocationByteCount() / 1024);
         }
       };
-  private final LruCache<Uri, ViewerBitmapEntry> viewerCache =
+  private final LruCache<String, ViewerBitmapEntry> viewerCache =
       new LruCache<>(
-          Math.min(96 * 1024, (int) (Runtime.getRuntime().maxMemory() / 5 / 1024))) {
+          Math.min(
+              36 * 1024,
+              Math.max(12 * 1024, (int) (Runtime.getRuntime().maxMemory() / 10 / 1024)))) {
         @Override
-        protected int sizeOf(Uri k, ViewerBitmapEntry entry) {
+        protected int sizeOf(String k, ViewerBitmapEntry entry) {
           return Math.max(1, entry.bitmap.getAllocationByteCount() / 1024);
         }
       };
@@ -143,11 +157,8 @@ final class Images {
                     task.run();
                   },
                   "rosper-thumb-" + threadId.incrementAndGet()));
-  private static final int JXL_POOL_SIZE =
-      Runtime.getRuntime().availableProcessors() >= 6
-              && Runtime.getRuntime().maxMemory() >= 256L * 1024 * 1024
-          ? 2
-          : 1;
+  private static final int JXL_POOL_SIZE = 1;
+  private final Semaphore largeThumbGate = new Semaphore(1);
   private final ThreadPoolExecutor jxlPool =
       new ThreadPoolExecutor(
           JXL_POOL_SIZE,
@@ -189,7 +200,9 @@ final class Images {
   private boolean warming;
   private volatile boolean closed;
   private final LruCache<CacheKey, Bitmap> cache =
-      new LruCache<>(Math.min(80 * 1024, (int) (Runtime.getRuntime().maxMemory() / 6144))) {
+      new LruCache<>(
+          Math.min(
+              32 * 1024, Math.max(8 * 1024, (int) (Runtime.getRuntime().maxMemory() / 12 / 1024)))) {
         @Override
         protected int sizeOf(CacheKey k, Bitmap b) {
           return Math.max(1, b.getAllocationByteCount() / 1024);
@@ -199,15 +212,15 @@ final class Images {
       new ComponentCallbacks2() {
         @Override
         public void onTrimMemory(int level) {
-          if (level >= TRIM_MEMORY_COMPLETE) {
-            cache.evictAll();
-            viewerCache.evictAll();
-          } else if (level >= TRIM_MEMORY_BACKGROUND) {
-            cache.trimToSize(cache.maxSize() / 3);
-            viewerCache.trimToSize(viewerCache.maxSize() / 3);
+          if (level >= TRIM_MEMORY_BACKGROUND) {
+            evictAllMemory();
+          } else if (level >= TRIM_MEMORY_UI_HIDDEN) {
+            trimForBackground();
           } else if (level >= TRIM_MEMORY_RUNNING_LOW) {
             cache.trimToSize(cache.maxSize() / 2);
+            overviewCache.trimToSize(overviewCache.maxSize() / 2);
             viewerCache.trimToSize(viewerCache.maxSize() / 2);
+            if (!closed) submitDiskTask(Native::tryPurgeMemory, false);
           }
         }
 
@@ -216,8 +229,7 @@ final class Images {
 
         @Override
         public void onLowMemory() {
-          cache.evictAll();
-          viewerCache.evictAll();
+          evictAllMemory();
         }
       };
 
@@ -227,6 +239,7 @@ final class Images {
     overviewDir = new File(ctx.getCacheDir(), "overviews");
     pngStripDir = new File(ctx.getCacheDir(), "png-strips");
     detailStripDir = new File(ctx.getCacheDir(), "detail-strips");
+    viewerDiskDir = new File(ctx.getCacheDir(), "viewer-disk");
     diskWriter.allowCoreThreadTimeOut(true);
     detailStripExec.allowCoreThreadTimeOut(true);
     ctx.registerComponentCallbacks(memoryCallbacks);
@@ -234,14 +247,7 @@ final class Images {
   }
 
   private void indexDiskCache() {
-    if (diskDir.isDirectory()) {
-      String[] names = diskDir.list();
-      if (names != null) {
-        for (String name : names) {
-          if (name != null && name.endsWith(".webp")) knownDiskTiles.add(name);
-        }
-      }
-    }
+    // Index overview metadata only (no eager RAM decode of hi-res extreme-aspect overviews).
     if (overviewDir.isDirectory()) {
       File[] files = overviewDir.listFiles();
       if (files != null) {
@@ -262,6 +268,91 @@ final class Images {
         }
       }
     }
+    // Index and pre-warm the most recently viewed screen-sized images into RAM.
+    if (viewerDiskDir.isDirectory()) {
+      File[] vfiles = viewerDiskDir.listFiles();
+      if (vfiles != null) {
+        ArrayList<DiskEntry> recentViewed = new ArrayList<>();
+        for (File f : vfiles) {
+          if (!f.isFile()) continue;
+          String name = f.getName();
+          if (!name.endsWith(".webp")) continue;
+          int us = name.indexOf('_');
+          if (us > 0) {
+            knownViewerDiskFiles.put(name.substring(0, us), f);
+            recentViewed.add(new DiskEntry(f, f.lastModified(), f.length()));
+          }
+        }
+        if (!recentViewed.isEmpty() && !closed) {
+          recentViewed.sort(Comparator.comparingLong(DiskEntry::modified).reversed());
+          final int maxPrewarm = Math.min(4, recentViewed.size());
+          final int kbBudget = Math.min(12 * 1024, viewerCache.maxSize() / 3);
+          final AtomicInteger usedKb = new AtomicInteger();
+          for (int i = 0; i < maxPrewarm; i++) {
+            File f = recentViewed.get(i).file;
+            String name = f.getName();
+            int us = name.indexOf('_');
+            if (us <= 0) continue;
+            String key = name.substring(0, us);
+            int[] dims = parseViewerDiskDims(name);
+            if (dims == null || viewerCache.get(key) != null) continue;
+            boolean p3 = isViewerDiskP3(name);
+            try {
+              detailStripExec.execute(
+                  () -> {
+                    if (closed || usedKb.get() >= kbBudget || viewerCache.get(key) != null) return;
+                    Bitmap decoded =
+                        decodeHardwareWebp(
+                            f.getPath(),
+                            ColorSpace.get(p3 ? ColorSpace.Named.DISPLAY_P3 : ColorSpace.Named.SRGB));
+                    if (decoded == null) return;
+                    int kb = Math.max(1, decoded.getAllocationByteCount() / 1024);
+                    while (true) {
+                      int cur = usedKb.get();
+                      if (cur + kb > kbBudget) {
+                        decoded.recycle();
+                        return;
+                      }
+                      if (usedKb.compareAndSet(cur, cur + kb)) break;
+                    }
+                    decoded.prepareToDraw();
+                    viewerCache.put(
+                        key, new ViewerBitmapEntry(decoded, dims[0], dims[1], false, null, -1L, -1L, -1));
+                  });
+            } catch (RejectedExecutionException ignored) {
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (diskDir.isDirectory()) {
+      String[] names = diskDir.list();
+      if (names != null) {
+        for (String name : names) {
+          if (name != null && name.endsWith(".webp")) knownDiskTiles.add(name);
+        }
+      }
+    }
+    diskIndexReady = true;
+    Library.Item queued;
+    while (!closed && (queued = pendingOverviewWarms.poll()) != null) {
+      warmOverviewIfDiskCached(queued);
+    }
+  }
+
+  void trimForBackground() {
+    viewerCache.evictAll();
+    overviewCache.evictAll();
+    cache.trimToSize(Math.min(cache.maxSize() / 4, 8 * 1024));
+    if (!closed) submitDiskTask(Native::tryPurgeMemory, false);
+  }
+
+  void evictAllMemory() {
+    cache.evictAll();
+    overviewCache.evictAll();
+    viewerCache.evictAll();
+    if (!closed) submitDiskTask(Native::tryPurgeMemory, false);
   }
 
   void close() {
@@ -284,6 +375,7 @@ final class Images {
     cache.evictAll();
     overviewCache.evictAll();
     viewerCache.evictAll();
+    Native.tryPurgeMemory();
   }
 
   private ThreadPoolExecutor executorFor(Library.Item item, CacheKey key) {
@@ -322,6 +414,7 @@ final class Images {
             () -> {
               knownDiskTiles.clear();
               knownOverviewFiles.clear();
+              knownViewerDiskFiles.clear();
               if (diskDir.isDirectory()) {
                 File[] files = diskDir.listFiles();
                 if (files != null) {
@@ -330,6 +423,12 @@ final class Images {
               }
               if (overviewDir.isDirectory()) {
                 File[] files = overviewDir.listFiles();
+                if (files != null) {
+                  for (File file : files) file.delete();
+                }
+              }
+              if (viewerDiskDir.isDirectory()) {
+                File[] files = viewerDiskDir.listFiles();
                 if (files != null) {
                   for (File file : files) file.delete();
                 }
@@ -421,6 +520,7 @@ final class Images {
 
   static boolean shouldDiskCache(Library.Item item, boolean nonPhotoOrVideoUri) {
     if (item.jxl() || item.cameraRaw()) return true;
+    if (!item.video() && item.size() >= 8L * 1024 * 1024) return true;
     String name = item.name();
     int dot = name.lastIndexOf('.');
     if (dot >= 0 && dot + 1 < name.length()) {
@@ -461,18 +561,23 @@ final class Images {
     return UUID.nameUUIDFromBytes(uri.toString().getBytes(StandardCharsets.UTF_8)).toString();
   }
 
-  static int viewerJxlEdge(int viewportW, int viewportH, int srcW, int srcH) {
+  static int viewerEdge(int viewportW, int viewportH, int srcW, int srcH) {
     if (srcW > 0 && srcH > 0 && isExtremeAspect(srcW, srcH)) {
       return 4096;
     }
     int maxVp = Math.max(1080, Math.max(viewportW, viewportH));
     if (srcW > 0 && srcH > 0) {
-      float fit = Math.min((float) Math.max(1, viewportW) / srcW, (float) Math.max(1, viewportH) / srcH);
+      float fit =
+          Math.min((float) Math.max(1, viewportW) / srcW, (float) Math.max(1, viewportH) / srcH);
       int srcLongest = Math.max(srcW, srcH);
       int fittedLongest = Math.round(srcLongest * fit * 1.25f);
-      return Math.max(Math.min(srcLongest, maxVp), Math.min(2560, fittedLongest));
+      return Math.min(srcLongest, Math.min(4096, Math.max(2048, fittedLongest)));
     }
     return Math.min(2560, maxVp);
+  }
+
+  static int viewerJxlEdge(int viewportW, int viewportH, int srcW, int srcH) {
+    return viewerEdge(viewportW, viewportH, srcW, srcH);
   }
 
   static boolean shouldUsePngStripCache(String mime, String name, int sw, int sh) {
@@ -487,21 +592,195 @@ final class Images {
     return isJxl && isExtremeAspect(sw, sh);
   }
 
+  static boolean shouldUseAndroidStripCache(String mime, String name, int sw, int sh) {
+    if (sw <= 0 || sh <= 0) return false;
+    String lower = name == null ? "" : name.toLowerCase(java.util.Locale.ROOT);
+    if ("image/gif".equalsIgnoreCase(mime) || lower.endsWith(".gif")) return false;
+    if (isExtremeAspect(sw, sh) && Math.max(sw, sh) > 4096) return true;
+    boolean isAvif = AvifDecoder.isAvifOrAv2Name(mime, name);
+    return isAvif && (long) sw * sh >= 12_000_000L;
+  }
+
+  static boolean shouldDiskCacheViewer(Library.Item item) {
+    if (item == null || item.video()) return false;
+    String mime = item.mime();
+    if ("image/gif".equalsIgnoreCase(mime)) return false;
+    String name = item.name();
+    return name == null || !name.toLowerCase(java.util.Locale.ROOT).endsWith(".gif");
+  }
+
+  private static String viewerDiskKey(Library.Item item, int hdrMode) {
+    String raw =
+        item.uri() + "@" + item.modified() + ":" + item.size() + ":" + hdrMode;
+    return UUID.nameUUIDFromBytes(raw.getBytes(StandardCharsets.UTF_8)).toString();
+  }
+
+  static int[] parseViewerDiskDims(String fileName) {
+    if (fileName == null || !fileName.endsWith(".webp")) return null;
+    int first = fileName.indexOf('_');
+    int last = fileName.lastIndexOf('_');
+    if (first <= 0 || last <= first + 3) return null;
+    int x = fileName.indexOf('x', first + 1);
+    if (x <= first + 1 || x >= last - 1) return null;
+    try {
+      int w = Integer.parseInt(fileName.substring(first + 1, x));
+      int h = Integer.parseInt(fileName.substring(x + 1, last));
+      return w > 0 && h > 0 ? new int[] {w, h} : null;
+    } catch (NumberFormatException ignored) {
+      return null;
+    }
+  }
+
+  static boolean isViewerDiskP3(String fileName) {
+    return fileName != null && fileName.endsWith("_P3.webp");
+  }
+
+  private static Bitmap decodeHardwareWebp(String path, ColorSpace preferredColorSpace) {
+    BitmapFactory.Options opts = new BitmapFactory.Options();
+    opts.inPreferredConfig = Bitmap.Config.HARDWARE;
+    opts.inMutable = false;
+    if (preferredColorSpace != null) opts.inPreferredColorSpace = preferredColorSpace;
+    Bitmap decoded = BitmapFactory.decodeFile(path, opts);
+    if (decoded != null) return decoded;
+    opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+    return BitmapFactory.decodeFile(path, opts);
+  }
+
+  Bitmap readViewerDiskCache(Library.Item item, int hdrMode, int[] outDims) {
+    if (closed || !shouldDiskCacheViewer(item)) return null;
+    String key = viewerDiskKey(item, hdrMode);
+    File f = knownViewerDiskFiles.get(key);
+    if (f == null || !f.isFile()) return null;
+    int[] dims = parseViewerDiskDims(f.getName());
+    if (dims == null) return null;
+    Bitmap decoded =
+        decodeHardwareWebp(
+            f.getPath(),
+            ColorSpace.get(
+                isViewerDiskP3(f.getName()) ? ColorSpace.Named.DISPLAY_P3 : ColorSpace.Named.SRGB));
+    if (decoded == null) {
+      knownViewerDiskFiles.remove(key, f);
+      f.delete();
+      return null;
+    }
+    if (outDims != null && outDims.length >= 2) {
+      outDims[0] = dims[0];
+      outDims[1] = dims[1];
+    }
+    decoded.prepareToDraw();
+    long now = System.currentTimeMillis();
+    Long last = viewerDiskLastTouched.get(key);
+    if ((last == null || now - last > 5_000L) && pendingDiskSaves.get() < 16) {
+      viewerDiskLastTouched.put(key, now);
+      submitDiskTask(
+          () -> {
+            if (f.isFile()) f.setLastModified(now);
+          },
+          false);
+    }
+    return decoded;
+  }
+
+  void touchViewerDiskCache(Library.Item item, int hdrMode) {
+    if (closed || !shouldDiskCacheViewer(item)) return;
+    String key = viewerDiskKey(item, hdrMode);
+    File f = knownViewerDiskFiles.get(key);
+    if (f == null) return;
+    long now = System.currentTimeMillis();
+    Long last = viewerDiskLastTouched.get(key);
+    if ((last == null || now - last > 5_000L) && pendingDiskSaves.get() < 16) {
+      viewerDiskLastTouched.put(key, now);
+      submitDiskTask(
+          () -> {
+            if (f.isFile()) f.setLastModified(now);
+          },
+          false);
+    }
+  }
+
+  void saveViewerDiskCache(
+      Library.Item item, int hdrMode, Bitmap bitmap, int srcW, int srcH) {
+    if (closed
+        || !shouldDiskCacheViewer(item)
+        || isExtremeAspect(srcW, srcH)
+        || srcW <= 0
+        || srcH <= 0
+        || bitmap == null
+        || bitmap.isRecycled()
+        || bitmap.getConfig() != Bitmap.Config.ARGB_8888
+        || (Build.VERSION.SDK_INT >= 34 && bitmap.hasGainmap())) {
+      return;
+    }
+    String key = viewerDiskKey(item, hdrMode);
+    boolean p3 =
+        bitmap.getColorSpace() != null
+            && bitmap.getColorSpace().equals(ColorSpace.get(ColorSpace.Named.DISPLAY_P3));
+    File target =
+        new File(viewerDiskDir, key + "_" + srcW + "x" + srcH + "_" + (p3 ? "P3" : "SRGB") + ".webp");
+    File existing = knownViewerDiskFiles.get(key);
+    if (existing != null && existing.equals(target)) return;
+    submitDiskTask(
+        () -> {
+          if (closed || bitmap.isRecycled()) return;
+          if (!viewerDiskDir.isDirectory() && !viewerDiskDir.mkdirs()) return;
+          if (target.isFile()) {
+            knownViewerDiskFiles.put(key, target);
+            return;
+          }
+          File temp = null;
+          try {
+            temp = File.createTempFile("viewer", ".tmp", viewerDiskDir);
+            try (FileOutputStream out = new FileOutputStream(temp)) {
+              if (!bitmap.compress(webpFormat(), 88, out)) return;
+            }
+            if (!temp.renameTo(target)) return;
+            File prev = knownViewerDiskFiles.put(key, target);
+            if (prev != null && !prev.equals(target)) prev.delete();
+            if (++viewerDiskWrites % 12 != 0) return;
+            File[] files = viewerDiskDir.listFiles((dir, name) -> name.endsWith(".webp"));
+            if (files == null) return;
+            long bytes = 0L;
+            long[] sizes = new long[files.length];
+            for (int i = 0; i < files.length; i++) {
+              long len = files[i].length();
+              sizes[i] = len;
+              bytes += len;
+            }
+            if (bytes > VIEWER_DISK_CACHE_MAX_BYTES) {
+              DiskEntry[] entries = new DiskEntry[files.length];
+              for (int i = 0; i < files.length; i++) {
+                entries[i] = new DiskEntry(files[i], files[i].lastModified(), sizes[i]);
+              }
+              Arrays.sort(entries, Comparator.comparingLong(DiskEntry::modified));
+              for (DiskEntry e : entries) {
+                if (e.file.delete()) {
+                  String name = e.file.getName();
+                  int us = name.indexOf('_');
+                  if (us > 0) knownViewerDiskFiles.remove(name.substring(0, us), e.file);
+                  bytes -= e.size;
+                }
+                if (bytes <= VIEWER_DISK_CACHE_MAX_BYTES * 3 / 4) break;
+              }
+            }
+          } catch (IOException ignored) {
+          } finally {
+            if (temp != null && temp.exists()) temp.delete();
+          }
+        },
+        false);
+  }
+
   static boolean shouldUseDetailStripCache(Library.Item item, int sw, int sh) {
     if (item == null || item.video()) return false;
     return shouldUsePngStripCache(item.mime(), item.name(), sw, sh)
-        || shouldUseJxlStripCache(item.jxl(), sw, sh);
+        || shouldUseJxlStripCache(item.jxl(), sw, sh)
+        || (!item.jxl() && shouldUseAndroidStripCache(item.mime(), item.name(), sw, sh));
   }
 
   ViewerBitmapEntry viewerCacheGet(Library.Item item, int hdrMode) {
     if (item == null || closed) return null;
-    ViewerBitmapEntry entry = viewerCache.get(item.uri());
-    if (entry == null
-        || entry.bitmap == null
-        || entry.bitmap.isRecycled()
-        || entry.size != item.size()
-        || entry.modified != item.modified()
-        || entry.hdrMode != hdrMode) {
+    ViewerBitmapEntry entry = viewerCache.get(viewerDiskKey(item, hdrMode));
+    if (entry == null || entry.bitmap == null || entry.bitmap.isRecycled()) {
       return null;
     }
     return entry;
@@ -519,7 +798,7 @@ final class Images {
     int kb = Math.max(1, bitmap.getAllocationByteCount() / 1024);
     if (kb > viewerCache.maxSize() / 2) return;
     viewerCache.put(
-        item.uri(),
+        viewerDiskKey(item, hdrMode),
         new ViewerBitmapEntry(
             bitmap, srcW, srcH, hasGainmap, jxlInfo, item.size(), item.modified(), hdrMode));
   }
@@ -624,12 +903,13 @@ final class Images {
     DetailStripJob job = new DetailStripJob();
     if (detailStripJobs.putIfAbsent(key, job) != null) return;
     boolean isJxl = item.jxl();
+    boolean isPng = !isJxl && shouldUsePngStripCache(item.mime(), item.name(), sw, sh);
     boolean perfLog = Log.isLoggable("RosperPerf", Log.DEBUG);
     try {
       detailStripExec.execute(
           () -> {
             long t0 = perfLog ? SystemClock.elapsedRealtime() : 0L;
-            String via = isJxl ? "jxl" : "png";
+            String via = isJxl ? "jxl" : isPng ? "png" : "android";
             try {
               if (closed) {
                 job.failed = true;
@@ -660,6 +940,25 @@ final class Images {
                   return;
                 }
               }
+              if (!isJxl && !isPng) {
+                if (!buildAndroidStrips(item, sw, sh, dir)) {
+                  job.failed = true;
+                  return;
+                }
+                dir.setLastModified(System.currentTimeMillis());
+                pruneDetailStripCache();
+                if (perfLog) {
+                  Log.d(
+                      "RosperPerf",
+                      "strips_built item="
+                          + item.name()
+                          + " ms="
+                          + (SystemClock.elapsedRealtime() - t0)
+                          + " via="
+                          + via);
+                }
+                return;
+              }
               try (ParcelFileDescriptor pfd =
                   ctx.getContentResolver().openFileDescriptor(item.uri(), "r")) {
                 if (pfd == null) {
@@ -686,7 +985,7 @@ final class Images {
               }
             } catch (Exception | OutOfMemoryError ex) {
               job.failed = true;
-              Log.w("Rosper", (isJxl ? "JXL" : "PNG") + " strip cache build failed", ex);
+              Log.w("Rosper", via + " strip cache build failed", ex);
             } finally {
               job.finished.countDown();
               detailStripJobs.remove(key, job);
@@ -696,6 +995,167 @@ final class Images {
       job.failed = true;
       job.finished.countDown();
       detailStripJobs.remove(key, job);
+    }
+  }
+
+  private static boolean isBitmapOpaque(Bitmap b) {
+    if (!b.hasAlpha()) return true;
+    int w = b.getWidth(), h = b.getHeight();
+    int[] row = new int[w];
+    for (int y = 0; y < h; y++) {
+      b.getPixels(row, 0, w, 0, y, w, 1);
+      for (int x = 0; x < w; x++) {
+        if ((row[x] >>> 24) != 255) return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean writeAndroidStrip(File outDir, int idx, Bitmap strip) throws IOException {
+    if (strip == null || strip.isRecycled()) return false;
+    int w = strip.getWidth(), h = strip.getHeight();
+    if (w <= 0 || h <= 0) return false;
+    File tmp = new File(outDir, "s" + idx + ".tmp");
+    try {
+      if (isBitmapOpaque(strip)) {
+        File dst = new File(outDir, "s" + idx + ".jpg");
+        try (OutputStream out = new BufferedOutputStream(new FileOutputStream(tmp), 64 * 1024)) {
+          if (!strip.compress(Bitmap.CompressFormat.JPEG, 90, out)) return false;
+        }
+        return tmp.renameTo(dst);
+      }
+      Bitmap argb =
+          strip.getConfig() == Bitmap.Config.ARGB_8888
+              ? strip
+              : strip.copy(Bitmap.Config.ARGB_8888, false);
+      if (argb == null) return false;
+      try {
+        File dst = new File(outDir, "s" + idx + ".r8");
+        int byteCount = w * h * 4;
+        ByteBuffer buf = ByteBuffer.allocate(byteCount);
+        argb.copyPixelsToBuffer(buf);
+        byte[] hdr = new byte[8];
+        ByteBuffer.wrap(hdr).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(w).putInt(h);
+        try (OutputStream out = new BufferedOutputStream(new FileOutputStream(tmp), 64 * 1024)) {
+          out.write(hdr);
+          out.write(buf.array(), 0, byteCount);
+        }
+        return tmp.renameTo(dst);
+      } finally {
+        if (argb != strip && !argb.isRecycled()) argb.recycle();
+      }
+    } finally {
+      if (tmp.exists()) tmp.delete();
+    }
+  }
+
+  private static boolean writeStripMeta(File outDir, int w, int h, int stripH, int count)
+      throws IOException {
+    File tmp = new File(outDir, "meta.tmp");
+    File dst = new File(outDir, "meta.txt");
+    try (OutputStream out = new FileOutputStream(tmp)) {
+      String text = w + " " + h + " " + stripH + " " + count + "\n";
+      out.write(text.getBytes(StandardCharsets.UTF_8));
+    }
+    boolean ok = tmp.renameTo(dst);
+    if (!ok && tmp.exists()) tmp.delete();
+    return ok;
+  }
+
+  @SuppressWarnings("deprecation")
+  private boolean buildAndroidStrips(Library.Item item, int sw, int sh, File outDir) {
+    if (closed || sw <= 0 || sh <= 0) return false;
+    if (!outDir.isDirectory() && !outDir.mkdirs()) return false;
+    int orientation = ExifInterface.ORIENTATION_NORMAL;
+    try (InputStream in = ctx.getContentResolver().openInputStream(item.uri())) {
+      if (in != null) {
+        orientation =
+            new ExifInterface(in)
+                .getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
+      }
+    } catch (IOException | RuntimeException ignored) {
+    }
+    BitmapRegionDecoder brd = null;
+    try {
+      if (Build.VERSION.SDK_INT >= 31) {
+        try (ParcelFileDescriptor pfd = ctx.getContentResolver().openFileDescriptor(item.uri(), "r")) {
+          if (pfd != null) brd = BitmapRegionDecoder.newInstance(pfd);
+        }
+      } else {
+        try (InputStream in = ctx.getContentResolver().openInputStream(item.uri())) {
+          if (in != null) brd = BitmapRegionDecoder.newInstance(in, false);
+        }
+      }
+      if (brd != null) {
+        int rawW = brd.getWidth(), rawH = brd.getHeight();
+        boolean swapped = orientation >= 5 && orientation <= 8;
+        int dispW = swapped ? rawH : rawW;
+        int dispH = swapped ? rawW : rawH;
+        if (dispW == sw && dispH == sh) {
+          BitmapFactory.Options opts = new BitmapFactory.Options();
+          opts.inSampleSize = 1;
+          opts.inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB);
+          int idx = 0;
+          for (int y = 0; y < sh; y += DETAIL_STRIP_HEIGHT, idx++) {
+            if (closed) return false;
+            int stripH = Math.min(DETAIL_STRIP_HEIGHT, sh - y);
+            Rect rawArea =
+                mapOrientedRectToRaw(new Rect(0, y, sw, y + stripH), rawW, rawH, orientation);
+            if (rawArea.isEmpty()) return false;
+            Bitmap raw = brd.decodeRegion(rawArea, opts);
+            if (raw == null) return false;
+            Bitmap oriented = orientation > 1 ? applyExifOrientation(raw, orientation) : raw;
+            try {
+              stripGainmap(oriented);
+              if (!writeAndroidStrip(outDir, idx, oriented)) return false;
+            } finally {
+              if (oriented != null && !oriented.isRecycled()) oriented.recycle();
+            }
+          }
+          return writeStripMeta(outDir, sw, sh, DETAIL_STRIP_HEIGHT, idx);
+        }
+      }
+    } catch (Exception | OutOfMemoryError ignored) {
+    } finally {
+      if (brd != null) brd.recycle();
+    }
+    if (closed || (long) sw * sh > 36_000_000L) return false;
+    Bitmap full = null;
+    try {
+      try {
+        full =
+            ImageDecoder.decodeBitmap(
+                source(ctx, item),
+                (dec, im, src) -> {
+                  dec.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                  dec.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB));
+                  dec.setTargetSize(sw, sh);
+                });
+      } catch (IOException | RuntimeException | OutOfMemoryError ignored) {
+        full = null;
+      }
+      if (full == null && AvifDecoder.isHeifFamily(item.mime(), item.name())) {
+        full = AvifDecoder.decodeFullSoftware(ctx, item, Math.max(sw, sh), null);
+      }
+      if (full == null || full.getWidth() != sw || full.getHeight() != sh) return false;
+      stripGainmap(full);
+      int idx = 0;
+      for (int y = 0; y < sh; y += DETAIL_STRIP_HEIGHT, idx++) {
+        if (closed) return false;
+        int stripH = Math.min(DETAIL_STRIP_HEIGHT, sh - y);
+        Bitmap slice = Bitmap.createBitmap(full, 0, y, sw, stripH);
+        try {
+          if (!writeAndroidStrip(outDir, idx, slice)) return false;
+        } finally {
+          if (slice != full && !slice.isRecycled()) slice.recycle();
+        }
+      }
+      return writeStripMeta(outDir, sw, sh, DETAIL_STRIP_HEIGHT, idx);
+    } catch (Exception | OutOfMemoryError ignored) {
+      return false;
+    } finally {
+      if (full != null && !full.isRecycled()) full.recycle();
     }
   }
 
@@ -953,6 +1413,17 @@ final class Images {
         knownDiskTiles.remove(name);
       }
     }
+    if (viewerDiskDir.isDirectory()) {
+      for (Uri uri : targets) {
+        for (int hdr = 0; hdr <= 2; hdr++) {
+          String k =
+              UUID.nameUUIDFromBytes(
+                      (uri + "@" + 0 + ":" + 0 + ":" + hdr).getBytes(StandardCharsets.UTF_8))
+                  .toString();
+          knownViewerDiskFiles.remove(k);
+        }
+      }
+    }
   }
 
   @SuppressWarnings("deprecation")
@@ -1051,6 +1522,7 @@ final class Images {
   }
 
   Future<?> thumbnail(Library.Item i, int edge, Consumer<Bitmap> done) {
+    warmOverviewIfDiskCached(i);
     return submit(i, edge, PRIORITY_VISIBLE, done);
   }
 
@@ -1109,6 +1581,11 @@ final class Images {
         File legacy = legacyDiskFile(key);
         if (legacy.isFile()) existing = legacy;
       }
+    } else if (!i.video()) {
+      File candidate = diskFile(key);
+      if (knownDiskTiles.contains(candidate.getName()) && candidate.isFile()) {
+        existing = candidate;
+      }
     }
     if (existing != null) {
       b = BitmapFactory.decodeFile(existing.getPath());
@@ -1154,60 +1631,83 @@ final class Images {
         }
       }
     }
-    if (b == null && !isJxl && "content".equals(i.uri().getScheme())) {
-      if (closed || job.cancelled) return null;
-      int requestEdge = i.video() ? edge : Math.min(1280, Math.round(edge * 1.25f));
-      try {
-        b =
-            ctx.getContentResolver()
-                .loadThumbnail(i.uri(), new Size(requestEdge, requestEdge), job.signal);
-      } catch (OperationCanceledException ignored) {
-        return null;
-      } catch (Exception ignored) {
-      }
-    }
-    if (b != null
-        && !fromDisk
-        && !isJxl
-        && !i.video()
-        && Math.min(b.getWidth(), b.getHeight()) < Math.min(240, Math.round(edge * 0.65f))) {
-      if (closed || job.cancelled) return null;
-      try {
-        Bitmap sharper =
-            isBlurryExtremeAspectTile(b.getWidth(), b.getHeight(), edge)
-                ? decodeExtremeCenterSquare(i, edge)
-                : null;
-        if (sharper == null) sharper = tileBitmap(i, edge, softwareForDisk);
-        if (sharper != null) {
-          if (b.getConfig() != Bitmap.Config.HARDWARE) b.recycle();
-          b = sharper;
+    boolean acquiredLargeGate = false;
+    try {
+      if (b == null && !fromDisk && !isJxl && !i.video() && i.size() >= 8L * 1024 * 1024) {
+        if (closed || job.cancelled) return null;
+        try {
+          largeThumbGate.acquire();
+          acquiredLargeGate = true;
+        } catch (InterruptedException ignored) {
+          Thread.currentThread().interrupt();
+          return null;
         }
-      } catch (Exception | OutOfMemoryError ignored) {
+        if (closed || job.cancelled) return null;
       }
-    }
-    if (b == null) {
-      if (closed || job.cancelled) return null;
-      try {
-        if (i.video()) {
-          try (MediaMetadataRetriever r = new MediaMetadataRetriever()) {
-            r.setDataSource(ctx, i.uri());
-            b = r.getScaledFrameAtTime(-1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, edge, edge);
+      if (b == null && !isJxl && "content".equals(i.uri().getScheme())) {
+        if (closed || job.cancelled) return null;
+        int requestEdge = i.video() ? edge : Math.min(1280, Math.round(edge * 1.25f));
+        try {
+          b =
+              ctx.getContentResolver()
+                  .loadThumbnail(i.uri(), new Size(requestEdge, requestEdge), job.signal);
+        } catch (OperationCanceledException ignored) {
+          return null;
+        } catch (Exception ignored) {
+        }
+      }
+      if (b != null
+          && !fromDisk
+          && !isJxl
+          && !i.video()
+          && Math.min(b.getWidth(), b.getHeight()) < Math.min(240, Math.round(edge * 0.65f))) {
+        if (closed || job.cancelled) return null;
+        try {
+          Bitmap sharper =
+              isBlurryExtremeAspectTile(b.getWidth(), b.getHeight(), edge)
+                  ? decodeExtremeCenterSquare(i, edge)
+                  : null;
+          if (sharper == null) sharper = tileBitmap(i, edge, softwareForDisk);
+          if (sharper != null) {
+            if (b.getConfig() != Bitmap.Config.HARDWARE) b.recycle();
+            b = sharper;
           }
-        } else {
-          try {
-            b = tileBitmap(i, edge, softwareForDisk);
-          } catch (Exception e) {
-            if (closed || job.cancelled) return null;
-            if (i.cameraRaw()) b = rawPreview(ctx, i, edge);
-            if (b == null && !isJxl && !closed && !job.cancelled) {
-              try (Session session = new Session(ctx, i, edge, -2)) {
-                b = session.render(0);
+        } catch (Exception | OutOfMemoryError ignored) {
+        }
+      }
+      if (b == null) {
+        if (closed || job.cancelled) return null;
+        try {
+          if (i.video()) {
+            try (MediaMetadataRetriever r = new MediaMetadataRetriever()) {
+              r.setDataSource(ctx, i.uri());
+              b = r.getScaledFrameAtTime(-1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, edge, edge);
+            }
+          } else {
+            try {
+              b = tileBitmap(i, edge, softwareForDisk);
+            } catch (Exception e) {
+              if (closed || job.cancelled) return null;
+              if (i.cameraRaw()) b = rawPreview(ctx, i, edge);
+              if (b == null && !isJxl && AvifDecoder.isHeifFamily(i.mime(), i.name())) {
+                int[] dims = new int[2];
+                b = AvifDecoder.decodeThumbnail(ctx, i, edge, dims);
+                if (b != null && isExtremeAspect(dims[0], dims[1])) {
+                  recordTrueDims(i.uri(), dims[0], dims[1]);
+                }
+              }
+              if (b == null && !isJxl && !closed && !job.cancelled) {
+                try (Session session = new Session(ctx, i, edge, -2)) {
+                  b = session.render(0);
+                }
               }
             }
           }
+        } catch (Exception | OutOfMemoryError ignored) {
         }
-      } catch (Exception | OutOfMemoryError ignored) {
       }
+    } finally {
+      if (acquiredLargeGate) largeThumbGate.release();
     }
     if (closed) return null;
     if (b != null) {
@@ -1217,9 +1717,13 @@ final class Images {
         cache.evictAll();
         return null;
       }
+      if (b != null && !fromDisk && !i.video() && isCroppedExtremeTileMemory(i, b) && path == null) {
+        path = diskFile(key);
+      }
       if (shouldPersistDiskTile(path != null, fromDisk, b.getConfig())) {
+        File savePath = path;
         Bitmap toSave = b;
-        submitDiskTask(() -> saveTile(path, toSave), false);
+        submitDiskTask(() -> saveTile(savePath, toSave), false);
       }
     }
     return b;
@@ -1484,17 +1988,52 @@ final class Images {
     return d != null && isExtremeAspect(d[0], d[1]);
   }
 
+  boolean hasDiskOverview(Library.Item item) {
+    if (item == null || item.uri() == null) return false;
+    return knownOverviewFiles.containsKey(uriTag(item.uri()));
+  }
+
   Bitmap cachedOverviewMemory(Library.Item item) {
     if (item == null || item.uri() == null) return null;
-    Bitmap mem = overviewCache.get(item.uri());
+    Bitmap mem = overviewCache.get(uriTag(item.uri()));
     return mem != null && !mem.isRecycled() ? mem : null;
+  }
+
+  void warmOverviewIfDiskCached(Library.Item item) {
+    if (closed || item == null || item.video() || item.uri() == null) return;
+    if (!diskIndexReady) {
+      if (pendingOverviewWarms.size() < 64) pendingOverviewWarms.offer(item);
+      return;
+    }
+    String tag = uriTag(item.uri());
+    if (overviewCache.get(tag) != null) return;
+    File f = knownOverviewFiles.get(tag);
+    if (f == null) return;
+    if (!overviewWarmInFlight.add(tag)) return;
+    try {
+      detailStripExec.execute(
+          () -> {
+            try {
+              if (closed || overviewCache.get(tag) != null || !f.isFile()) return;
+              Bitmap decoded = decodeHardwareWebp(f.getPath(), null);
+              if (decoded == null) return;
+              decoded.prepareToDraw();
+              overviewCache.put(tag, decoded);
+            } catch (OutOfMemoryError ignored) {
+            } finally {
+              overviewWarmInFlight.remove(tag);
+            }
+          });
+    } catch (RejectedExecutionException ignored) {
+      overviewWarmInFlight.remove(tag);
+    }
   }
 
   Bitmap cachedOverview(Library.Item item) {
     if (item == null || item.uri() == null) return null;
-    Bitmap mem = cachedOverviewMemory(item);
-    if (mem != null) return mem;
     String tag = uriTag(item.uri());
+    Bitmap mem = overviewCache.get(tag);
+    if (mem != null && !mem.isRecycled()) return mem;
     File f = knownOverviewFiles.get(tag);
     if (f == null || !f.isFile()) return null;
     int[] parsed = parseOverviewDims(f.getName());
@@ -1502,14 +2041,35 @@ final class Images {
       knownTrueDims.put(tag, parsed);
       trueDims.put(item.uri(), parsed);
     }
-    Bitmap decoded = BitmapFactory.decodeFile(f.getPath());
+    Bitmap decoded = decodeHardwareWebp(f.getPath(), null);
     if (decoded != null) {
-      overviewCache.put(item.uri(), decoded);
+      decoded.prepareToDraw();
+      overviewCache.put(tag, decoded);
+      long now = System.currentTimeMillis();
+      if (now - f.lastModified() > 60_000L && pendingDiskSaves.get() < 16) {
+        submitDiskTask(() -> f.setLastModified(now), false);
+      }
       return decoded;
     }
     knownOverviewFiles.remove(tag, f);
     f.delete();
     return null;
+  }
+
+  private void saveOverviewFile(File target, Bitmap image) {
+    if (!overviewDir.isDirectory() && !overviewDir.mkdirs()) return;
+    if (target.isFile()) return;
+    File temp = null;
+    try {
+      temp = File.createTempFile("overview", ".tmp", overviewDir);
+      try (FileOutputStream stream = new FileOutputStream(temp)) {
+        if (!image.compress(webpFormat(), 85, stream)) return;
+      }
+      temp.renameTo(target);
+    } catch (IOException ignored) {
+    } finally {
+      if (temp != null && temp.exists()) temp.delete();
+    }
   }
 
   void cacheOverview(Library.Item item, Bitmap bitmap, int srcW, int srcH) {
@@ -1519,7 +2079,7 @@ final class Images {
     int[] dims = new int[] {srcW, srcH};
     trueDims.put(item.uri(), dims);
     knownTrueDims.put(tag, dims);
-    overviewCache.put(item.uri(), bitmap);
+    overviewCache.put(tag, bitmap);
     File existing = knownOverviewFiles.get(tag);
     if (existing != null && existing.isFile()) {
       int[] d = parseOverviewDims(existing.getName());
@@ -1532,7 +2092,7 @@ final class Images {
           if (!overviewDir.isDirectory() && !overviewDir.mkdirs()) return;
           File prev = knownOverviewFiles.get(tag);
           if (prev != null && !prev.equals(target)) prev.delete();
-          saveTile(target, bitmap);
+          saveOverviewFile(target, bitmap);
           if (target.isFile()) knownOverviewFiles.put(tag, target);
         },
         false);

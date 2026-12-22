@@ -4261,6 +4261,21 @@ public final class MainActivity extends AppCompatActivity {
       observerRegistered = false;
     }
     if (Build.VERSION.SDK_INT < 30) libraryDirty = true;
+    if (!isChangingConfigurations()) {
+      boolean finishing = isFinishing();
+      if (viewer != null) viewer.trimForBackground();
+      if (images != null) {
+        if (finishing) images.evictAllMemory();
+        else images.trimForBackground();
+      }
+      if (!ioExecutor.isShutdown()) {
+        ioExecutor.execute(
+            () -> {
+              if (finishing) System.gc();
+              Native.tryPurgeMemory();
+            });
+      }
+    }
     super.onStop();
   }
 
@@ -4414,6 +4429,8 @@ public final class MainActivity extends AppCompatActivity {
     viewerMeta.shutdownNow();
     images.close();
     motionRefreshLock.destroy();
+    System.gc();
+    Native.tryPurgeMemory();
     super.onDestroy();
   }
 }

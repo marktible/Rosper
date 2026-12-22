@@ -22,9 +22,12 @@ final class ZoomVideo extends View implements MediaGestures.Viewport {
   ZoomVideo(MainActivity a, PlayerView playerView, Runnable tap) {
     super(a);
     DisplayRefresh.requestHighFrameRate(this);
+    playerView.setClipChildren(false);
+    playerView.setClipToPadding(false);
     content = playerView.findViewById(androidx.media3.ui.R.id.exo_content_frame);
     DisplayRefresh.requestHighFrameRate(content);
     content.setClipChildren(false);
+    content.setClipToPadding(false);
     surface = playerView.getVideoSurfaceView();
     DisplayRefresh.requestHighFrameRate(surface);
     surface.setPivotX(0);

@@ -729,8 +729,10 @@ final class SwipeStage extends FrameLayout {
               settling = false;
               targetPage = 0;
               updateRefreshLock();
-              if (donePage == 0) dismissDrag = false;
-              move(settleToX, 0f);
+              if (donePage == 0) {
+                dismissDrag = false;
+                move(settleToX, 0f);
+              }
               finish(donePage);
             }
           }
@@ -776,8 +778,10 @@ final class SwipeStage extends FrameLayout {
     if (done) {
       int next = targetPage;
       stopSettle();
-      if (next == 0) dismissDrag = false;
-      move(settleToX, 0f);
+      if (next == 0) {
+        dismissDrag = false;
+        move(settleToX, 0f);
+      }
       finish(next);
       return;
     }

@@ -28,6 +28,15 @@ final class Native {
 
   private static native void setJxlBudget(long totalMemory, boolean lowRam);
 
+  static native void purgeMemory();
+
+  static void tryPurgeMemory() {
+    try {
+      purgeMemory();
+    } catch (Throwable ignored) {
+    }
+  }
+
   static native long open(int fd, String name, int edge, int display) throws IOException;
 
   static native long openProgressive(int fd, String name, int edge, int display) throws IOException;
