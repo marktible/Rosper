@@ -1,0 +1,6 @@
+Software AVIF/AV2/HEIF decoding, persistent viewer caching, lower memory pressure, and smoother image transitions:
+
+- **AVIF / AV2 / HEIF support:** Added `avif-coder`-backed software decoding (`AvifDecoder`) for `.avif`, `.av2`, `.av2f`, and HEIF/HEIC fallbacks across Library indexing and Trash queries, grid thumbnails, Viewer, Photo Editor probing/export, and detail-strip generation.
+- **Viewer disk cache & memory pressure:** Added a persistent 96 MiB `viewer-disk` WebP cache (sRGB / Display P3) with recent-image prewarm, trimmed RAM cache budgets, added background/eviction trimming on `onStop`/`onDestroy`, purged native allocator memory via `mallopt`, and lowered JXL memory budgets/band sizes for fewer OOMs.
+- **Extreme-aspect & large image strips:** Generalized the detail-strip cache to JPEG/WebP/HEIC and large AVIF images via `BitmapRegionDecoder`, raised device-aware viewer sizing up to 4096 px, prewarmed cached overviews, serialized large thumbnail decodes, and reused strip regions in Photo Editor.
+- **Transitions & decoding fixes:** Show a placeholder fill while opening transitions await a bitmap, upgrade the transition target live without visual jumps, honor JXL metadata rendering intent, and fix swipe-back settle movement.
