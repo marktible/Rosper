@@ -2,6 +2,7 @@
 mod bitmap;
 pub mod decoder;
 mod gainmap;
+pub mod png_strips;
 
 use decoder::{Photo, Result};
 use jni::{
@@ -254,6 +255,77 @@ pub extern "system" fn Java_dev_rosper_gallery_Native_exportJpeg(
         photo(id)?.export(file)
     })
 }
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rosper_gallery_Native_buildPngStrips<'j>(
+    env: JNIEnv<'j>,
+    _: JClass,
+    fd: jint,
+    out_dir: JString<'j>,
+    strip_height: jint,
+) -> jni::sys::jintArray {
+    call(env, |env| {
+        let file = unsafe { File::from_raw_fd(fd) };
+        let dir_str = env.get_string(&out_dir)?;
+        let dir: Cow<str> = (&dir_str).into();
+        let (w, h, count) = png_strips::build_png_strips(
+            file,
+            std::path::Path::new(dir.as_ref()),
+            strip_height.max(256) as u32,
+        )?;
+        let arr = env.new_int_array(3)?;
+        env.set_int_array_region(&arr, 0, &[w as i32, h as i32, count as i32])?;
+        Ok(arr.into_raw())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rosper_gallery_Native_buildJxlStrips<'j>(
+    env: JNIEnv<'j>,
+    _: JClass,
+    fd: jint,
+    out_dir: JString<'j>,
+    strip_height: jint,
+) -> jni::sys::jintArray {
+    call(env, |env| {
+        let file = unsafe { File::from_raw_fd(fd) };
+        let dir_str = env.get_string(&out_dir)?;
+        let dir: Cow<str> = (&dir_str).into();
+        let (w, h, count) = decoder::build_jxl_strips_from_file(
+            file,
+            std::path::Path::new(dir.as_ref()),
+            strip_height.max(256) as u32,
+        )?;
+        let arr = env.new_int_array(3)?;
+        env.set_int_array_region(&arr, 0, &[w as i32, h as i32, count as i32])?;
+        Ok(arr.into_raw())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rosper_gallery_Native_buildJxlStripsFromSession<'j>(
+    env: JNIEnv<'j>,
+    _: JClass,
+    id: jlong,
+    out_dir: JString<'j>,
+    strip_height: jint,
+) -> jni::sys::jintArray {
+    call(env, |env| {
+        let dir_str = env.get_string(&out_dir)?;
+        let dir: Cow<str> = (&dir_str).into();
+        match photo(id)?.build_jxl_strips_from_cache(
+            std::path::Path::new(dir.as_ref()),
+            strip_height.max(256) as u32,
+        )? {
+            Some((w, h, count)) => {
+                let arr = env.new_int_array(3)?;
+                env.set_int_array_region(&arr, 0, &[w as i32, h as i32, count as i32])?;
+                Ok(arr.into_raw())
+            }
+            None => Ok(std::ptr::null_mut()),
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_rosper_gallery_Native_close(_: JNIEnv, _: JClass, id: jlong) {
     PHOTOS.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);

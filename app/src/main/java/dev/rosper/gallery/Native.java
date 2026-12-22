@@ -55,4 +55,11 @@ final class Native {
   static native void close(long id);
 
   static native void exportJpeg(long id, int fd) throws IOException;
+
+  static native int[] buildPngStrips(int fd, String outDir, int stripHeight) throws IOException;
+
+  static native int[] buildJxlStrips(int fd, String outDir, int stripHeight) throws IOException;
+
+  static native int[] buildJxlStripsFromSession(long id, String outDir, int stripHeight)
+      throws IOException;
 }

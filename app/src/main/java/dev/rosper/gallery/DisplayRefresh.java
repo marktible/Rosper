@@ -367,6 +367,28 @@ final class DisplayRefresh {
     return 0f;
   }
 
+  static float currentPeakRefreshRate(View anchor) {
+    return targetRefreshRate(anchor);
+  }
+
+  /**
+   * Returns true when active video playback should keep the display locked at its seamless peak
+   * refresh rate: either while the frame rate is unknown/VFR during probing, when playback exceeds
+   * 60.5 fps, or when {@code displayPeakHz} is a near-exact integer multiple of the effective video
+   * fps (e.g. 24/30/60 fps on 120 Hz, eliminating 3:2 pulldown judder and mode-switch stutter).
+   */
+  static boolean shouldKeepPeakRateForVideo(
+      float displayPeakHz, float nativeFps, float playbackSpeed) {
+    if (!Float.isFinite(displayPeakHz) || displayPeakHz <= 60.5f) return false;
+    if (!Float.isFinite(nativeFps) || nativeFps <= 0f) return true;
+    float speed = Float.isFinite(playbackSpeed) && playbackSpeed > 0f ? playbackSpeed : 1f;
+    float effectiveFps = nativeFps * speed;
+    if (effectiveFps > HIGH_FPS_VIDEO_THRESHOLD) return true;
+    float ratio = displayPeakHz / effectiveFps;
+    float nearest = Math.round(ratio);
+    return nearest >= 1f && Math.abs(ratio - nearest) / nearest <= 0.025f;
+  }
+
   /**
    * Returns true when active video playback produces frames faster than 60 Hz (accounting for
    * playback speed) so the display should lock to its seamless peak refresh rate instead of

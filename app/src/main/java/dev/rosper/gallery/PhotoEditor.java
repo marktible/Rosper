@@ -4136,42 +4136,62 @@ final class PhotoEditor {
                   if (detailDisposed || closed || gen != detailGen) return;
                   decoded = editorJxlSession.detail(reqRect, reqW, reqH, 2048);
                 } else {
-                  if (editorRegionFailed) return;
-                  if (editorRegionDecoder == null || editorRegionDecoder.isRecycled()) {
-                    editorRegionOrientation = readExifOrientation(appCtx, sourceItem.uri());
-                    editorRegionDecoder = openRegionDecoderForUri(appCtx, sourceItem.uri());
-                    if (editorRegionDecoder == null) {
+                  if (Images.shouldUsePngStripCache(
+                      sourceItem.mime(), sourceItem.name(), expectedW, expectedH)) {
+                    float reqScale =
+                        Math.min((float) reqW / reqRect.width(), (float) reqH / reqRect.height());
+                    int sample =
+                        Images.detailRegionSampleSize(
+                            reqRect.width(), reqRect.height(), reqScale, 2048);
+                    decoded =
+                        a.images.decodePngStripRegion(
+                            sourceItem,
+                            reqRect,
+                            sample,
+                            expectedW,
+                            expectedH,
+                            () -> detailDisposed || closed || gen != detailGen);
+                  }
+                  if (decoded == null) {
+                    if (editorRegionFailed) return;
+                    if (editorRegionDecoder == null || editorRegionDecoder.isRecycled()) {
+                      editorRegionOrientation = readExifOrientation(appCtx, sourceItem.uri());
+                      editorRegionDecoder = openRegionDecoderForUri(appCtx, sourceItem.uri());
+                      if (editorRegionDecoder == null) {
+                        editorRegionFailed = true;
+                        return;
+                      }
+                    }
+                    if (detailDisposed || closed || gen != detailGen) return;
+                    int decRawW = editorRegionDecoder.getWidth();
+                    int decRawH = editorRegionDecoder.getHeight();
+                    boolean orientSwapped =
+                        editorRegionOrientation >= 5 && editorRegionOrientation <= 8;
+                    int orientW = orientSwapped ? decRawH : decRawW;
+                    int orientH = orientSwapped ? decRawW : decRawH;
+                    if (orientW != expectedW || orientH != expectedH) {
                       editorRegionFailed = true;
                       return;
                     }
-                  }
-                  if (detailDisposed || closed || gen != detailGen) return;
-                  int decRawW = editorRegionDecoder.getWidth();
-                  int decRawH = editorRegionDecoder.getHeight();
-                  boolean orientSwapped =
-                      editorRegionOrientation >= 5 && editorRegionOrientation <= 8;
-                  int orientW = orientSwapped ? decRawH : decRawW;
-                  int orientH = orientSwapped ? decRawW : decRawH;
-                  if (orientW != expectedW || orientH != expectedH) {
-                    editorRegionFailed = true;
-                    return;
-                  }
-                  Rect rawArea =
-                      Images.mapOrientedRectToRaw(
-                          reqRect, decRawW, decRawH, editorRegionOrientation);
-                  if (rawArea.isEmpty()) return;
-                  float reqScale = Math.min((float) reqW / reqRect.width(), (float) reqH / reqRect.height());
-                  int sample =
-                      Images.detailRegionSampleSize(rawArea.width(), rawArea.height(), reqScale, 2048);
-                  BitmapFactory.Options opts = new BitmapFactory.Options();
-                  opts.inSampleSize = sample;
-                  Bitmap raw = editorRegionDecoder.decodeRegion(rawArea, opts);
-                  if (raw != null) {
-                    decoded =
-                        editorRegionOrientation > 1
-                            ? Images.applyExifOrientation(raw, editorRegionOrientation)
-                            : raw;
-                    Images.stripGainmap(decoded);
+                    Rect rawArea =
+                        Images.mapOrientedRectToRaw(
+                            reqRect, decRawW, decRawH, editorRegionOrientation);
+                    if (rawArea.isEmpty()) return;
+                    float reqScale =
+                        Math.min((float) reqW / reqRect.width(), (float) reqH / reqRect.height());
+                    int sample =
+                        Images.detailRegionSampleSize(
+                            rawArea.width(), rawArea.height(), reqScale, 2048);
+                    BitmapFactory.Options opts = new BitmapFactory.Options();
+                    opts.inSampleSize = sample;
+                    Bitmap raw = editorRegionDecoder.decodeRegion(rawArea, opts);
+                    if (raw != null) {
+                      decoded =
+                          editorRegionOrientation > 1
+                              ? Images.applyExifOrientation(raw, editorRegionOrientation)
+                              : raw;
+                      Images.stripGainmap(decoded);
+                    }
                   }
                 }
               } catch (Exception | OutOfMemoryError ignored) {

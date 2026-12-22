@@ -42,11 +42,13 @@ public final class MainActivity extends AppCompatActivity {
   private final ExecutorService indexer = Executors.newSingleThreadExecutor();
   final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
   final ThreadPoolExecutor viewerWorker =
-      viewerPool("rosper-viewer", 2, android.os.Process.THREAD_PRIORITY_BACKGROUND + android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE);
+      viewerPool("rosper-viewer", 2, android.os.Process.THREAD_PRIORITY_DEFAULT);
   final ThreadPoolExecutor viewerPreloader =
-      viewerPool("rosper-preload", 1, android.os.Process.THREAD_PRIORITY_BACKGROUND);
+      viewerPool("rosper-preload", 1, android.os.Process.THREAD_PRIORITY_DEFAULT + 4);
   final ThreadPoolExecutor viewerDetail =
-      viewerPool("rosper-detail", 1, android.os.Process.THREAD_PRIORITY_BACKGROUND);
+      viewerPool("rosper-detail", 1, android.os.Process.THREAD_PRIORITY_DEFAULT);
+  final ThreadPoolExecutor viewerWarm =
+      viewerPool("rosper-warm", 1, android.os.Process.THREAD_PRIORITY_BACKGROUND + android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE);
   final ThreadPoolExecutor viewerMeta =
       viewerPool("rosper-meta", 1, android.os.Process.THREAD_PRIORITY_BACKGROUND);
 
@@ -481,7 +483,7 @@ public final class MainActivity extends AppCompatActivity {
   private void buildLibrary() {
     tilePool = new RecyclerView.RecycledViewPool();
     tilePool.setMaxRecycledViews(0, 12);
-    tilePool.setMaxRecycledViews(1, 64);
+    tilePool.setMaxRecycledViews(1, 80);
     albumIndexShift = dp(22);
     albumFolderShift = dp(32);
     standalonePagerShift = dp(24);
@@ -4408,6 +4410,7 @@ public final class MainActivity extends AppCompatActivity {
     viewerWorker.shutdownNow();
     viewerPreloader.shutdownNow();
     viewerDetail.shutdownNow();
+    viewerWarm.shutdownNow();
     viewerMeta.shutdownNow();
     images.close();
     motionRefreshLock.destroy();

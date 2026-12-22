@@ -28,6 +28,7 @@ final class GallerySettings {
   static final int SORT_NEWEST = 0, SORT_OLDEST = 1, SORT_NAME = 2, SORT_SIZE = 3;
   static final int ALBUM_SORT_RECENT = 0, ALBUM_SORT_NAME = 1, ALBUM_SORT_COUNT = 2;
   static final int HDR_FULL = 0, HDR_MEDIUM = 1, HDR_LOW = 2, HDR_OFF = 3;
+  static final int DEFAULT_SIZE_CHOICE = 0; // Small
   static final long SHARED_FILE_TTL_MS = 24L * 60L * 60L * 1000L;
   static final int MAX_EXIF_TIFF_BYTES = 65535 - 2 - 6;
 
@@ -186,7 +187,7 @@ final class GallerySettings {
   }
 
   private void syncCache() {
-    sizeChoice = choice("size");
+    sizeChoice = choice("size", SIZES.length, DEFAULT_SIZE_CHOICE);
     photoColumnsChoice = choice("photoColumns", COLUMN_LABELS.length, 0);
     zoomChoice = choice("zoom");
     animSpeedChoice = choice("animSpeed", ANIM_SPEED_LABELS.length, 2);
@@ -906,7 +907,7 @@ final class GallerySettings {
             "Thumbnail size",
             "size",
             SIZES,
-            1,
+            DEFAULT_SIZE_CHOICE,
             index -> {
               if (photoColumnsChoice != 0) {
                 prefs.edit().putInt("photoColumns", 0).apply();

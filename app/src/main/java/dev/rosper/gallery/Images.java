@@ -24,6 +24,7 @@ import java.util.UUID;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import org.json.*;
 
@@ -31,9 +32,12 @@ final class Images {
   private static final int PRIORITY_PREFETCH = 0;
   private static final int PRIORITY_VISIBLE = 1;
   private static final int POOL_SIZE =
-      Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() - 1));
+      Math.max(2, Math.min(6, Runtime.getRuntime().availableProcessors() - 2));
   private static final long DISK_TOUCH_INTERVAL_MS = 60L * 60 * 1000;
   private static final int[] CACHE_BUCKETS = {192, 256, 384, 512, 768};
+  static final int DETAIL_STRIP_HEIGHT = 2048;
+  static final int PNG_STRIP_HEIGHT = DETAIL_STRIP_HEIGHT;
+  private static final long DETAIL_STRIP_CACHE_MAX_BYTES = 128L * 1024 * 1024;
   private static final Set<String> SLOW_FALLBACK_EXTS =
       Set.of(
           "jp2", "j2k", "j2c", "jpc", "exr", "hdr", "tif", "tiff", "dds", "tga", "qoi", "ff",
@@ -47,9 +51,62 @@ final class Images {
 
   private record DiskEntry(File file, long modified, long size) {}
 
+  static final class ViewerBitmapEntry {
+    final Bitmap bitmap;
+    final int sourceWidth, sourceHeight;
+    final boolean hasGainmap;
+    final JSONObject jxlInfo;
+    final long size, modified;
+    final int hdrMode;
+
+    ViewerBitmapEntry(
+        Bitmap bitmap,
+        int sourceWidth,
+        int sourceHeight,
+        boolean hasGainmap,
+        JSONObject jxlInfo,
+        long size,
+        long modified,
+        int hdrMode) {
+      this.bitmap = bitmap;
+      this.sourceWidth = sourceWidth;
+      this.sourceHeight = sourceHeight;
+      this.hasGainmap = hasGainmap;
+      this.jxlInfo = jxlInfo;
+      this.size = size;
+      this.modified = modified;
+      this.hdrMode = hdrMode;
+    }
+  }
+
+  private static final class DetailStripJob {
+    final CountDownLatch finished = new CountDownLatch(1);
+    volatile boolean failed;
+  }
+
   private final Context ctx;
   private final File diskDir;
   private final File overviewDir;
+  private final File pngStripDir;
+  private final File detailStripDir;
+  private final ConcurrentHashMap<String, DetailStripJob> detailStripJobs =
+      new ConcurrentHashMap<>();
+  private final AtomicInteger stripThreadId = new AtomicInteger();
+  private final ThreadPoolExecutor detailStripExec =
+      new ThreadPoolExecutor(
+          2,
+          2,
+          15L,
+          TimeUnit.SECONDS,
+          new LinkedBlockingQueue<>(),
+          task ->
+              new Thread(
+                  () -> {
+                    android.os.Process.setThreadPriority(
+                        android.os.Process.THREAD_PRIORITY_DEFAULT + 4);
+                    task.run();
+                  },
+                  "rosper-detail-strips-" + stripThreadId.incrementAndGet()));
   private final ConcurrentHashMap<Uri, int[]> trueDims = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, int[]> knownTrueDims = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, File> knownOverviewFiles = new ConcurrentHashMap<>();
@@ -58,6 +115,14 @@ final class Images {
         @Override
         protected int sizeOf(Uri k, Bitmap b) {
           return Math.max(1, b.getAllocationByteCount() / 1024);
+        }
+      };
+  private final LruCache<Uri, ViewerBitmapEntry> viewerCache =
+      new LruCache<>(
+          Math.min(96 * 1024, (int) (Runtime.getRuntime().maxMemory() / 5 / 1024))) {
+        @Override
+        protected int sizeOf(Uri k, ViewerBitmapEntry entry) {
+          return Math.max(1, entry.bitmap.getAllocationByteCount() / 1024);
         }
       };
   private final Handler main = new Handler(Looper.getMainLooper());
@@ -74,8 +139,7 @@ final class Images {
               new Thread(
                   () -> {
                     android.os.Process.setThreadPriority(
-                        android.os.Process.THREAD_PRIORITY_BACKGROUND
-                            + android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE);
+                        android.os.Process.THREAD_PRIORITY_DEFAULT + 4);
                     task.run();
                   },
                   "rosper-thumb-" + threadId.incrementAndGet()));
@@ -95,8 +159,7 @@ final class Images {
               new Thread(
                   () -> {
                     android.os.Process.setThreadPriority(
-                        android.os.Process.THREAD_PRIORITY_BACKGROUND
-                            + android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE);
+                        android.os.Process.THREAD_PRIORITY_DEFAULT + 6);
                     task.run();
                   },
                   "rosper-jxl-" + threadId.incrementAndGet()));
@@ -126,7 +189,7 @@ final class Images {
   private boolean warming;
   private volatile boolean closed;
   private final LruCache<CacheKey, Bitmap> cache =
-      new LruCache<>(Math.min(48 * 1024, (int) (Runtime.getRuntime().maxMemory() / 8192))) {
+      new LruCache<>(Math.min(80 * 1024, (int) (Runtime.getRuntime().maxMemory() / 6144))) {
         @Override
         protected int sizeOf(CacheKey k, Bitmap b) {
           return Math.max(1, b.getAllocationByteCount() / 1024);
@@ -136,9 +199,16 @@ final class Images {
       new ComponentCallbacks2() {
         @Override
         public void onTrimMemory(int level) {
-          if (level >= TRIM_MEMORY_COMPLETE) cache.evictAll();
-          else if (level >= TRIM_MEMORY_BACKGROUND) cache.trimToSize(cache.maxSize() / 3);
-          else if (level >= TRIM_MEMORY_RUNNING_LOW) cache.trimToSize(cache.maxSize() / 2);
+          if (level >= TRIM_MEMORY_COMPLETE) {
+            cache.evictAll();
+            viewerCache.evictAll();
+          } else if (level >= TRIM_MEMORY_BACKGROUND) {
+            cache.trimToSize(cache.maxSize() / 3);
+            viewerCache.trimToSize(viewerCache.maxSize() / 3);
+          } else if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            cache.trimToSize(cache.maxSize() / 2);
+            viewerCache.trimToSize(viewerCache.maxSize() / 2);
+          }
         }
 
         @Override
@@ -147,6 +217,7 @@ final class Images {
         @Override
         public void onLowMemory() {
           cache.evictAll();
+          viewerCache.evictAll();
         }
       };
 
@@ -154,7 +225,10 @@ final class Images {
     ctx = c.getApplicationContext();
     diskDir = new File(ctx.getCacheDir(), "jxl-tiles-v2");
     overviewDir = new File(ctx.getCacheDir(), "overviews");
+    pngStripDir = new File(ctx.getCacheDir(), "png-strips");
+    detailStripDir = new File(ctx.getCacheDir(), "detail-strips");
     diskWriter.allowCoreThreadTimeOut(true);
+    detailStripExec.allowCoreThreadTimeOut(true);
     ctx.registerComponentCallbacks(memoryCallbacks);
     submitDiskTask(this::indexDiskCache, true);
   }
@@ -205,9 +279,11 @@ final class Images {
     inFlight.clear();
     pool.shutdownNow();
     jxlPool.shutdownNow();
+    detailStripExec.shutdownNow();
     diskWriter.shutdown();
     cache.evictAll();
     overviewCache.evictAll();
+    viewerCache.evictAll();
   }
 
   private ThreadPoolExecutor executorFor(Library.Item item, CacheKey key) {
@@ -234,6 +310,7 @@ final class Images {
   void clearDiskCache(Runnable done) {
     cache.evictAll();
     overviewCache.evictAll();
+    viewerCache.evictAll();
     trueDims.clear();
     knownTrueDims.clear();
     if (closed) {
@@ -256,6 +333,12 @@ final class Images {
                 if (files != null) {
                   for (File file : files) file.delete();
                 }
+              }
+              if (pngStripDir.isDirectory()) {
+                deleteTree(pngStripDir);
+              }
+              if (detailStripDir.isDirectory()) {
+                deleteTree(detailStripDir);
               }
               if (done != null && !closed) main.post(done);
             },
@@ -376,6 +459,461 @@ final class Images {
 
   private static String uriTag(Uri uri) {
     return UUID.nameUUIDFromBytes(uri.toString().getBytes(StandardCharsets.UTF_8)).toString();
+  }
+
+  static int viewerJxlEdge(int viewportW, int viewportH, int srcW, int srcH) {
+    if (srcW > 0 && srcH > 0 && isExtremeAspect(srcW, srcH)) {
+      return 4096;
+    }
+    int maxVp = Math.max(1080, Math.max(viewportW, viewportH));
+    if (srcW > 0 && srcH > 0) {
+      float fit = Math.min((float) Math.max(1, viewportW) / srcW, (float) Math.max(1, viewportH) / srcH);
+      int srcLongest = Math.max(srcW, srcH);
+      int fittedLongest = Math.round(srcLongest * fit * 1.25f);
+      return Math.max(Math.min(srcLongest, maxVp), Math.min(2560, fittedLongest));
+    }
+    return Math.min(2560, maxVp);
+  }
+
+  static boolean shouldUsePngStripCache(String mime, String name, int sw, int sh) {
+    if (sw <= 0 || sh <= 0) return false;
+    boolean isPng =
+        "image/png".equalsIgnoreCase(mime)
+            || (name != null && name.toLowerCase(java.util.Locale.ROOT).endsWith(".png"));
+    return isPng && (isExtremeAspect(sw, sh) || (long) sw * sh >= 12_000_000L);
+  }
+
+  static boolean shouldUseJxlStripCache(boolean isJxl, int sw, int sh) {
+    return isJxl && isExtremeAspect(sw, sh);
+  }
+
+  static boolean shouldUseDetailStripCache(Library.Item item, int sw, int sh) {
+    if (item == null || item.video()) return false;
+    return shouldUsePngStripCache(item.mime(), item.name(), sw, sh)
+        || shouldUseJxlStripCache(item.jxl(), sw, sh);
+  }
+
+  ViewerBitmapEntry viewerCacheGet(Library.Item item, int hdrMode) {
+    if (item == null || closed) return null;
+    ViewerBitmapEntry entry = viewerCache.get(item.uri());
+    if (entry == null
+        || entry.bitmap == null
+        || entry.bitmap.isRecycled()
+        || entry.size != item.size()
+        || entry.modified != item.modified()
+        || entry.hdrMode != hdrMode) {
+      return null;
+    }
+    return entry;
+  }
+
+  void viewerCachePut(
+      Library.Item item,
+      int hdrMode,
+      Bitmap bitmap,
+      int srcW,
+      int srcH,
+      boolean hasGainmap,
+      JSONObject jxlInfo) {
+    if (item == null || bitmap == null || bitmap.isRecycled() || closed) return;
+    int kb = Math.max(1, bitmap.getAllocationByteCount() / 1024);
+    if (kb > viewerCache.maxSize() / 2) return;
+    viewerCache.put(
+        item.uri(),
+        new ViewerBitmapEntry(
+            bitmap, srcW, srcH, hasGainmap, jxlInfo, item.size(), item.modified(), hdrMode));
+  }
+
+  Bitmap readDiskTileSync(Library.Item item, int edge) {
+    if (item == null || closed || !shouldDiskCache(item)) return null;
+    CacheKey key = new CacheKey(item.uri(), item.modified(), item.size(), cacheBucket(edge));
+    File primary = diskFile(key);
+    File existing = null;
+    if (knownDiskTiles.contains(primary.getName()) && primary.isFile()) {
+      existing = primary;
+    } else if (item.jxl()) {
+      File legacy = legacyDiskFile(key);
+      if (knownDiskTiles.contains(legacy.getName()) && legacy.isFile()) {
+        existing = legacy;
+      } else if (primary.isFile()) {
+        existing = primary;
+      } else if (legacy.isFile()) {
+        existing = legacy;
+      }
+    } else if (primary.isFile()) {
+      existing = primary;
+    }
+    if (existing == null) return null;
+    Bitmap b = BitmapFactory.decodeFile(existing.getPath());
+    if (b != null && isBlurryExtremeAspectTile(b.getWidth(), b.getHeight(), edge)) {
+      b.recycle();
+      return null;
+    }
+    return b;
+  }
+
+  private String detailStripKey(Library.Item item) {
+    String raw =
+        item.uri() + "@" + item.modified() + ":" + item.size() + ":" + DETAIL_STRIP_HEIGHT;
+    return UUID.nameUUIDFromBytes(raw.getBytes(StandardCharsets.UTF_8)).toString();
+  }
+
+  boolean hasDetailStrips(Library.Item item) {
+    if (item == null || closed) return false;
+    return new File(new File(detailStripDir, detailStripKey(item)), "meta.txt").isFile();
+  }
+
+  private static void deleteTree(File dir) {
+    File[] children = dir.listFiles();
+    if (children != null) {
+      for (File c : children) {
+        if (c.isDirectory()) deleteTree(c);
+        else c.delete();
+      }
+    }
+    dir.delete();
+  }
+
+  private static long dirSize(File dir) {
+    long total = 0L;
+    File[] children = dir.listFiles();
+    if (children == null) return 0L;
+    for (File c : children) {
+      total += c.isDirectory() ? dirSize(c) : c.length();
+    }
+    return total;
+  }
+
+  private void pruneDetailStripCache() {
+    File[] dirs = detailStripDir.listFiles(File::isDirectory);
+    if (dirs == null || dirs.length <= 1) return;
+    long total = 0L;
+    DiskEntry[] entries = new DiskEntry[dirs.length];
+    for (int i = 0; i < dirs.length; i++) {
+      long sz = dirSize(dirs[i]);
+      total += sz;
+      entries[i] = new DiskEntry(dirs[i], dirs[i].lastModified(), sz);
+    }
+    if (total <= DETAIL_STRIP_CACHE_MAX_BYTES) return;
+    Arrays.sort(entries, Comparator.comparingLong(DiskEntry::modified));
+    for (DiskEntry e : entries) {
+      if (detailStripJobs.containsKey(e.file.getName())) continue;
+      deleteTree(e.file);
+      total -= e.size;
+      if (total <= DETAIL_STRIP_CACHE_MAX_BYTES * 3 / 4) break;
+    }
+  }
+
+  void warmPngStrips(Library.Item item, int sw, int sh) {
+    warmDetailStrips(item, sw, sh, null);
+  }
+
+  void warmDetailStrips(Library.Item item, int sw, int sh) {
+    warmDetailStrips(item, sw, sh, null);
+  }
+
+  void warmDetailStrips(Library.Item item, int sw, int sh, Session activeSession) {
+    if (closed || item == null || !shouldUseDetailStripCache(item, sw, sh)) return;
+    String key = detailStripKey(item);
+    File dir = new File(detailStripDir, key);
+    if (new File(dir, "meta.txt").isFile()) {
+      long now = System.currentTimeMillis();
+      if (now - dir.lastModified() > DISK_TOUCH_INTERVAL_MS) dir.setLastModified(now);
+      return;
+    }
+    DetailStripJob job = new DetailStripJob();
+    if (detailStripJobs.putIfAbsent(key, job) != null) return;
+    boolean isJxl = item.jxl();
+    boolean perfLog = Log.isLoggable("RosperPerf", Log.DEBUG);
+    try {
+      detailStripExec.execute(
+          () -> {
+            long t0 = perfLog ? SystemClock.elapsedRealtime() : 0L;
+            String via = isJxl ? "jxl" : "png";
+            try {
+              if (closed) {
+                job.failed = true;
+                return;
+              }
+              if (new File(dir, "meta.txt").isFile()) return;
+              if (!detailStripDir.isDirectory() && !detailStripDir.mkdirs()) {
+                job.failed = true;
+                return;
+              }
+              if (isJxl) {
+                Native.configureJxlBudget(ctx);
+                if (activeSession != null
+                    && activeSession.tryBuildStripsFromCache(dir, DETAIL_STRIP_HEIGHT)) {
+                  via = "cache";
+                  dir.setLastModified(System.currentTimeMillis());
+                  pruneDetailStripCache();
+                  if (perfLog) {
+                    Log.d(
+                        "RosperPerf",
+                        "strips_built item="
+                            + item.name()
+                            + " ms="
+                            + (SystemClock.elapsedRealtime() - t0)
+                            + " via="
+                            + via);
+                  }
+                  return;
+                }
+              }
+              try (ParcelFileDescriptor pfd =
+                  ctx.getContentResolver().openFileDescriptor(item.uri(), "r")) {
+                if (pfd == null) {
+                  job.failed = true;
+                  return;
+                }
+                if (isJxl) {
+                  Native.buildJxlStrips(pfd.detachFd(), dir.getAbsolutePath(), DETAIL_STRIP_HEIGHT);
+                } else {
+                  Native.buildPngStrips(pfd.detachFd(), dir.getAbsolutePath(), DETAIL_STRIP_HEIGHT);
+                }
+                dir.setLastModified(System.currentTimeMillis());
+                pruneDetailStripCache();
+                if (perfLog) {
+                  Log.d(
+                      "RosperPerf",
+                      "strips_built item="
+                          + item.name()
+                          + " ms="
+                          + (SystemClock.elapsedRealtime() - t0)
+                          + " via="
+                          + via);
+                }
+              }
+            } catch (Exception | OutOfMemoryError ex) {
+              job.failed = true;
+              Log.w("Rosper", (isJxl ? "JXL" : "PNG") + " strip cache build failed", ex);
+            } finally {
+              job.finished.countDown();
+              detailStripJobs.remove(key, job);
+            }
+          });
+    } catch (RejectedExecutionException ignored) {
+      job.failed = true;
+      job.finished.countDown();
+      detailStripJobs.remove(key, job);
+    }
+  }
+
+  private static File findStripFile(File dir, int index) {
+    File jpg = new File(dir, "s" + index + ".jpg");
+    if (jpg.isFile()) return jpg;
+    File r8 = new File(dir, "s" + index + ".r8");
+    if (r8.isFile()) return r8;
+    return null;
+  }
+
+  private static Bitmap decodeR8Strip(File r8File) throws IOException {
+    try (DataInputStream in =
+        new DataInputStream(new BufferedInputStream(new FileInputStream(r8File), 64 * 1024))) {
+      byte[] hdr = new byte[8];
+      in.readFully(hdr);
+      ByteBuffer hb = ByteBuffer.wrap(hdr).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+      int w = hb.getInt();
+      int h = hb.getInt();
+      if (w <= 0 || h <= 0) return null;
+      byte[] data = new byte[w * h * 4];
+      in.readFully(data);
+      Bitmap b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+      b.copyPixelsFromBuffer(ByteBuffer.wrap(data));
+      return b;
+    }
+  }
+
+  Bitmap decodePngStripRegion(
+      Library.Item item,
+      Rect area,
+      int sample,
+      int sw,
+      int sh,
+      BooleanSupplier cancelled) {
+    return decodeDetailStripRegion(item, area, sample, sw, sh, true, cancelled);
+  }
+
+  @SuppressWarnings("deprecation")
+  Bitmap decodeDetailStripRegion(
+      Library.Item item,
+      Rect area,
+      int sample,
+      int sw,
+      int sh,
+      boolean waitForBuild,
+      BooleanSupplier cancelled) {
+    if (closed
+        || item == null
+        || area == null
+        || area.isEmpty()
+        || !shouldUseDetailStripCache(item, sw, sh)) {
+      return null;
+    }
+    int left = Math.max(0, Math.min(sw - 1, area.left));
+    int top = Math.max(0, Math.min(sh - 1, area.top));
+    int right = Math.max(left + 1, Math.min(sw, area.right));
+    int bottom = Math.max(top + 1, Math.min(sh, area.bottom));
+    int safeSample = Math.max(1, Integer.highestOneBit(Math.max(1, sample)));
+    String key = detailStripKey(item);
+    File dir = new File(detailStripDir, key);
+    if (waitForBuild) warmDetailStrips(item, sw, sh);
+
+    int s0 = top / DETAIL_STRIP_HEIGHT;
+    int s1 = (bottom - 1) / DETAIL_STRIP_HEIGHT;
+    long deadline = waitForBuild ? SystemClock.uptimeMillis() + 4000L : 0L;
+    File[] stripFiles = new File[s1 - s0 + 1];
+    for (int i = s0; i <= s1; i++) {
+      File f = findStripFile(dir, i);
+      while (f == null) {
+        if (!waitForBuild || closed || (cancelled != null && cancelled.getAsBoolean())) {
+          return null;
+        }
+        DetailStripJob job = detailStripJobs.get(key);
+        if (job == null || job.failed || SystemClock.uptimeMillis() >= deadline) {
+          f = findStripFile(dir, i);
+          break;
+        }
+        try {
+          Thread.sleep(15L);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          return null;
+        }
+        f = findStripFile(dir, i);
+      }
+      if (f == null) return null;
+      stripFiles[i - s0] = f;
+    }
+
+    try {
+      if (stripFiles.length == 1) {
+        File sf = stripFiles[0];
+        int stripTop = s0 * DETAIL_STRIP_HEIGHT;
+        int relTop = top - stripTop;
+        int relBottom = bottom - stripTop;
+        if (sf.getName().endsWith(".jpg")) {
+          if (left == 0 && right == sw) {
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = safeSample;
+            Bitmap full = BitmapFactory.decodeFile(sf.getPath(), opts);
+            if (full == null) return null;
+            int expectedH = Math.min(DETAIL_STRIP_HEIGHT, sh - stripTop);
+            if (relTop == 0 && relBottom >= expectedH) {
+              return full;
+            }
+            int ct = Math.max(0, Math.min(full.getHeight() - 1, Math.round(relTop / (float) safeSample)));
+            int cb = Math.min(full.getHeight(), Math.max(ct + 1, Math.round(relBottom / (float) safeSample)));
+            if (ct == 0 && cb == full.getHeight()) return full;
+            Bitmap cropped = Bitmap.createBitmap(full, 0, ct, full.getWidth(), cb - ct);
+            if (cropped != full) full.recycle();
+            return cropped;
+          }
+          BitmapRegionDecoder brd =
+              Build.VERSION.SDK_INT >= 31
+                  ? BitmapRegionDecoder.newInstance(sf.getPath())
+                  : BitmapRegionDecoder.newInstance(sf.getPath(), false);
+          try {
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = safeSample;
+            return brd.decodeRegion(
+                new Rect(
+                    left,
+                    Math.max(0, relTop),
+                    Math.min(brd.getWidth(), right),
+                    Math.min(brd.getHeight(), relBottom)),
+                opts);
+          } finally {
+            brd.recycle();
+          }
+        }
+        Bitmap full = decodeR8Strip(sf);
+        if (full == null) return null;
+        int cw = Math.max(1, Math.min(full.getWidth() - left, right - left));
+        int ch = Math.max(1, Math.min(full.getHeight() - relTop, relBottom - relTop));
+        if (left == 0 && relTop == 0 && cw == full.getWidth() && ch == full.getHeight()) {
+          return full;
+        }
+        Bitmap cropped = Bitmap.createBitmap(full, left, relTop, cw, ch);
+        if (cropped != full) full.recycle();
+        return cropped;
+      }
+
+      int outW = Math.max(1, Math.round((right - left) / (float) safeSample));
+      int outH = Math.max(1, Math.round((bottom - top) / (float) safeSample));
+      Bitmap out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+      Canvas canvas = new Canvas(out);
+      Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+      Rect srcRect = new Rect();
+      Rect dstRect = new Rect();
+      for (int i = s0; i <= s1; i++) {
+        File sf = stripFiles[i - s0];
+        int stripTop = i * DETAIL_STRIP_HEIGHT;
+        int interT = Math.max(top, stripTop);
+        int interB = Math.min(bottom, stripTop + DETAIL_STRIP_HEIGHT);
+        int relT = interT - stripTop;
+        int relB = interB - stripTop;
+        Bitmap chunk = null;
+        try {
+          if (sf.getName().endsWith(".jpg")) {
+            if (left == 0 && right == sw) {
+              BitmapFactory.Options opts = new BitmapFactory.Options();
+              opts.inSampleSize = safeSample;
+              Bitmap full = BitmapFactory.decodeFile(sf.getPath(), opts);
+              if (full != null) {
+                int st = Math.max(0, Math.min(full.getHeight() - 1, Math.round(relT / (float) safeSample)));
+                int sb = Math.min(full.getHeight(), Math.max(st + 1, Math.round(relB / (float) safeSample)));
+                srcRect.set(0, st, full.getWidth(), sb);
+                int dstT = Math.round((interT - top) / (float) safeSample);
+                int dstB = Math.min(outH, Math.round((interB - top) / (float) safeSample));
+                dstRect.set(0, dstT, outW, Math.max(dstT + 1, dstB));
+                canvas.drawBitmap(full, srcRect, dstRect, paint);
+                full.recycle();
+              }
+              continue;
+            }
+            BitmapRegionDecoder brd =
+                Build.VERSION.SDK_INT >= 31
+                    ? BitmapRegionDecoder.newInstance(sf.getPath())
+                    : BitmapRegionDecoder.newInstance(sf.getPath(), false);
+            try {
+              BitmapFactory.Options opts = new BitmapFactory.Options();
+              opts.inSampleSize = safeSample;
+              chunk =
+                  brd.decodeRegion(
+                      new Rect(
+                          left,
+                          Math.max(0, relT),
+                          Math.min(brd.getWidth(), right),
+                          Math.min(brd.getHeight(), relB)),
+                      opts);
+            } finally {
+              brd.recycle();
+            }
+          } else {
+            Bitmap full = decodeR8Strip(sf);
+            if (full != null) {
+              int cw = Math.max(1, Math.min(full.getWidth() - left, right - left));
+              int ch = Math.max(1, Math.min(full.getHeight() - relT, relB - relT));
+              chunk = Bitmap.createBitmap(full, left, relT, cw, ch);
+              if (chunk != full) full.recycle();
+            }
+          }
+          if (chunk != null) {
+            srcRect.set(0, 0, chunk.getWidth(), chunk.getHeight());
+            int dstT = Math.round((interT - top) / (float) safeSample);
+            int dstB = Math.min(outH, Math.round((interB - top) / (float) safeSample));
+            dstRect.set(0, dstT, outW, Math.max(dstT + 1, dstB));
+            canvas.drawBitmap(chunk, srcRect, dstRect, paint);
+          }
+        } finally {
+          if (chunk != null && !chunk.isRecycled()) chunk.recycle();
+        }
+      }
+      return out;
+    } catch (Exception | OutOfMemoryError ignored) {
+      return null;
+    }
   }
 
   private static String keyTag(CacheKey key) {
@@ -618,7 +1156,7 @@ final class Images {
     }
     if (b == null && !isJxl && "content".equals(i.uri().getScheme())) {
       if (closed || job.cancelled) return null;
-      int requestEdge = i.video() ? edge : Math.min(1280, Math.round(edge * 1.75f));
+      int requestEdge = i.video() ? edge : Math.min(1280, Math.round(edge * 1.25f));
       try {
         b =
             ctx.getContentResolver()
@@ -876,7 +1414,7 @@ final class Images {
     }
   }
 
-  int[] trueDimensions(Library.Item item) {
+  int[] trueDimensionsMemory(Library.Item item) {
     if (item == null || item.uri() == null) return null;
     int[] mem = trueDims.get(item.uri());
     if (mem != null) return mem;
@@ -895,6 +1433,13 @@ final class Images {
         return parsed;
       }
     }
+    return null;
+  }
+
+  int[] trueDimensions(Library.Item item) {
+    int[] mem = trueDimensionsMemory(item);
+    if (mem != null) return mem;
+    if (item == null || item.uri() == null) return null;
     if (!item.video() && Library.isPhotoOrVideoUri(item.uri())) {
       try (android.database.Cursor cur =
           ctx.getContentResolver()
@@ -923,6 +1468,14 @@ final class Images {
     return null;
   }
 
+  boolean isCroppedExtremeTileMemory(Library.Item item, Bitmap tile) {
+    if (item == null || tile == null || isExtremeAspect(tile.getWidth(), tile.getHeight())) {
+      return false;
+    }
+    int[] d = trueDimensionsMemory(item);
+    return d != null && isExtremeAspect(d[0], d[1]);
+  }
+
   boolean isCroppedExtremeTile(Library.Item item, Bitmap tile) {
     if (item == null || tile == null || isExtremeAspect(tile.getWidth(), tile.getHeight())) {
       return false;
@@ -931,10 +1484,16 @@ final class Images {
     return d != null && isExtremeAspect(d[0], d[1]);
   }
 
-  Bitmap cachedOverview(Library.Item item) {
+  Bitmap cachedOverviewMemory(Library.Item item) {
     if (item == null || item.uri() == null) return null;
     Bitmap mem = overviewCache.get(item.uri());
-    if (mem != null && !mem.isRecycled()) return mem;
+    return mem != null && !mem.isRecycled() ? mem : null;
+  }
+
+  Bitmap cachedOverview(Library.Item item) {
+    if (item == null || item.uri() == null) return null;
+    Bitmap mem = cachedOverviewMemory(item);
+    if (mem != null) return mem;
     String tag = uriTag(item.uri());
     File f = knownOverviewFiles.get(tag);
     if (f == null || !f.isFile()) return null;
@@ -1573,6 +2132,23 @@ final class Images {
         ensureLoaded();
         ensureReconstructedRegionDecoderLocked();
       } catch (Exception | OutOfMemoryError ignored) {
+      }
+    }
+
+    /**
+     * Attempts to build random-access strip files directly from this session's decoded RGBA cache
+     * without holding the Java monitor during JPEG encoding.
+     */
+    boolean tryBuildStripsFromCache(File outDir, int stripHeight) {
+      long id;
+      synchronized (this) {
+        id = handle;
+      }
+      if (id == 0 || wide || channel >= 0) return false;
+      try {
+        return Native.buildJxlStripsFromSession(id, outDir.getAbsolutePath(), stripHeight) != null;
+      } catch (Exception | OutOfMemoryError ignored) {
+        return false;
       }
     }
 

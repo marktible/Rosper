@@ -170,4 +170,37 @@ public class ImagesTest {
     assertNull(Images.parseOverviewDims("abc-def_1272x61826.txt"));
     assertNull(Images.parseOverviewDims("abc-def_0x100.webp"));
   }
+
+  @Test
+  public void viewerJxlEdgeAndPngStripEligibility() {
+    // Normal 3:4 photo (3072x4096) on 1260x2800 viewport fits comfortably within 2560 px (not 3780!).
+    int edge12mp = Images.viewerJxlEdge(1260, 2800, 3072, 4096);
+    assertTrue("expected <= 2560 or vp, got " + edge12mp, edge12mp <= 2800 && edge12mp >= 2100);
+    // Extreme-aspect tall image keeps 4096 overview cap.
+    assertEquals(4096, Images.viewerJxlEdge(1260, 2800, 1272, 61826));
+    // Unknown dims capped to 2560 (fits inside nearby cache cleanly).
+    assertEquals(2560, Images.viewerJxlEdge(1260, 2800, 0, 0));
+
+    // Tall / high-res PNG uses single-pass strip cache; normal PNG and JPEG/JXL do not.
+    assertTrue(Images.shouldUsePngStripCache("image/png", "tall.png", 1272, 61826));
+    assertTrue(Images.shouldUsePngStripCache(null, "UPPER.PNG", 5000, 3000));
+    assertFalse(Images.shouldUsePngStripCache("image/png", "small.png", 1080, 1920));
+    assertFalse(Images.shouldUsePngStripCache("image/jpeg", "tall.jpg", 1272, 61826));
+    assertFalse(Images.shouldUsePngStripCache("image/jxl", "tall.jxl", 1272, 61826));
+
+    // Extreme-aspect JXL uses unified detail strip cache; normal JXL does not.
+    assertTrue(Images.shouldUseJxlStripCache(true, 1272, 61826));
+    assertTrue(Images.shouldUseJxlStripCache(true, 61826, 1272));
+    assertFalse(Images.shouldUseJxlStripCache(true, 3072, 4096));
+    assertFalse(Images.shouldUseJxlStripCache(false, 1272, 61826));
+
+    var tallJxl = new Library.Item(null, "tall.jxl", "image/jxl", "DCIM/", 0, 100, 0, false);
+    var normalJxl = new Library.Item(null, "n.jxl", "image/jxl", "DCIM/", 0, 100, 0, false);
+    var tallPng = new Library.Item(null, "tall.png", "image/png", "DCIM/", 0, 100, 0, false);
+    var tallVideo = new Library.Item(null, "v.mp4", "video/mp4", "DCIM/", 0, 100, 0, true);
+    assertTrue(Images.shouldUseDetailStripCache(tallJxl, 1272, 61826));
+    assertFalse(Images.shouldUseDetailStripCache(normalJxl, 3072, 4096));
+    assertTrue(Images.shouldUseDetailStripCache(tallPng, 1272, 61826));
+    assertFalse(Images.shouldUseDetailStripCache(tallVideo, 1272, 61826));
+  }
 }

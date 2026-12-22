@@ -671,6 +671,8 @@ dependencies = [
  "jxl-oxide",
  "jxl-render",
  "kamadak-exif",
+ "png",
+ "rayon",
  "serde",
  "serde_json",
 ]

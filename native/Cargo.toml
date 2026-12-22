@@ -12,6 +12,8 @@ crate-type = ["cdylib", "rlib"]
 jxl-oxide = { version = "0.12.6", features = ["moxcms"] }
 jxl-render = "0.12.4"
 image = { version = "0.25.10", default-features = false, features = ["bmp","dds","exr","ff","gif","hdr","ico","jpeg","png","pnm","qoi","tga","tiff","webp"] }
+png = "0.18"
+rayon = "1"
 half = "2"
 jni = "0.21"
 serde = { version = "1", features = ["derive"] }

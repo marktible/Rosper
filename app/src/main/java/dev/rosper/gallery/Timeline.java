@@ -162,7 +162,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     gridPinch.setQuickScaleEnabled(false);
     columns = a.settings.columns(a.getResources().getConfiguration().screenWidthDp, false);
     layout = new GridLayoutManager(a, columns);
-    layout.setInitialPrefetchItemCount(columns * 2);
+    layout.setInitialPrefetchItemCount(columns * 3);
     layout.setSpanSizeLookup(
         new GridLayoutManager.SpanSizeLookup() {
           @Override
@@ -678,7 +678,7 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
     if (nextColumns != columns) {
       columns = nextColumns;
       layout.setSpanCount(columns);
-      layout.setInitialPrefetchItemCount(columns * 2);
+      layout.setInitialPrefetchItemCount(columns * 3);
       view.setItemViewCacheSize(Math.max(16, columns * 4));
     }
     if (canDiff) {
@@ -1269,7 +1269,12 @@ final class Timeline extends RecyclerView.Adapter<Timeline.Holder> {
               if (bitmap != null) {
                 h.image.setImageBitmap(bitmap);
                 h.hasOpaqueBitmap = !bitmap.hasAlpha();
-                int fadeDur = !h.syncBinding && !h.animatingSelection ? a.settings.duration(140) : 0;
+                int fadeDur =
+                    !h.syncBinding
+                            && !h.animatingSelection
+                            && view.getScrollState() != RecyclerView.SCROLL_STATE_SETTLING
+                        ? a.settings.duration(140)
+                        : 0;
                 if (fadeDur > 0) {
                   float targetAlpha = h.selectedState ? .72f : 1f;
                   h.fadingThumb = true;

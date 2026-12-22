@@ -397,8 +397,8 @@ public class MotionTest {
   @Test
   public void jxlCacheReuseAndFastPreviewThresholds() {
     assertTrue(Viewer.canReuseCachedJxl(1, 0));
+    assertTrue(Viewer.canReuseCachedJxl(1, 1));
     assertFalse(Viewer.canReuseCachedJxl(2, 0));
-    assertFalse(Viewer.canReuseCachedJxl(1, 1));
 
     // Cold open (cachedMaxEdge == 0): always request LF preview regardless of file size.
     assertTrue(Viewer.shouldRequestJxlFastPreview(0, 4000, 3240));
@@ -432,8 +432,8 @@ public class MotionTest {
             0f, 0.40f, 1f, 0.44f, 1272, 61826, 1f, 0f, 1f, false);
     int visExtH = Math.round(61826 * 0.04f);
     int extH = extreme[3] - extreme[1];
-    assertTrue("Extreme tall strip expands downward aggressively", extH > Math.round(visExtH * 1.5f));
-    assertTrue((long) (extreme[2] - extreme[0]) * extH <= 6_000_000L);
+    assertTrue("Extreme tall strip expands downward aggressively", extH > Math.round(visExtH * 1.35f));
+    assertTrue((long) (extreme[2] - extreme[0]) * extH <= 4_500_000L);
 
     int[] visibleFirst =
         Viewer.computeDetailRegionBounds(
@@ -565,5 +565,22 @@ public class MotionTest {
     assertTrue(
         ScrollHandle.shouldUpdateExclusionDuringScroll(
             true, true, androidx.recyclerview.widget.RecyclerView.SCROLL_STATE_SETTLING));
+  }
+
+  @Test
+  public void pickAlignedStripRegionSelectsFirstUncoveredStrip() {
+    // 1272x61826 with 2048-row strips: 0.72*61826=44514 -> strip 21 (43008..45056);
+    // 0.77*61826=47606 -> strip 23 (47104..49152).
+    int[] first = Viewer.pickAlignedStripBounds(0.72f, 0.77f, 1272, 61826, 2048, s -> false);
+    assertNotNull(first);
+    assertArrayEquals(new int[] {0, 21 * 2048, 1272, 22 * 2048}, first);
+
+    // If strip 21 is covered, pick strip 22 next.
+    int[] second = Viewer.pickAlignedStripBounds(0.72f, 0.77f, 1272, 61826, 2048, s -> s == 21);
+    assertNotNull(second);
+    assertArrayEquals(new int[] {0, 22 * 2048, 1272, 23 * 2048}, second);
+
+    // When all strips intersecting vis are covered, return null.
+    assertNull(Viewer.pickAlignedStripBounds(0.72f, 0.77f, 1272, 61826, 2048, s -> true));
   }
 }

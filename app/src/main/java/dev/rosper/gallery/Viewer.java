@@ -48,7 +48,7 @@ final class Viewer {
   private static final int ANIM_BUFFERS = 3;
   private static final int MAX_DETAIL_EDGE = 4096;
   private static final int PREFERRED_DETAIL_EDGE = 3584;
-  private static final long MAX_DETAIL_PIXELS = 6_000_000L;
+  private static final long MAX_DETAIL_PIXELS = 4_500_000L;
   private static final long MAX_DETAIL_PIXELS_NORMAL = 3_600_000L;
   private static final long MAX_DETAIL_PIXELS_PINCH = 2_400_000L;
   private static final long DETAIL_THROTTLE_MS = 45L;
@@ -85,6 +85,7 @@ final class Viewer {
   private BurstStrip burst;
   private final ExecutorService preloader;
   private final ExecutorService detailExecutor;
+  private final ExecutorService warmExecutor;
   private final ThreadPoolExecutor metadata;
   private final Map<Library.Item, Future<?>> pendingPreloads = new HashMap<>();
   private final Map<Library.Item, Boolean> motionPhotoCache =
@@ -99,7 +100,7 @@ final class Viewer {
       Collections.synchronizedSet(new HashSet<>());
   private final android.util.LruCache<Library.Item, CachedEntry> nearby =
       new android.util.LruCache<>(
-          (int) Math.min(96L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 6)) {
+          (int) Math.min(128L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 4)) {
         @Override
         protected int sizeOf(Library.Item key, CachedEntry entry) {
           return Math.max(1, entry.bitmap.getAllocationByteCount());
@@ -124,6 +125,7 @@ final class Viewer {
   private int warmedDetailToken, warmedDecoderToken;
   private volatile boolean viewerZoomed;
   private final Runnable loadDetail = this::loadDetail;
+  private final Runnable warmNeighborsTask = this::warmNeighbors;
   private volatile Library.Item currentItem, leftItem, rightItem, left2Item, right2Item;
 
   private final FrameLayout stage;
@@ -307,7 +309,9 @@ final class Viewer {
           }
         }
       };
-  private Images.Session session;
+  private final Object jxlSessionLock = new Object();
+  private volatile Images.Session session;
+  private volatile int sessionToken;
   private JSONObject info;
   private Drawable drawable;
   private Drawable pendingProgressiveDrawable;
@@ -320,6 +324,7 @@ final class Viewer {
     worker = a.viewerWorker;
     preloader = a.viewerPreloader;
     detailExecutor = a.viewerDetail;
+    warmExecutor = a.viewerWarm;
     metadata = a.viewerMeta;
     pureBlackBackdrop = a.settings.blackViewer();
     viewerSurfaceColor = pureBlackBackdrop ? 0xFF000000 : a.color(R.color.surface);
@@ -437,25 +442,36 @@ final class Viewer {
                 lastViewportCenterX = cx;
                 lastViewportCenterY = cy;
               }
-              float scale = Math.min(1f, image.sourceScale());
-              boolean visCovered = image.detailCovers(vis, scale);
-              if (!visCovered) {
-                detailUrgent = true;
-                detailDirty = true;
-                scheduleDetailLoad();
-              } else if (sourceWidth > 0 && sourceHeight > 0) {
-                RectF ahead =
-                    computeLookaheadRect(
-                        vis, viewportScrollDirX, viewportScrollDirY, sourceWidth, sourceHeight);
-                if (!image.detailCovers(ahead, scale)) {
-                  detailUrgent = false;
+              RectF checkVis = new RectF();
+              float[] checkScaleArr = new float[1];
+              boolean targetZoom = resolveDetailViewport(checkVis, checkScaleArr);
+              float checkScale = checkScaleArr[0];
+              if (!checkVis.isEmpty()) {
+                boolean visCovered = image.detailCovers(checkVis, checkScale);
+                if (!visCovered) {
+                  detailUrgent = true;
                   detailDirty = true;
                   scheduleDetailLoad();
+                } else if (targetZoom) {
+                  detailDirty = false;
+                } else if (sourceWidth > 0 && sourceHeight > 0) {
+                  RectF ahead =
+                      computeLookaheadRect(
+                          checkVis,
+                          viewportScrollDirX,
+                          viewportScrollDirY,
+                          sourceWidth,
+                          sourceHeight);
+                  if (!image.detailCovers(ahead, checkScale)) {
+                    detailUrgent = false;
+                    detailDirty = true;
+                    scheduleDetailLoad();
+                  } else {
+                    detailDirty = false;
+                  }
                 } else {
                   detailDirty = false;
                 }
-              } else {
-                detailDirty = false;
               }
             }
           } else if (!image.isZoomed()) {
@@ -2374,8 +2390,11 @@ final class Viewer {
     if (video == null || player == null || closing || closed || lifecyclePaused || dialogPaused) {
       return false;
     }
-    return DisplayRefresh.isHighFpsVideoPlayback(
-        player.isPlaying(), videoNativeFps, player.getPlaybackParameters().speed);
+    if (!player.isPlaying()) return false;
+    return DisplayRefresh.shouldKeepPeakRateForVideo(
+        DisplayRefresh.currentPeakRefreshRate(view),
+        videoNativeFps,
+        player.getPlaybackParameters().speed);
   }
 
   private void updateVideoSurfaceBoost() {
@@ -2763,6 +2782,7 @@ final class Viewer {
     detailScheduledUrgent = false;
     detailDirty = false;
     main.removeCallbacks(loadDetail);
+    main.removeCallbacks(warmNeighborsTask);
     cancelPendingFrame();
     cancelChromeAnim(true);
     cancelActionChromeAnim(true);
@@ -2824,26 +2844,26 @@ final class Viewer {
     CachedEntry entry = nearby.get(item);
     if (entry != null && entry.bitmap != null && !entry.bitmap.isRecycled()) return entry.bitmap;
     if (!item.video()) {
-      Bitmap overview = a.images.cachedOverview(item);
+      Bitmap overview = a.images.cachedOverviewMemory(item);
       if (overview != null && !overview.isRecycled()) return overview;
     }
     Bitmap tile = a.images.cached(item, a.tileEdge());
     if (tile != null
         && !tile.isRecycled()
-        && (item.video() || !a.images.isCroppedExtremeTile(item, tile))) {
+        && (item.video() || !a.images.isCroppedExtremeTileMemory(item, tile))) {
       return tile;
     }
     if (burst != null) {
       Bitmap strip = burst.previewFor(item);
       if (strip != null
           && !strip.isRecycled()
-          && (item.video() || !a.images.isCroppedExtremeTile(item, strip))) {
+          && (item.video() || !a.images.isCroppedExtremeTileMemory(item, strip))) {
         return strip;
       }
       Bitmap small = a.images.cached(item, burst.thumbEdge());
       if (small != null
           && !small.isRecycled()
-          && (item.video() || !a.images.isCroppedExtremeTile(item, small))) {
+          && (item.video() || !a.images.isCroppedExtremeTileMemory(item, small))) {
         return small;
       }
     }
@@ -2851,10 +2871,24 @@ final class Viewer {
   }
 
   private Library.Item adjacentItem(int delta) {
-    int n = member + delta;
-    if (n >= 0 && n < stack.members().size()) return stack.members().get(n);
-    var next = a.neighbor(stack, delta);
-    return next == null ? null : next.members().get(delta > 0 ? 0 : next.members().size() - 1);
+    if (delta == 0) return item();
+    int step = delta > 0 ? 1 : -1;
+    int remaining = Math.abs(delta);
+    Library.Stack s = stack;
+    int idx = member;
+    while (remaining > 0) {
+      int nextIdx = idx + step;
+      if (nextIdx >= 0 && nextIdx < s.members().size()) {
+        idx = nextIdx;
+      } else {
+        Library.Stack next = a.neighbor(s, step);
+        if (next == null || next.members().isEmpty()) return null;
+        s = next;
+        idx = step > 0 ? 0 : s.members().size() - 1;
+      }
+      remaining--;
+    }
+    return s.members().get(idx);
   }
 
   private Library.Item burstMemberOffset(int delta) {
@@ -2869,7 +2903,14 @@ final class Viewer {
     return a.neighbor(stack, delta);
   }
 
+  private void scheduleWarmNeighbors() {
+    main.removeCallbacks(warmNeighborsTask);
+    if (closed || closing) return;
+    main.postDelayed(warmNeighborsTask, 180L);
+  }
+
   private void warmNeighbors() {
+    if (closed || closing) return;
     warm(rightItem);
     warm(leftItem);
     probeNeighborMotion(rightItem, adjacentStack(1));
@@ -2915,11 +2956,11 @@ final class Viewer {
   }
 
   private int maxNearbyEntryBytes() {
-    return (int) (nearby.maxSize() * 0.45f);
+    return (int) (nearby.maxSize() * 0.50f);
   }
 
   static boolean canReuseCachedJxl(int frames, int extraChannelCount) {
-    return frames <= 1 && extraChannelCount == 0;
+    return frames <= 1;
   }
 
   private static boolean canReuseCachedJxl(JSONObject jxlInfo) {
@@ -2936,6 +2977,25 @@ final class Viewer {
         || (lfEdge > cachedMaxEdge * 1.15f && expectedOutput > cachedMaxEdge * 1.5f);
   }
 
+  private Images.Session obtainJxlSession(Library.Item target, int token, int edge, int display)
+      throws Exception {
+    Images.Session existing = session;
+    if (existing != null && sessionToken == token) return existing;
+    synchronized (jxlSessionLock) {
+      if (closed || closing || token != generation) return null;
+      existing = session;
+      if (existing != null && sessionToken == token) return existing;
+      Images.Session opened = new Images.Session(a, target, edge, display);
+      if (closed || closing || token != generation) {
+        opened.close();
+        return null;
+      }
+      session = opened;
+      sessionToken = token;
+      return opened;
+    }
+  }
+
   private void warm(Library.Item candidate) {
     if (closed || preloader.isShutdown() || candidate == null || nearby.get(candidate) != null)
       return;
@@ -2949,7 +3009,6 @@ final class Viewer {
     var metrics = a.getResources().getDisplayMetrics();
     int viewportWidth = swipe.getWidth() > 0 ? swipe.getWidth() : metrics.widthPixels;
     int viewportHeight = swipe.getHeight() > 0 ? swipe.getHeight() : metrics.heightPixels;
-    int edge = Math.min(4096, Math.round(1.35f * Math.max(viewportWidth, viewportHeight)));
     int hdrModeSnapshot = a.settings.hdrMode();
     float hdrCapSnapshot = a.settings.hdrHeadroomCap();
     int display = currentDisplayMode(hdrModeSnapshot);
@@ -2959,14 +3018,49 @@ final class Viewer {
             () -> {
               if (closed || !isNearbyOrCurrent(candidate) || nearby.get(candidate) != null) return;
               try {
+                int[] knownDims = a.images.trueDimensions(candidate);
+                int edge =
+                    candidate.jxl()
+                        ? Images.viewerJxlEdge(
+                            viewportWidth,
+                            viewportHeight,
+                            knownDims != null ? knownDims[0] : 0,
+                            knownDims != null ? knownDims[1] : 0)
+                        : Math.min(4096, Math.round(1.35f * Math.max(viewportWidth, viewportHeight)));
+                Images.ViewerBitmapEntry vCached = a.images.viewerCacheGet(candidate, hdrModeSnapshot);
+                if (vCached != null) {
+                  CachedEntry entry =
+                      new CachedEntry(
+                          vCached.bitmap,
+                          true,
+                          vCached.sourceWidth,
+                          vCached.sourceHeight,
+                          vCached.hasGainmap,
+                          vCached.jxlInfo);
+                  synchronized (nearby) {
+                    if (nearby.get(candidate) == null) nearby.put(candidate, entry);
+                  }
+                  main.post(
+                      () -> {
+                        if (closed || closing) return;
+                        if (candidate.equals(leftItem) || candidate.equals(rightItem)) {
+                          swipe.refreshPreview();
+                        }
+                      });
+                  return;
+                }
                 Bitmap cachedOv = a.images.cachedOverview(candidate);
-                int[] ovTrueDims = a.images.trueDimensions(candidate);
+                int[] ovTrueDims = knownDims != null ? knownDims : a.images.trueDimensions(candidate);
                 if (cachedOv != null
                     && !cachedOv.isRecycled()
                     && ovTrueDims != null
                     && Images.isExtremeAspect(ovTrueDims[0], ovTrueDims[1])
                     && !"image/gif".equalsIgnoreCase(candidate.mime())
                     && !"image/webp".equalsIgnoreCase(candidate.mime())) {
+                  if (Images.shouldUseDetailStripCache(
+                      candidate, ovTrueDims[0], ovTrueDims[1])) {
+                    a.images.warmDetailStrips(candidate, ovTrueDims[0], ovTrueDims[1]);
+                  }
                   boolean hasGainmap = Build.VERSION.SDK_INT >= 34 && cachedOv.hasGainmap();
                   CachedEntry entry =
                       new CachedEntry(
@@ -3024,12 +3118,19 @@ final class Viewer {
                     if (Images.isExtremeAspect(srcW, srcH)) {
                       a.images.cacheOverview(candidate, b, srcW, srcH);
                     }
+                    if (Images.shouldUseDetailStripCache(candidate, srcW, srcH)) {
+                      a.images.warmDetailStrips(candidate, srcW, srcH);
+                    }
                   }
                 }
                 if (!closed && b != null && b.getAllocationByteCount() <= maxNearbyEntryBytes()) {
                   Images.applyHdrCap(b, hdrModeSnapshot, hdrCapSnapshot);
                   boolean hasGainmap = Build.VERSION.SDK_INT >= 34 && b.hasGainmap();
                   b.prepareToDraw();
+                  if (candidate.jxl() && fullRes) {
+                    a.images.viewerCachePut(
+                        candidate, hdrModeSnapshot, b, srcW, srcH, hasGainmap, jxlInfo);
+                  }
                   CachedEntry entry = new CachedEntry(b, fullRes, srcW, srcH, hasGainmap, jxlInfo);
                   synchronized (nearby) {
                     CachedEntry prev = nearby.get(candidate);
@@ -3107,10 +3208,10 @@ final class Viewer {
     }
     transitionTile = tile;
     Bitmap bitmap = source.getBitmap();
-    Bitmap overview = item().video() ? null : a.images.cachedOverview(item());
-    int[] trueDims = item().video() ? null : a.images.trueDimensions(item());
+    Bitmap overview = item().video() ? null : a.images.cachedOverviewMemory(item());
+    int[] trueDims = item().video() ? null : a.images.trueDimensionsMemory(item());
     boolean croppedSquare =
-        !item().video() && overview == null && a.images.isCroppedExtremeTile(item(), bitmap);
+        !item().video() && overview == null && a.images.isCroppedExtremeTileMemory(item(), bitmap);
     if (!item().video() || pendingVideoPlay) {
       if (image.getParent() != stage) stage.addView(image, -1, -1);
       if (trueDims != null) {
@@ -3290,6 +3391,7 @@ final class Viewer {
     detailScheduledUrgent = false;
     detailDirty = false;
     main.removeCallbacks(loadDetail);
+    main.removeCallbacks(warmNeighborsTask);
     cancelChromeAnim(true);
     cancelActionChromeAnim(true);
     cancelChromeToggleAnim();
@@ -3341,7 +3443,7 @@ final class Viewer {
         boolean crossFadeCroppedClose =
             fastBitmap != null
                 && tileThumb != null
-                && a.images.isCroppedExtremeTile(item(), tileThumb);
+                && a.images.isCroppedExtremeTileMemory(item(), tileThumb);
         closeMedia(
             tile,
             image,
@@ -3884,6 +3986,63 @@ final class Viewer {
     return oriented;
   }
 
+  private boolean resolveDetailViewport(RectF outVis, float[] outScale) {
+    if (image.isZoomingIn() && image.targetDetailViewport(outVis, outScale)) {
+      outScale[0] = Math.min(1f, outScale[0]);
+      return true;
+    }
+    RectF vis = image.viewport();
+    if (vis == null || vis.isEmpty()) {
+      outVis.setEmpty();
+      outScale[0] = 0f;
+      return false;
+    }
+    outVis.set(vis);
+    outScale[0] = Math.min(1f, image.sourceScale());
+    return false;
+  }
+
+  static int[] pickAlignedStripBounds(
+      float visTop,
+      float visBottom,
+      int sw,
+      int sh,
+      int stripHeight,
+      java.util.function.IntPredicate isStripCovered) {
+    if (visBottom <= visTop || sw <= 0 || sh <= 0 || stripHeight <= 0) return null;
+    int s0 = Math.max(0, (int) Math.floor(visTop * sh) / stripHeight);
+    int s1 =
+        Math.min((sh - 1) / stripHeight, Math.max(0, (int) Math.ceil(visBottom * sh) - 1) / stripHeight);
+    for (int s = s0; s <= s1; s++) {
+      int top = s * stripHeight;
+      int bottom = Math.min(sh, top + stripHeight);
+      if (bottom <= top) continue;
+      if (isStripCovered == null || !isStripCovered.test(s)) {
+        return new int[] {0, top, sw, bottom};
+      }
+    }
+    return null;
+  }
+
+  static Rect pickAlignedStripRegion(
+      RectF vis, int sw, int sh, int stripHeight, java.util.function.Predicate<RectF> isCovered) {
+    if (vis == null || vis.isEmpty()) return null;
+    int[] b =
+        pickAlignedStripBounds(
+            vis.top,
+            vis.bottom,
+            sw,
+            sh,
+            stripHeight,
+            s -> {
+              if (isCovered == null) return false;
+              int top = s * stripHeight;
+              int bottom = Math.min(sh, top + stripHeight);
+              return isCovered.test(new RectF(0f, top / (float) sh, 1f, bottom / (float) sh));
+            });
+    return b == null ? null : new Rect(b[0], b[1], b[2], b[3]);
+  }
+
   private void loadDetail() {
     detailScheduled = false;
     detailScheduledUrgent = false;
@@ -3931,7 +4090,11 @@ final class Viewer {
       detailDirty = false;
       return;
     }
-    boolean visibleFirst = forTargetZoom || !image.detailCovers(normalized, scale);
+    boolean visibleFirst = !image.detailCovers(normalized, scale);
+    if (forTargetZoom && !visibleFirst) {
+      detailDirty = false;
+      return;
+    }
     if (!visibleFirst) {
       // Visible screen is already sharp — proactively fetch up to 4 uncovered strips ahead.
       float vw = Math.max(1e-4f, normalized.width());
@@ -3973,15 +4136,47 @@ final class Viewer {
         normalized = leadVis;
       }
     }
+    boolean allowJxlStrips =
+        selected.jxl()
+            && Images.shouldUseJxlStripCache(true, sw, sh)
+            && (active == null || active.channel < 0)
+            && (info == null
+                || (info.optInt("frames", 1) == 1
+                    && info.isNull("gainmap")
+                    && !info.optString("space").startsWith("BT2020")));
+    boolean useAlignedSingleStrip =
+        sh >= sw * 3
+            && normalized.left <= 0.02f
+            && normalized.right >= 0.98f
+            && (!selected.jxl()
+                ? Images.shouldUsePngStripCache(selected.mime(), selected.name(), sw, sh)
+                : (allowJxlStrips && a.images.hasDetailStrips(selected)));
+    Rect alignedStrip = null;
+    if (useAlignedSingleStrip) {
+      int probeSample =
+          detailSampleSize(sw, Math.min(sh, Images.DETAIL_STRIP_HEIGHT), scale, MAX_DETAIL_EDGE);
+      if (probeSample == 1) {
+        final float coverScale = scale;
+        alignedStrip =
+            pickAlignedStripRegion(
+                normalized,
+                sw,
+                sh,
+                Images.DETAIL_STRIP_HEIGHT,
+                r -> image.detailCovers(r, coverScale));
+      }
+    }
     Rect area =
-        computeDetailRegion(
-            normalized,
-            sw,
-            sh,
-            scale,
-            viewportScrollDirX,
-            viewportScrollDirY,
-            tightMargin);
+        alignedStrip != null
+            ? alignedStrip
+            : computeDetailRegion(
+                normalized,
+                sw,
+                sh,
+                scale,
+                viewportScrollDirX,
+                viewportScrollDirY,
+                tightMargin);
     if (area.isEmpty()) {
       detailDirty = false;
       return;
@@ -4019,29 +4214,67 @@ final class Viewer {
     detailInFlight = true;
     detailDirty = false;
     lastDetailDispatchMs = SystemClock.uptimeMillis();
+    boolean perfLog = android.util.Log.isLoggable("RosperPerf", android.util.Log.DEBUG);
+    long detailStartMs = perfLog ? SystemClock.elapsedRealtime() : 0L;
     detailExecutor.execute(
         () -> {
           Bitmap readyDetail = null;
           boolean opaque = true;
           RectF drawn = null;
-          Images.Session openedLazy = null;
+          String perfVia = "none";
           try {
             if (!closed && task == detailRequest && token == generation) {
               Bitmap b = null;
               if (selected.jxl()) {
-                Images.Session jxlSession = active;
-                if (jxlSession == null) {
-                  openedLazy = new Images.Session(a, selected, lazyEdge, lazyDisplay);
-                  jxlSession = openedLazy;
+                if (allowJxlStrips) {
+                  b =
+                      a.images.decodeDetailStripRegion(
+                          selected,
+                          area,
+                          sample,
+                          sw,
+                          sh,
+                          false,
+                          () -> closed || task != detailRequest || token != generation);
+                  if (b != null) perfVia = "strips";
                 }
-                if (!closed && task == detailRequest && token == generation) {
-                  b = jxlSession.detail(area, w, h);
+                if (b == null && !closed && task == detailRequest && token == generation) {
+                  Images.Session jxlSession = obtainJxlSession(selected, token, lazyEdge, lazyDisplay);
+                  if (jxlSession != null && !closed && task == detailRequest && token == generation) {
+                    b = jxlSession.detail(area, w, h);
+                    if (b != null) perfVia = "jxl";
+                  }
                 }
               } else {
                 if (allowRegionDecoder) {
-                  b = decodeRegionFast(selected.uri(), area, sample, sw, sh);
+                  boolean useStrips =
+                      Images.shouldUsePngStripCache(selected.mime(), selected.name(), sw, sh);
+                  if (useStrips) {
+                    b =
+                        a.images.decodeDetailStripRegion(
+                            selected,
+                            area,
+                            sample,
+                            sw,
+                            sh,
+                            true,
+                            () -> closed || task != detailRequest || token != generation);
+                    if (b != null) perfVia = "strips";
+                  }
+                  if (b == null && !closed && task == detailRequest && token == generation) {
+                    b =
+                        decodeRegionFast(
+                            selected,
+                            area,
+                            sample,
+                            sw,
+                            sh,
+                            () -> closed || task != detailRequest || token != generation);
+                    if (b != null) perfVia = "region";
+                  }
                 }
                 if (b == null) {
+                  perfVia = "decoder";
                   float fallbackScale =
                       Math.min(
                           reqScale,
@@ -4085,6 +4318,16 @@ final class Viewer {
                 opaque = selected.jxl() ? jxlOpaque : !b.hasAlpha();
                 b.prepareToDraw();
                 readyDetail = b;
+                if (perfLog) {
+                  android.util.Log.d(
+                      "RosperPerf",
+                      "detail_ready item="
+                          + selected.name()
+                          + " ms="
+                          + (SystemClock.elapsedRealtime() - detailStartMs)
+                          + " via="
+                          + perfVia);
+                }
               }
             }
           } catch (Exception | OutOfMemoryError ignored) {
@@ -4092,16 +4335,8 @@ final class Viewer {
             Bitmap finalDetail = readyDetail;
             RectF finalDrawn = drawn;
             boolean finalOpaque = opaque;
-            Images.Session lazySession = openedLazy;
             main.post(
                 () -> {
-                  if (lazySession != null) {
-                    if (!closed && !closing && token == generation && session == null) {
-                      session = lazySession;
-                    } else {
-                      closeSessionAsync(lazySession);
-                    }
-                  }
                   if (token == generation) detailInFlight = false;
                   if (closed || closing || token != generation) return;
                   if (finalDetail != null
@@ -4126,13 +4361,17 @@ final class Viewer {
                     }
                   }
                   if (image.isZoomed() && !image.isZoomingOutToBase()) {
-                    RectF curVis = image.viewport();
-                    float curScale = Math.min(1f, image.sourceScale());
-                    if (curVis != null && !image.detailCovers(curVis, curScale)) {
+                    RectF curVis = new RectF();
+                    float[] curScaleArr = new float[1];
+                    boolean targetZoom = resolveDetailViewport(curVis, curScaleArr);
+                    float curScale = curScaleArr[0];
+                    if (!curVis.isEmpty() && !image.detailCovers(curVis, curScale)) {
                       detailUrgent = true;
                       detailDirty = true;
                       scheduleDetailLoad();
-                    } else if (curVis != null && sourceWidth > 0 && sourceHeight > 0) {
+                    } else if (targetZoom) {
+                      detailDirty = false;
+                    } else if (!curVis.isEmpty() && sourceWidth > 0 && sourceHeight > 0) {
                       RectF ahead =
                           computeLookaheadRect(
                               curVis,
@@ -4248,7 +4487,7 @@ final class Viewer {
         || target.video()
         || (long) sw * sh < WARM_DETAIL_MIN_PIXELS
         || warmedDecoderToken == token
-        || detailExecutor.isShutdown()) {
+        || warmExecutor.isShutdown()) {
       return;
     }
     warmedDecoderToken = token;
@@ -4278,17 +4517,61 @@ final class Viewer {
                     * Math.max(
                         swipe.getWidth() > 0 ? swipe.getWidth() : metrics.widthPixels,
                         swipe.getHeight() > 0 ? swipe.getHeight() : metrics.heightPixels)));
-    detailExecutor.execute(
+    warmExecutor.execute(
         () -> {
           if (closed || closing || token != generation) return;
           if (!target.jxl()) {
-            synchronized (regionLock) {
-              ensureRegionDecoderLocked(target.uri(), sw, sh);
+            boolean usePngStrips = Images.shouldUsePngStripCache(target.mime(), target.name(), sw, sh);
+            if (usePngStrips) {
+              a.images.warmDetailStrips(target, sw, sh);
+            } else {
+              synchronized (regionLock) {
+                ensureRegionDecoderLocked(target.uri(), sw, sh);
+              }
             }
             if (extremeAspect && !viewerZoomed && !closed && !closing && token == generation) {
               Rect centerArea = computeCenterWarmRegion(sw, sh, 3600);
               if (!centerArea.isEmpty()) {
-                Bitmap center = decodeRegionFast(target.uri(), centerArea, 1, sw, sh);
+                Bitmap center =
+                    decodeRegionFast(
+                        target,
+                        centerArea,
+                        1,
+                        sw,
+                        sh,
+                        () -> closed || closing || viewerZoomed || token != generation);
+                if (center != null && !closed && !closing && token == generation) {
+                  Images.applyHdrCap(center, a.settings.hdrMode(), a.settings.hdrHeadroomCap());
+                  boolean opaque = !center.hasAlpha();
+                  center.prepareToDraw();
+                  RectF norm =
+                      new RectF(
+                          (float) centerArea.left / sw,
+                          (float) centerArea.top / sh,
+                          (float) centerArea.right / sw,
+                          (float) centerArea.bottom / sh);
+                  postWarmedCenterTile(token, center, norm, opaque, 1f);
+                }
+              }
+            }
+            return;
+          }
+          if (canWarmCenterJxl) {
+            a.images.warmDetailStrips(target, sw, sh, active);
+          }
+          try {
+            if (canWarmCenterJxl && !viewerZoomed && !closed && !closing && token == generation) {
+              Rect centerArea = computeCenterWarmRegion(sw, sh, 3072);
+              if (!centerArea.isEmpty()) {
+                Bitmap center =
+                    a.images.decodeDetailStripRegion(
+                        target,
+                        centerArea,
+                        1,
+                        sw,
+                        sh,
+                        false,
+                        () -> closed || closing || viewerZoomed || token != generation);
                 if (center != null && !closed && !closing && token == generation) {
                   Images.applyHdrCap(center, a.settings.hdrMode(), a.settings.hdrHeadroomCap());
                   center.prepareToDraw();
@@ -4298,24 +4581,15 @@ final class Viewer {
                           (float) centerArea.top / sh,
                           (float) centerArea.right / sw,
                           (float) centerArea.bottom / sh);
-                  boolean opaque = !center.hasAlpha();
-                  postWarmedCenterTile(token, center, norm, opaque, 1f);
+                  postWarmedCenterTile(token, center, norm, jxlOpaque, 1f);
+                  return;
                 }
               }
             }
-            return;
-          }
-          Images.Session jxlSession = active;
-          Images.Session opened = null;
-          try {
-            if (jxlSession == null) {
-              opened = new Images.Session(a, target, lazyEdge, lazyDisplay);
-              if (closed || closing || token != generation) {
-                opened.close();
-                return;
-              }
-              jxlSession = opened;
-            }
+            if (viewerZoomed || closed || closing || token != generation) return;
+            if (canWarmCenterJxl && a.images.hasDetailStrips(target)) return;
+            Images.Session jxlSession = obtainJxlSession(target, token, lazyEdge, lazyDisplay);
+            if (jxlSession == null || closed || closing || token != generation) return;
             jxlSession.warmDetail();
             if (canWarmCenterJxl && !viewerZoomed && !closed && !closing && token == generation) {
               Rect centerArea = computeCenterWarmRegion(sw, sh, 3072);
@@ -4335,20 +4609,7 @@ final class Viewer {
                 }
               }
             }
-            if (opened != null) {
-              Images.Session ready = opened;
-              opened = null;
-              main.post(
-                  () -> {
-                    if (!closed && !closing && token == generation && session == null) {
-                      session = ready;
-                    } else {
-                      closeSessionAsync(ready);
-                    }
-                  });
-            }
           } catch (Exception | OutOfMemoryError ignored) {
-            if (opened != null) opened.close();
           }
         });
   }
@@ -4403,7 +4664,19 @@ final class Viewer {
         });
   }
 
-  private Bitmap decodeRegionFast(Uri uri, Rect area, int sample, int sw, int sh) {
+  private Bitmap decodeRegionFast(
+      Library.Item target,
+      Rect area,
+      int sample,
+      int sw,
+      int sh,
+      java.util.function.BooleanSupplier cancelled) {
+    if (Images.shouldUsePngStripCache(target.mime(), target.name(), sw, sh)) {
+      Bitmap fromStrips = a.images.decodePngStripRegion(target, area, sample, sw, sh, cancelled);
+      if (fromStrips != null) return fromStrips;
+      if (cancelled != null && cancelled.getAsBoolean()) return null;
+    }
+    Uri uri = target.uri();
     synchronized (regionLock) {
       if (!ensureRegionDecoderLocked(uri, sw, sh)) return null;
       Rect rawArea = mapOrientedRectToRaw(area, sw, sh, regionDecoderOrientation);
@@ -4565,8 +4838,8 @@ final class Viewer {
     var item = item();
     var nextLeft = adjacentItem(-1);
     var nextRight = adjacentItem(1);
-    var nextLeft2 = burstMemberOffset(-2);
-    var nextRight2 = burstMemberOffset(2);
+    var nextLeft2 = burstMemberOffset(-2) != null ? burstMemberOffset(-2) : adjacentItem(-2);
+    var nextRight2 = burstMemberOffset(2) != null ? burstMemberOffset(2) : adjacentItem(2);
     int stepDir = pendingStepDirection;
     pendingStepDirection = 0;
     boolean eligibleChromeAnim =
@@ -4600,9 +4873,27 @@ final class Viewer {
         prevScale[i] = c.getScaleX();
       }
     }
+    int hdrModeSnapshot = a.settings.hdrMode();
+    float hdrCapSnapshot = a.settings.hdrHeadroomCap();
     CachedEntry cachedEntry = item.video() ? null : nearby.get(item);
-    Bitmap cachedOverview = item.video() ? null : a.images.cachedOverview(item);
-    int[] knownTrueDims = item.video() ? null : a.images.trueDimensions(item);
+    if (!item.video() && cachedEntry == null) {
+      Images.ViewerBitmapEntry vCached = a.images.viewerCacheGet(item, hdrModeSnapshot);
+      if (vCached != null) {
+        cachedEntry =
+            new CachedEntry(
+                vCached.bitmap,
+                true,
+                vCached.sourceWidth,
+                vCached.sourceHeight,
+                vCached.hasGainmap,
+                vCached.jxlInfo);
+        synchronized (nearby) {
+          nearby.put(item, cachedEntry);
+        }
+      }
+    }
+    Bitmap cachedOverview = item.video() ? null : a.images.cachedOverviewMemory(item);
+    int[] knownTrueDims = item.video() ? null : a.images.trueDimensionsMemory(item);
     Bitmap immediatePreview = null;
     if (!item.video()) {
       if (cachedEntry != null && cachedEntry.bitmap != null && !cachedEntry.bitmap.isRecycled()) {
@@ -4615,7 +4906,7 @@ final class Viewer {
           candidate = stripPreview;
         }
         // Never show a square center-cropped thumbnail for a known extreme-aspect photo.
-        if (candidate != null && !a.images.isCroppedExtremeTile(item, candidate)) {
+        if (candidate != null && !a.images.isCroppedExtremeTileMemory(item, candidate)) {
           immediatePreview = candidate;
         }
       }
@@ -4645,7 +4936,7 @@ final class Viewer {
       image.sourceSize(knownTrueDims[0], knownTrueDims[1]);
     }
     int token = generation;
-    if (!opening) warmNeighbors();
+    if (!opening) scheduleWarmNeighbors();
     if (stack.members().size() > 1) ensureBurst().show(stack.members(), member);
     else if (burst != null) burst.show(stack.members(), member);
     String nextName = item.name();
@@ -4780,29 +5071,104 @@ final class Viewer {
     var metrics = a.getResources().getDisplayMetrics();
     int viewportWidth = swipe.getWidth() > 0 ? swipe.getWidth() : metrics.widthPixels;
     int viewportHeight = swipe.getHeight() > 0 ? swipe.getHeight() : metrics.heightPixels;
-    int edge = Math.min(4096, Math.round(1.35f * Math.max(viewportWidth, viewportHeight)));
-    int hdrModeSnapshot = a.settings.hdrMode();
-    float hdrCapSnapshot = a.settings.hdrHeadroomCap();
+    int edge =
+        item.jxl()
+            ? Images.viewerJxlEdge(
+                viewportWidth,
+                viewportHeight,
+                knownTrueDims != null ? knownTrueDims[0] : 0,
+                knownTrueDims != null ? knownTrueDims[1] : 0)
+            : Math.min(4096, Math.round(1.35f * Math.max(viewportWidth, viewportHeight)));
     int display = currentDisplayMode(hdrModeSnapshot);
+    final Future<?> inflightPreload = pendingPreloads.get(item);
     if (closed || worker.isShutdown()) return;
+    boolean perfOpenLog = android.util.Log.isLoggable("RosperPerf", android.util.Log.DEBUG);
+    long openStartMs = perfOpenLog ? SystemClock.elapsedRealtime() : 0L;
     worker.execute(
         () -> {
           if (token != generation) return;
+          if (inflightPreload != null && !inflightPreload.isDone()) {
+            try {
+              inflightPreload.get(1500L, TimeUnit.MILLISECONDS);
+            } catch (Exception ignored) {
+            }
+            if (token != generation) return;
+          }
+          CachedEntry preloadedNow = nearby.get(item);
+          if (preloadedNow != null
+              && preloadedNow.fullRes
+              && (!item.jxl() || canReuseCachedJxl(preloadedNow.jxlInfo))) {
+            Bitmap readyBmp = preloadedNow.bitmap;
+            CachedEntry readyEntry = preloadedNow;
+            if (perfOpenLog) {
+              android.util.Log.d(
+                  "RosperPerf",
+                  "open_ready item="
+                      + item.name()
+                      + " ms="
+                      + (SystemClock.elapsedRealtime() - openStartMs)
+                      + " cached=true strips=false");
+            }
+            main.post(
+                () -> {
+                  if (token != generation || closing) return;
+                  drawable = new BitmapDrawable(a.getResources(), readyBmp);
+                  info = item.jxl() ? readyEntry.jxlInfo : null;
+                  sourceWidth = readyEntry.sourceWidth;
+                  sourceHeight = readyEntry.sourceHeight;
+                  currentHasGainmap = readyEntry.hasGainmap;
+                  image.sourceSize(sourceWidth, sourceHeight);
+                  if (loadingSpinner != null) {
+                    stage.removeView(loadingSpinner);
+                    if (activeSpinner == loadingSpinner) activeSpinner = null;
+                  }
+                  if (!opening || image.getDrawable() == null) image.upgrade(drawable);
+                  if (sourceWidth > 0 && sourceHeight > 0) {
+                    warmDetailDecoder(item, token, sourceWidth, sourceHeight);
+                  }
+                });
+            return;
+          }
+          if (cached == null && item.jxl()) {
+            Bitmap diskThumb = a.images.readDiskTileSync(item, a.tileEdge());
+            if (diskThumb != null && token == generation) {
+              diskThumb.prepareToDraw();
+              main.post(
+                  () -> {
+                    if (token != generation || closing || drawable != null) return;
+                    if (loadingSpinner != null) {
+                      stage.removeView(loadingSpinner);
+                      if (activeSpinner == loadingSpinner) activeSpinner = null;
+                    }
+                    if (image.getDrawable() == null) {
+                      image.display(new BitmapDrawable(a.getResources(), diskThumb), true);
+                    }
+                  });
+            }
+          }
           Images.Session decoder = null;
           try {
             int[] dimensions = new int[2];
             Drawable d = null;
             boolean cameraPreview = false;
+            boolean overviewHit = false;
+            Bitmap bgOverview =
+                cachedOverview != null && !cachedOverview.isRecycled()
+                    ? cachedOverview
+                    : a.images.cachedOverview(item);
+            int[] bgTrueDims =
+                knownTrueDims != null ? knownTrueDims : a.images.trueDimensions(item);
             if (!item.jxl()) {
-              if (cachedOverview != null
-                  && !cachedOverview.isRecycled()
-                  && knownTrueDims != null
-                  && Images.isExtremeAspect(knownTrueDims[0], knownTrueDims[1])
+              if (bgOverview != null
+                  && !bgOverview.isRecycled()
+                  && bgTrueDims != null
+                  && Images.isExtremeAspect(bgTrueDims[0], bgTrueDims[1])
                   && !"image/gif".equalsIgnoreCase(item.mime())
                   && !"image/webp".equalsIgnoreCase(item.mime())) {
-                dimensions[0] = knownTrueDims[0];
-                dimensions[1] = knownTrueDims[1];
-                d = new BitmapDrawable(a.getResources(), cachedOverview);
+                dimensions[0] = bgTrueDims[0];
+                dimensions[1] = bgTrueDims[1];
+                d = new BitmapDrawable(a.getResources(), bgOverview);
+                overviewHit = true;
               } else {
                 try {
                   d =
@@ -4834,53 +5200,64 @@ final class Viewer {
             final boolean usingRawPreview = cameraPreview;
             if (d == null) {
               boolean hasCachedOverview =
-                  item.jxl() && cachedOverview != null && !cachedOverview.isRecycled();
-              decoder = new Images.Session(a, item, edge, display, item.jxl() && !hasCachedOverview);
-              if (token != generation) {
-                decoder.close();
-                return;
-              }
+                  item.jxl() && bgOverview != null && !bgOverview.isRecycled();
               if (hasCachedOverview
-                  && decoder.info.optInt("frames", 1) == 1
-                  && decoder.info.isNull("gainmap")
-                  && !decoder.info.optBoolean("half_float", false)
-                  && !decoder.info.optString("space").startsWith("BT2020")
-                  && Images.isExtremeAspect(
-                      decoder.info.optInt("width"), decoder.info.optInt("height"))) {
-                d = new BitmapDrawable(a.getResources(), cachedOverview);
+                  && bgTrueDims != null
+                  && Images.isExtremeAspect(bgTrueDims[0], bgTrueDims[1])
+                  && a.images.hasDetailStrips(item)) {
+                dimensions[0] = bgTrueDims[0];
+                dimensions[1] = bgTrueDims[1];
+                d = new BitmapDrawable(a.getResources(), bgOverview);
+                overviewHit = true;
               } else {
-                if (item.jxl()
-                    && shouldRequestJxlFastPreview(
-                        cachedMaxEdge,
-                        Math.max(
-                            decoder.info.optInt("width"), decoder.info.optInt("height")),
-                        edge)) {
-                  Bitmap fastPreview = decoder.renderFastPreview();
-                  if (fastPreview != null && token == generation) {
-                    fastPreview.prepareToDraw();
-                    main.post(
-                        () -> {
-                          if (token != generation || closing || drawable != null) return;
-                          if (loadingSpinner != null) {
-                            stage.removeView(loadingSpinner);
-                            if (activeSpinner == loadingSpinner) activeSpinner = null;
-                          }
-                          BitmapDrawable progressive =
-                              new BitmapDrawable(a.getResources(), fastPreview);
-                          if (opening) {
-                            pendingProgressiveDrawable = progressive;
-                            if (image.getDrawable() == null) image.upgrade(progressive);
-                          } else {
-                            image.upgrade(progressive);
-                          }
-                        });
-                  }
-                }
+                decoder =
+                    new Images.Session(a, item, edge, display, item.jxl() && !hasCachedOverview);
                 if (token != generation) {
                   decoder.close();
                   return;
                 }
-                d = new BitmapDrawable(a.getResources(), decoder.render(0));
+                if (hasCachedOverview
+                    && decoder.info.optInt("frames", 1) == 1
+                    && decoder.info.isNull("gainmap")
+                    && !decoder.info.optBoolean("half_float", false)
+                    && !decoder.info.optString("space").startsWith("BT2020")
+                    && Images.isExtremeAspect(
+                        decoder.info.optInt("width"), decoder.info.optInt("height"))) {
+                  d = new BitmapDrawable(a.getResources(), bgOverview);
+                } else {
+                  if (item.jxl()
+                      && shouldRequestJxlFastPreview(
+                          cachedMaxEdge,
+                          Math.max(
+                              decoder.info.optInt("width"), decoder.info.optInt("height")),
+                          edge)) {
+                    Bitmap fastPreview = decoder.renderFastPreview();
+                    if (fastPreview != null && token == generation) {
+                      fastPreview.prepareToDraw();
+                      main.post(
+                          () -> {
+                            if (token != generation || closing || drawable != null) return;
+                            if (loadingSpinner != null) {
+                              stage.removeView(loadingSpinner);
+                              if (activeSpinner == loadingSpinner) activeSpinner = null;
+                            }
+                            BitmapDrawable progressive =
+                                new BitmapDrawable(a.getResources(), fastPreview);
+                            if (opening) {
+                              pendingProgressiveDrawable = progressive;
+                              if (image.getDrawable() == null) image.upgrade(progressive);
+                            } else {
+                              image.upgrade(progressive);
+                            }
+                          });
+                    }
+                  }
+                  if (token != generation) {
+                    decoder.close();
+                    return;
+                  }
+                  d = new BitmapDrawable(a.getResources(), decoder.render(0));
+                }
               }
             }
             if (token != generation) {
@@ -4893,6 +5270,18 @@ final class Viewer {
             }
             Images.Session ready = decoder;
             Drawable result = d;
+            if (perfOpenLog) {
+              android.util.Log.d(
+                  "RosperPerf",
+                  "open_ready item="
+                      + item.name()
+                      + " ms="
+                      + (SystemClock.elapsedRealtime() - openStartMs)
+                      + " cached="
+                      + overviewHit
+                      + " strips="
+                      + (overviewHit && a.images.hasDetailStrips(item)));
+            }
             main.post(
                 () -> {
                   if (token != generation) {
@@ -4908,9 +5297,19 @@ final class Viewer {
                   if (ready != null && !item.jxl()) {
                     // Non-JXL fallback bitmaps are already uploaded; release Rust pixel buffer now.
                     closeSessionAsync(ready);
-                    session = null;
-                  } else {
-                    session = ready;
+                    synchronized (jxlSessionLock) {
+                      session = null;
+                      sessionToken = 0;
+                    }
+                  } else if (ready != null) {
+                    synchronized (jxlSessionLock) {
+                      if (session == null) {
+                        session = ready;
+                        sessionToken = token;
+                      } else if (session != ready) {
+                        closeSessionAsync(ready);
+                      }
+                    }
                   }
                   drawable = result;
                   pendingProgressiveDrawable = null;
@@ -4955,6 +5354,16 @@ final class Viewer {
                             item.jxl() ? info : null);
                     synchronized (nearby) {
                       nearby.put(item, storedEntry);
+                    }
+                    if (item.jxl() && cacheFullRes) {
+                      a.images.viewerCachePut(
+                          item,
+                          hdrModeSnapshot,
+                          still.getBitmap(),
+                          sourceWidth,
+                          sourceHeight,
+                          hasGainmap,
+                          info);
                     }
                   }
                   if (usingRawPreview && !a.inTrash()) {
@@ -5342,6 +5751,7 @@ final class Viewer {
                   });
             }
           };
+      renderers.forceEnableMediaCodecAsynchronousQueueing();
       player =
           new ExoPlayer.Builder(a, renderers)
               .setSeekBackIncrementMs(10_000)
@@ -5352,6 +5762,10 @@ final class Viewer {
       player.addListener(playerListener);
     } else {
       player.setAudioAttributes(AudioAttributes.DEFAULT, !videoMuted);
+    }
+    if (!videoSurfaceBoosted && DisplayRefresh.currentPeakRefreshRate(view) > 60.5f) {
+      videoSurfaceBoosted = true;
+      DisplayRefresh.setVideoSurfaceFrameRate(video.getVideoSurfaceView(), view, true, 0f);
     }
     player.setVideoChangeFrameRateStrategy(
         videoSurfaceBoosted
@@ -5531,6 +5945,7 @@ final class Viewer {
     warmedDecoderToken = 0;
     viewerZoomed = false;
     main.removeCallbacks(loadDetail);
+    main.removeCallbacks(warmNeighborsTask);
     image.clearDetail();
     sourceWidth = 0;
     sourceHeight = 0;
@@ -5559,10 +5974,14 @@ final class Viewer {
     animSlot = 0;
     nextFrameDeadline = 0L;
     detachVideo(false);
-    if (session != null) {
-      Images.Session old = session;
+    Images.Session oldSession;
+    synchronized (jxlSessionLock) {
+      oldSession = session;
       session = null;
-      closeSessionAsync(old);
+      sessionToken = 0;
+    }
+    if (oldSession != null) {
+      closeSessionAsync(oldSession);
     }
     if (drawable instanceof AnimatedImageDrawable aid && animatedCallback != null) {
       aid.unregisterAnimationCallback(animatedCallback);
@@ -5762,6 +6181,7 @@ final class Viewer {
   }
 
   private void details() {
+    swipe.stopMotion();
     Bitmap previewBitmap =
         drawable instanceof BitmapDrawable bd
             ? bd.getBitmap()
@@ -5788,27 +6208,59 @@ final class Viewer {
     int token = generation, epoch = ++animationEpoch, index = frame;
     cancelPendingFrame();
     nextFrameDeadline = 0L;
+    var selected = item();
     Images.Session active = session;
-    if (active == null || closed || worker.isShutdown()) return;
+    if (closed || worker.isShutdown() || (active == null && !selected.jxl())) return;
+    int display = currentDisplayMode(a.settings.hdrMode());
+    var metrics = a.getResources().getDisplayMetrics();
+    int edge =
+        Images.viewerJxlEdge(
+            swipe.getWidth() > 0 ? swipe.getWidth() : metrics.widthPixels,
+            swipe.getHeight() > 0 ? swipe.getHeight() : metrics.heightPixels,
+            sourceWidth,
+            sourceHeight);
     worker.execute(
         () -> {
+          Images.Session opened = null;
           try {
             if (token != generation || epoch != animationEpoch) return;
-            active.channel = channel;
-            Bitmap bitmap = active.render(index);
-            long delay = active.delay;
-            if (token != generation || epoch != animationEpoch) return;
+            Images.Session targetSession = active;
+            if (targetSession == null) {
+              opened = new Images.Session(a, selected, edge, display);
+              targetSession = opened;
+            }
+            targetSession.channel = channel;
+            Bitmap bitmap = targetSession.render(index);
+            long delay = targetSession.delay;
+            if (token != generation || epoch != animationEpoch) {
+              if (opened != null) closeSessionAsync(opened);
+              return;
+            }
             bitmap.prepareToDraw();
+            final Images.Session readySession = opened;
             main.post(
                 () -> {
                   if (token == generation && epoch == animationEpoch) {
+                    if (readySession != null) {
+                      synchronized (jxlSessionLock) {
+                        if (session == null) {
+                          session = readySession;
+                          sessionToken = token;
+                        } else if (session != readySession) {
+                          closeSessionAsync(readySession);
+                        }
+                      }
+                    }
                     image.clearDetail();
                     image.display(new BitmapDrawable(a.getResources(), bitmap), false);
                     frameDelay = delay;
                     scheduleFrame();
+                  } else if (readySession != null) {
+                    closeSessionAsync(readySession);
                   }
                 });
           } catch (Exception | OutOfMemoryError e) {
+            if (opened != null) closeSessionAsync(opened);
             main.post(
                 () -> {
                   if (token == generation) a.toast(e.getMessage());

@@ -136,6 +136,10 @@ public class SettingsTest {
         "Dark · Pure black · Black viewer",
         GallerySettings.appearanceSummary(2, true, true, true));
     assertEquals("Auto columns · Standard · Day", GallerySettings.gridSummary(0, 1, false));
+    assertEquals(0, GallerySettings.DEFAULT_SIZE_CHOICE);
+    assertEquals(
+        "Auto columns · Small · Day",
+        GallerySettings.gridSummary(0, GallerySettings.DEFAULT_SIZE_CHOICE, false));
     assertEquals("4 columns · Month", GallerySettings.gridSummary(3, 1, true));
     assertEquals("2.5× zoom · Autoplay · HDR Full", GallerySettings.viewerSummary(1, true, 0));
     assertEquals("4× zoom · Manual play · HDR Low", GallerySettings.viewerSummary(2, false, 2));

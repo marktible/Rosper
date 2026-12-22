@@ -25,7 +25,8 @@ const BASE_BAND_PIXELS: u64 = 8_000_000;
 const MAX_BAND_PIXELS: u64 = 24_000_000;
 const MAX_JXL_PIXELS: u64 = 250_000_000;
 const PREVIEW_READ_LIMIT: usize = 1024 * 1024;
-static POOL: OnceLock<JxlThreadPool> = OnceLock::new();
+static FG_POOL: OnceLock<JxlThreadPool> = OnceLock::new();
+static BG_POOL: OnceLock<JxlThreadPool> = OnceLock::new();
 static BUDGET: OnceLock<JxlBudget> = OnceLock::new();
 
 struct JxlBudget {
@@ -211,7 +212,7 @@ struct JxlState {
     img: JxlImage,
     preview: Option<Box<jxl_oxide::Render>>,
     pending: Option<PendingStream>,
-    cached_rgba: Option<(Vec<u8>, u32, u32)>,
+    cached_rgba: Option<(Arc<Vec<u8>>, u32, u32)>,
     tracker: AllocTracker,
     limit_mib: usize,
     expanded: bool,
@@ -279,14 +280,43 @@ fn read_retry(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> 
     }
 }
 
-fn jxl_pool() -> &'static JxlThreadPool {
-    POOL.get_or_init(|| {
-        JxlThreadPool::rayon(Some(
-            std::thread::available_parallelism()
-                .map_or(2, |n| n.get())
-                .saturating_sub(1)
-                .clamp(2, 6),
-        ))
+#[cfg(target_os = "android")]
+unsafe extern "C" {
+    fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+}
+
+fn build_jxl_pool(threads: usize, name_prefix: &'static str, nice: i32) -> JxlThreadPool {
+    match rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(move |i| format!("{name_prefix}-{i}"))
+        .start_handler(move |_| {
+            #[cfg(target_os = "android")]
+            unsafe {
+                let _ = setpriority(0, 0, nice);
+            }
+            let _ = nice;
+        })
+        .build()
+    {
+        Ok(pool) => JxlThreadPool::with_rayon_thread_pool(Arc::new(pool)),
+        Err(_) => JxlThreadPool::rayon(Some(threads)),
+    }
+}
+
+fn jxl_fg_pool() -> &'static JxlThreadPool {
+    FG_POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .saturating_sub(1)
+            .clamp(2, 6);
+        build_jxl_pool(threads, "rosper-jxl-fg", 2)
+    })
+}
+
+fn jxl_bg_pool() -> &'static JxlThreadPool {
+    BG_POOL.get_or_init(|| {
+        let threads = (std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).clamp(2, 4);
+        build_jxl_pool(threads, "rosper-jxl-bg", 4)
     })
 }
 
@@ -379,14 +409,15 @@ fn can_pause_for_lf_preview(image: &JxlImage, limit_mib: usize) -> bool {
         return false;
     }
     let (w, h) = (image.width(), image.height());
-    w.max(h) >= 1024
+    (w as u64) * (h as u64) >= 20_000_000
         && (w as u64) * (h as u64) <= band_pixel_budget(limit_mib)
         && lf_sections_loaded(frame)
 }
 
 fn read_jxl(input: impl Read, preview: bool, first_frame: bool) -> Result<JxlImage> {
     let (tracker, limit_mib) = session_tracker(true);
-    read_jxl_with_tracker(input, preview, first_frame, 0, &tracker, limit_mib).map(|(img, _)| img)
+    read_jxl_with_tracker(input, preview, first_frame, 0, &tracker, limit_mib, true)
+        .map(|(img, _)| img)
 }
 
 fn init_jxl_header(
@@ -395,8 +426,13 @@ fn init_jxl_header(
     chunk: &mut [u8],
     kept: &mut usize,
     total: &mut usize,
+    foreground: bool,
 ) -> Result<(JxlImage, bool)> {
-    let pool = jxl_pool();
+    let pool = if foreground {
+        jxl_fg_pool()
+    } else {
+        jxl_bg_pool()
+    };
     let mut decoder = JxlImage::builder()
         .pool(pool.clone())
         .alloc_tracker(tracker.clone())
@@ -535,14 +571,21 @@ fn read_jxl_with_tracker(
     thumb_edge: u32,
     tracker: &AllocTracker,
     limit_mib: usize,
+    foreground: bool,
 ) -> Result<(JxlImage, Option<Box<jxl_oxide::Render>>)> {
     // Container headers may straddle reads. Keep the unconsumed suffix when
     // extending the buffer, including after the final codestream frame.
-    let mut chunk = vec![0u8; 128 * 1024];
+    let mut chunk = vec![0u8; 512 * 1024];
     let mut kept = 0;
     let mut total = 0;
-    let (mut image, done) =
-        init_jxl_header(&mut input, tracker, &mut chunk, &mut kept, &mut total)?;
+    let (mut image, done) = init_jxl_header(
+        &mut input,
+        tracker,
+        &mut chunk,
+        &mut kept,
+        &mut total,
+        foreground,
+    )?;
     if done {
         return Ok((image, None));
     }
@@ -930,11 +973,11 @@ impl Photo {
             let (tracker, limit_mib) = session_tracker(dedicated);
 
             if progressive && display >= 0 && display != 4 {
-                let mut chunk = vec![0u8; 128 * 1024];
+                let mut chunk = vec![0u8; 512 * 1024];
                 let mut kept = 0;
                 let mut total = 0;
                 let (mut image, header_done) =
-                    init_jxl_header(&mut input, &tracker, &mut chunk, &mut kept, &mut total)?;
+                    init_jxl_header(&mut input, &tracker, &mut chunk, &mut kept, &mut total, true)?;
                 let mut paused = false;
                 if !header_done {
                     loop {
@@ -1026,6 +1069,7 @@ impl Photo {
                 thumb_edge,
                 &tracker,
                 limit_mib,
+                display >= 0,
             )?;
             let mut photo = Self::jxl_with_state(
                 image,
@@ -1736,7 +1780,7 @@ impl Photo {
         if !filled {
             return false;
         }
-        state.cached_rgba = Some((buf, sw as u32, sh as u32));
+        state.cached_rgba = Some((Arc::new(buf), sw as u32, sh as u32));
         // Immediately drop jxl-oxide's raw f32/i32 planes (~4x larger than premul RGBA8).
         state.img.set_image_region(jxl_oxide::CropInfo::default());
         true
@@ -2063,6 +2107,157 @@ impl Photo {
             }
         }
         Ok(0)
+    }
+
+    /// Encodes random-access strip files directly from the already-decoded `cached_rgba` buffer
+    /// without locking the session mutex during JPEG encoding or re-decoding the JXL file.
+    /// Returns `Ok(None)` when no eligible RGBA cache is available.
+    pub fn build_jxl_strips_from_cache(
+        &self,
+        out_dir: &std::path::Path,
+        strip_height: u32,
+    ) -> Result<Option<(u32, u32, u32)>> {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+
+        if self.info.half_float
+            || self.effective_frames() != 1
+            || self.has_gainmap()
+            || self.info.space.starts_with("BT2020")
+        {
+            return Ok(None);
+        }
+        let Source::Jxl(state) = &self.source else {
+            return Ok(None);
+        };
+        let (rgba_arc, sw, sh) = {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((ref arc, rw, rh)) = guard.cached_rgba else {
+                return Ok(None);
+            };
+            (Arc::clone(arc), rw, rh)
+        };
+        if sw == 0 || sh == 0 || (sw as u64) * (sh as u64) > MAX_JXL_PIXELS {
+            return Ok(None);
+        }
+        std::fs::create_dir_all(out_dir)?;
+        let strip_h = strip_height.clamp(256, 4096);
+        let row_bytes = sw as usize * 4;
+        let has_alpha = !self.info.channels.is_empty();
+
+        struct CacheStripJob {
+            idx: u32,
+            h: u32,
+            y: u32,
+            opaque: bool,
+        }
+
+        let (tx, rx) = mpsc::sync_channel::<CacheStripJob>(4);
+        let shared_rx = Arc::new(Mutex::new(rx));
+        let failed = Arc::new(AtomicBool::new(false));
+        let encoder_threads = crate::png_strips::strip_encoder_threads();
+        let mut handles = Vec::with_capacity(encoder_threads);
+        for worker_idx in 0..encoder_threads {
+            let rx = Arc::clone(&shared_rx);
+            let dir = out_dir.to_path_buf();
+            let buf = Arc::clone(&rgba_arc);
+            let failed_flag = Arc::clone(&failed);
+            let handle = std::thread::Builder::new()
+                .name(format!("rosper-jxl-cstrip-{worker_idx}"))
+                .spawn(move || -> Result<()> {
+                    crate::png_strips::set_strip_thread_priority();
+                    loop {
+                        let job = {
+                            let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                            match guard.recv() {
+                                Ok(j) => j,
+                                Err(_) => return Ok(()),
+                            }
+                        };
+                        if failed_flag.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        let start = job.y as usize * row_bytes;
+                        let end = start + job.h as usize * row_bytes;
+                        let slice = &buf[start..end];
+                        let res = if job.opaque {
+                            let mut rgb = vec![0u8; sw as usize * job.h as usize * 3];
+                            for (dst, px) in rgb.chunks_exact_mut(3).zip(slice.chunks_exact(4)) {
+                                dst[0] = px[0];
+                                dst[1] = px[1];
+                                dst[2] = px[2];
+                            }
+                            crate::png_strips::encode_rgba_strip(
+                                &dir, job.idx, sw, job.h, rgb, false, true,
+                            )
+                        } else {
+                            crate::png_strips::encode_rgba_strip(
+                                &dir,
+                                job.idx,
+                                sw,
+                                job.h,
+                                slice.to_vec(),
+                                true,
+                                false,
+                            )
+                        };
+                        if let Err(err) = res {
+                            failed_flag.store(true, Ordering::Relaxed);
+                            return Err(err);
+                        }
+                    }
+                })?;
+            handles.push(handle);
+        }
+
+        let mut strip_idx: u32 = 0;
+        let mut y = 0u32;
+        let send_res: Result<()> = (|| {
+            while y < sh {
+                if failed.load(Ordering::Relaxed) {
+                    return Err("JXL cache strip encoder failed".into());
+                }
+                let cur_h = strip_h.min(sh - y);
+                let start = y as usize * row_bytes;
+                let end = start + cur_h as usize * row_bytes;
+                let opaque = !has_alpha || rgba_arc[start..end].chunks_exact(4).all(|px| px[3] == 255);
+                tx.send(CacheStripJob {
+                    idx: strip_idx,
+                    h: cur_h,
+                    y,
+                    opaque,
+                })
+                .map_err(|_| "JXL cache strip encoder channel closed")?;
+                strip_idx += 1;
+                y += cur_h;
+            }
+            Ok(())
+        })();
+
+        drop(tx);
+        let mut first_err = send_res.err();
+        for hnd in handles {
+            match hnd.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some("JXL cache strip encoder panicked".into());
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        crate::png_strips::write_strip_meta(out_dir, sw, sh, strip_h, strip_idx)?;
+        Ok(Some((sw, sh, strip_idx)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2649,36 +2844,42 @@ impl Photo {
         let (r_orig_x, r_orig_y, r_w, r_h) =
             oriented_region_to_raw(render_region, sw, sh, orientation);
         let (ec_defs, ec_bufs) = render.extra_channels();
-        let mut alpha_plane: Option<&jxl_oxide::AlignedGrid<f32>> = None;
+        let mut alpha_plane: DirectAlpha<'_> = DirectAlpha::None;
         for (ec_idx, ec) in ec_defs.iter().enumerate() {
             if ec.is_black() || (img.render_spot_color() && ec.is_spot_colour()) {
                 return false;
             }
-            if ec.is_alpha() && alpha_plane.is_none() {
-                if header.metadata.ec_info.get(ec_idx).is_none_or(|i| i.dim_shift != 0)
-                    || fh.ec_upsampling.get(ec_idx).copied().unwrap_or(1) != 1
-                {
-                    return false;
-                }
-                let Some(grid) = ec_bufs.get(ec_idx).and_then(|b| b.as_float()) else {
+            if ec.is_alpha() && matches!(alpha_plane, DirectAlpha::None) {
+                let Some(ec_info) = header.metadata.ec_info.get(ec_idx) else {
                     return false;
                 };
-                alpha_plane = Some(grid);
+                if ec_info.dim_shift != 0 || fh.ec_upsampling.get(ec_idx).copied().unwrap_or(1) != 1 {
+                    return false;
+                }
+                let Some(buf) = ec_bufs.get(ec_idx) else {
+                    return false;
+                };
+                let bits = ec_info.bit_depth.bits_per_sample();
+                alpha_plane = match buf {
+                    ImageBuffer::F32(g) => DirectAlpha::F32(g.buf(), g.width(), g.height()),
+                    ImageBuffer::I16(g) => DirectAlpha::I16(g.buf(), g.width(), g.height(), bits),
+                    ImageBuffer::I32(g) => DirectAlpha::I32(g.buf(), g.width(), g.height(), bits),
+                };
             }
         }
         let color = render.color_channels();
-        let (plane_w, plane_h, planes, channels): (usize, usize, [&[f32]; 4], usize) = match color {
+        let (plane_w, plane_h, planes, channels): (usize, usize, [&[f32]; 3], usize) = match color {
             [c0] => {
                 let Some(g0) = c0.as_float() else {
                     return false;
                 };
-                if let Some(ga) = alpha_plane {
-                    if ga.width() != g0.width() || ga.height() != g0.height() {
+                if let Some((aw, ah)) = alpha_plane.dims() {
+                    if aw != g0.width() || ah != g0.height() {
                         return false;
                     }
-                    (g0.width(), g0.height(), [g0.buf(), ga.buf(), &[], &[]], 2)
+                    (g0.width(), g0.height(), [g0.buf(), &[], &[]], 2)
                 } else {
-                    (g0.width(), g0.height(), [g0.buf(), &[], &[], &[]], 1)
+                    (g0.width(), g0.height(), [g0.buf(), &[], &[]], 1)
                 }
             }
             [c0, c1, c2] => {
@@ -2693,18 +2894,13 @@ impl Photo {
                 {
                     return false;
                 }
-                if let Some(ga) = alpha_plane {
-                    if ga.width() != g0.width() || ga.height() != g0.height() {
+                if let Some((aw, ah)) = alpha_plane.dims() {
+                    if aw != g0.width() || ah != g0.height() {
                         return false;
                     }
-                    (
-                        g0.width(),
-                        g0.height(),
-                        [g0.buf(), g1.buf(), g2.buf(), ga.buf()],
-                        4,
-                    )
+                    (g0.width(), g0.height(), [g0.buf(), g1.buf(), g2.buf()], 4)
                 } else {
-                    (g0.width(), g0.height(), [g0.buf(), g1.buf(), g2.buf(), &[]], 3)
+                    (g0.width(), g0.height(), [g0.buf(), g1.buf(), g2.buf()], 3)
                 }
             }
             _ => return false,
@@ -2768,6 +2964,7 @@ impl Photo {
                         dst_row,
                         w,
                         planes,
+                        alpha_plane,
                         channels,
                         associated,
                         wide,
@@ -2787,6 +2984,7 @@ impl Photo {
                         dst_row,
                         w,
                         planes,
+                        alpha_plane,
                         channels,
                         associated,
                         wide,
@@ -3205,11 +3403,78 @@ fn pack_direct_int_row(
     }
 }
 
+#[derive(Copy, Clone)]
+enum DirectAlpha<'a> {
+    None,
+    F32(&'a [f32], usize, usize),
+    I16(&'a [i16], usize, usize, u32),
+    I32(&'a [i32], usize, usize, u32),
+}
+
+impl<'a> DirectAlpha<'a> {
+    #[inline]
+    fn dims(&self) -> Option<(usize, usize)> {
+        match *self {
+            Self::None => None,
+            Self::F32(_, w, h) | Self::I16(_, w, h, _) | Self::I32(_, w, h, _) => Some((w, h)),
+        }
+    }
+
+    #[inline(always)]
+    fn sample_f32(&self, idx: usize) -> f32 {
+        match *self {
+            Self::None => 1.0,
+            Self::F32(buf, _, _) => buf[idx].clamp(0.0, 1.0),
+            Self::I16(buf, _, _, bits) => {
+                if bits == 8 {
+                    buf[idx].clamp(0, 255) as f32 * (1.0 / 255.0)
+                } else {
+                    let max_val = ((1u64 << bits.min(31)) - 1) as f32;
+                    (buf[idx] as f32 / max_val).clamp(0.0, 1.0)
+                }
+            }
+            Self::I32(buf, _, _, bits) => {
+                if bits == 8 {
+                    buf[idx].clamp(0, 255) as f32 * (1.0 / 255.0)
+                } else {
+                    let max_val = ((1u64 << bits.min(31)) - 1) as f32;
+                    (buf[idx] as f32 / max_val).clamp(0.0, 1.0)
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn sample_u8(&self, idx: usize) -> u8 {
+        match *self {
+            Self::None => 255,
+            Self::F32(buf, _, _) => to_u8(buf[idx]),
+            Self::I16(buf, _, _, bits) => {
+                if bits == 8 {
+                    buf[idx].clamp(0, 255) as u8
+                } else {
+                    let max_val = ((1u64 << bits.min(31)) - 1) as f32;
+                    to_u8((buf[idx] as f32 / max_val).clamp(0.0, 1.0))
+                }
+            }
+            Self::I32(buf, _, _, bits) => {
+                if bits == 8 {
+                    buf[idx].clamp(0, 255) as u8
+                } else {
+                    let max_val = ((1u64 << bits.min(31)) - 1) as f32;
+                    to_u8((buf[idx] as f32 / max_val).clamp(0.0, 1.0))
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pack_direct_f32_row(
     dst_row: &mut [u8],
     w: usize,
-    planes: [&[f32]; 4],
+    planes: [&[f32]; 3],
+    alpha: DirectAlpha<'_>,
     channels: usize,
     associated: bool,
     wide: bool,
@@ -3230,28 +3495,35 @@ fn pack_direct_f32_row(
                 }
             }
             (4, true) => {
-                let (p0, p1, p2, p3) = (planes[0], planes[1], planes[2], planes[3]);
+                let (p0, p1, p2) = (planes[0], planes[1], planes[2]);
                 for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
                     let idx = base + xm;
                     *dst = [
                         to_u8(p0[idx]),
                         to_u8(p1[idx]),
                         to_u8(p2[idx]),
-                        to_u8(p3[idx]),
+                        alpha.sample_u8(idx),
                     ];
                 }
             }
             (4, false) => {
-                let (p0, p1, p2, p3) = (planes[0], planes[1], planes[2], planes[3]);
+                let (p0, p1, p2) = (planes[0], planes[1], planes[2]);
                 for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
                     let idx = base + xm;
-                    let a = p3[idx];
-                    *dst = [
-                        to_u8(p0[idx] * a),
-                        to_u8(p1[idx] * a),
-                        to_u8(p2[idx] * a),
-                        to_u8(a),
-                    ];
+                    let a_u8 = alpha.sample_u8(idx);
+                    if a_u8 == 255 {
+                        *dst = [to_u8(p0[idx]), to_u8(p1[idx]), to_u8(p2[idx]), 255];
+                    } else if a_u8 == 0 {
+                        *dst = [0, 0, 0, 0];
+                    } else {
+                        let a = alpha.sample_f32(idx);
+                        *dst = [
+                            to_u8(p0[idx] * a),
+                            to_u8(p1[idx] * a),
+                            to_u8(p2[idx] * a),
+                            a_u8,
+                        ];
+                    }
                 }
             }
             (1, _) => {
@@ -3262,20 +3534,28 @@ fn pack_direct_f32_row(
                 }
             }
             (2, true) => {
-                let (p0, p1) = (planes[0], planes[1]);
+                let p0 = planes[0];
                 for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
                     let idx = base + xm;
                     let c = to_u8(p0[idx]);
-                    *dst = [c, c, c, to_u8(p1[idx])];
+                    *dst = [c, c, c, alpha.sample_u8(idx)];
                 }
             }
             (2, false) => {
-                let (p0, p1) = (planes[0], planes[1]);
+                let p0 = planes[0];
                 for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
                     let idx = base + xm;
-                    let a = p1[idx];
-                    let c = to_u8(p0[idx] * a);
-                    *dst = [c, c, c, to_u8(a)];
+                    let a_u8 = alpha.sample_u8(idx);
+                    if a_u8 == 255 {
+                        let c = to_u8(p0[idx]);
+                        *dst = [c, c, c, 255];
+                    } else if a_u8 == 0 {
+                        *dst = [0, 0, 0, 0];
+                    } else {
+                        let a = alpha.sample_f32(idx);
+                        let c = to_u8(p0[idx] * a);
+                        *dst = [c, c, c, a_u8];
+                    }
                 }
             }
             _ => unreachable!(),
@@ -3291,17 +3571,17 @@ fn pack_direct_f32_row(
                 }
             }
             (4, true) => {
-                let (p0, p1, p2, p3) = (planes[0], planes[1], planes[2], planes[3]);
+                let (p0, p1, p2) = (planes[0], planes[1], planes[2]);
                 for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
                     let idx = base + xm;
-                    *dst = [p0[idx], p1[idx], p2[idx], p3[idx]];
+                    *dst = [p0[idx], p1[idx], p2[idx], alpha.sample_f32(idx)];
                 }
             }
             (4, false) => {
-                let (p0, p1, p2, p3) = (planes[0], planes[1], planes[2], planes[3]);
+                let (p0, p1, p2) = (planes[0], planes[1], planes[2]);
                 for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
                     let idx = base + xm;
-                    let a = p3[idx];
+                    let a = alpha.sample_f32(idx);
                     *dst = [p0[idx] * a, p1[idx] * a, p2[idx] * a, a];
                 }
             }
@@ -3313,18 +3593,18 @@ fn pack_direct_f32_row(
                 }
             }
             (2, true) => {
-                let (p0, p1) = (planes[0], planes[1]);
+                let p0 = planes[0];
                 for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
                     let idx = base + xm;
                     let v = p0[idx];
-                    *dst = [v, v, v, p1[idx]];
+                    *dst = [v, v, v, alpha.sample_f32(idx)];
                 }
             }
             (2, false) => {
-                let (p0, p1) = (planes[0], planes[1]);
+                let p0 = planes[0];
                 for (dst, &xm) in dst_px.iter_mut().zip(x_map) {
                     let idx = base + xm;
-                    let a = p1[idx];
+                    let a = alpha.sample_f32(idx);
                     let v = p0[idx] * a;
                     *dst = [v, v, v, a];
                 }
@@ -3550,6 +3830,319 @@ fn pack_f32_to_rgba_row(
         }
         _ => unreachable!(),
     }
+}
+
+pub(crate) fn build_jxl_strips_from_file(
+    file: File,
+    out_dir: &std::path::Path,
+    strip_height: u32,
+) -> Result<(u32, u32, u32)> {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    std::fs::create_dir_all(out_dir)?;
+    let strip_h = strip_height.clamp(256, 4096);
+    let mut input = BufReader::with_capacity(256 * 1024, file);
+    let (tracker, limit_mib) = session_tracker(false);
+    let (mut image, _) =
+        read_jxl_with_tracker(&mut input, false, false, 0, &tracker, limit_mib, false)?;
+    if image.num_loaded_keyframes() != 1
+        || image.image_header().metadata.animation.is_some()
+        || image.hdr_type().is_some()
+    {
+        return Err("JXL strip cache requires single-frame SDR image".into());
+    }
+    let (encoding, associated, has_alpha, modular_8bit, orientation) = {
+        let meta = &image.image_header().metadata;
+        if meta.bit_depth.bits_per_sample() > 8 {
+            return Err("JXL strip cache requires 8-bit source".into());
+        }
+        let intent = RenderingIntent::Relative;
+        let encoding = if meta.grayscale() {
+            Encoding::gray_srgb(intent)
+        } else {
+            Encoding::srgb(intent)
+        };
+        let associated = meta
+            .ec_info
+            .iter()
+            .find_map(|ec| ec.alpha_associated())
+            .unwrap_or(false);
+        let has_alpha = meta.ec_info.iter().any(|ec| ec.is_alpha());
+        let is_modular = image
+            .frame_header(0)
+            .is_some_and(|fh| fh.encoding == jxl_oxide::frame::Encoding::Modular);
+        let modular_8bit = meta.bit_depth.bits_per_sample() == 8 && is_modular;
+        (encoding, associated, has_alpha, modular_8bit, meta.orientation)
+    };
+    let sw = image.width();
+    let sh = image.height();
+    if sw == 0 || sh == 0 || (sw as u64) * (sh as u64) > MAX_JXL_PIXELS {
+        return Err("JXL dimensions exceed strip cache budget".into());
+    }
+    image.request_color_encoding(encoding);
+    let is_single_entry = image
+        .frame(0)
+        .is_some_and(|f| f.toc().is_single_entry());
+
+    // Wrap in a minimal Photo to reuse direct planar int/f32 packers verbatim.
+    let helper_photo = Photo {
+        gainmap: None,
+        deferred_gainmap: Mutex::new(None),
+        extra_info: Mutex::new(None),
+        source: Source::Pixels(image::RgbaImage::new(1, 1), true),
+        info: Info {
+            width: sw,
+            height: sh,
+            output_width: 1,
+            output_height: 1,
+            orientation,
+            preview_width: 0,
+            preview_height: 0,
+            space: "SRGB",
+            half_float: false,
+            frames: 1,
+            loops: 1,
+            reconstruct: false,
+            channels: Vec::new(),
+            gainmap: None,
+            details: Vec::new(),
+            camera_summary: None,
+            gps: None,
+        },
+    };
+
+    struct JxlStripJob {
+        idx: u32,
+        w: u32,
+        h: u32,
+        rgba: Vec<u8>,
+        opaque: bool,
+    }
+
+    let (tx, rx) = mpsc::sync_channel::<JxlStripJob>(2);
+    let shared_rx = Arc::new(Mutex::new(rx));
+    let failed = Arc::new(AtomicBool::new(false));
+    let encoder_threads = crate::png_strips::strip_encoder_threads();
+    let mut handles = Vec::with_capacity(encoder_threads);
+    for worker_idx in 0..encoder_threads {
+        let rx = Arc::clone(&shared_rx);
+        let dir = out_dir.to_path_buf();
+        let failed_flag = Arc::clone(&failed);
+        let handle = std::thread::Builder::new()
+            .name(format!("rosper-jxl-strip-{worker_idx}"))
+            .spawn(move || -> Result<()> {
+                crate::png_strips::set_strip_thread_priority();
+                loop {
+                    let job = {
+                        let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                        match guard.recv() {
+                            Ok(j) => j,
+                            Err(_) => return Ok(()),
+                        }
+                    };
+                    if failed_flag.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    if let Err(err) = crate::png_strips::encode_rgba_strip(
+                        &dir,
+                        job.idx,
+                        job.w,
+                        job.h,
+                        job.rgba,
+                        true,
+                        job.opaque,
+                    ) {
+                        failed_flag.store(true, Ordering::Relaxed);
+                        return Err(err);
+                    }
+                }
+            })?;
+        handles.push(handle);
+    }
+
+    let mut strip_idx: u32 = 0;
+    let produce_res: Result<()> = (|| {
+        if is_single_entry {
+            let full_region = jxl_oxide::CropInfo {
+                left: 0,
+                top: 0,
+                width: sw,
+                height: sh,
+            };
+            let full_render = render_full_frame(&mut image, 0, full_region)?;
+            let mut y = 0u32;
+            let mut scratch = RowScratch::default();
+            while y < sh {
+                if failed.load(Ordering::Relaxed) {
+                    return Err("JXL strip encoder failed".into());
+                }
+                let cur_h = strip_h.min(sh - y);
+                let crop = jxl_oxide::CropInfo {
+                    left: 0,
+                    top: y,
+                    width: sw,
+                    height: cur_h,
+                };
+                let pitch = sw as usize * 4;
+                let mut rgba = vec![0u8; pitch * cur_h as usize];
+                if !helper_photo.try_write_direct_f32_crop(
+                    &image,
+                    0,
+                    &full_render,
+                    associated,
+                    full_region,
+                    crop,
+                    [sw as usize, cur_h as usize],
+                    &mut rgba,
+                    pitch,
+                ) && !helper_photo.try_write_direct_int_crop(
+                    &image,
+                    0,
+                    &full_render,
+                    associated,
+                    full_region,
+                    crop,
+                    [sw as usize, cur_h as usize],
+                    &mut rgba,
+                    pitch,
+                ) {
+                    helper_photo.write_sub_rows(
+                        [sw as usize, cur_h as usize],
+                        full_region,
+                        crop,
+                        &full_render,
+                        associated,
+                        modular_8bit,
+                        &mut rgba,
+                        pitch,
+                        &mut scratch,
+                    )?;
+                }
+                let opaque = !has_alpha || rgba.chunks_exact(4).all(|px| px[3] == 255);
+                tx.send(JxlStripJob {
+                    idx: strip_idx,
+                    w: sw,
+                    h: cur_h,
+                    rgba,
+                    opaque,
+                })
+                .map_err(|_| "JXL strip encoder channel closed")?;
+                strip_idx += 1;
+                y += cur_h;
+            }
+            image.set_image_region(jxl_oxide::CropInfo::default());
+        } else {
+            // Batch multiple strips per decode band to amortize Modular group setup overhead.
+            let strips_per_band =
+                ((20_000_000u64 / (sw as u64 * strip_h as u64).max(1)) as u32).clamp(1, 8);
+            let max_band_h = strips_per_band * strip_h;
+            let mut band_y = 0u32;
+            let mut scratch = RowScratch::default();
+            while band_y < sh {
+                if failed.load(Ordering::Relaxed) {
+                    return Err("JXL strip encoder failed".into());
+                }
+                let band_h = max_band_h.min(sh - band_y);
+                let band_crop = jxl_oxide::CropInfo {
+                    left: 0,
+                    top: band_y,
+                    width: sw,
+                    height: band_h,
+                };
+                let rendered = render_frame_resilient(&mut image, 0, band_crop)?;
+                let mut local_y = 0u32;
+                while local_y < band_h {
+                    if failed.load(Ordering::Relaxed) {
+                        return Err("JXL strip encoder failed".into());
+                    }
+                    let cur_h = strip_h.min(band_h - local_y);
+                    let crop = jxl_oxide::CropInfo {
+                        left: 0,
+                        top: band_y + local_y,
+                        width: sw,
+                        height: cur_h,
+                    };
+                    let pitch = sw as usize * 4;
+                    let mut rgba = vec![0u8; pitch * cur_h as usize];
+                    if !helper_photo.try_write_direct_f32_crop(
+                        &image,
+                        0,
+                        &rendered,
+                        associated,
+                        band_crop,
+                        crop,
+                        [sw as usize, cur_h as usize],
+                        &mut rgba,
+                        pitch,
+                    ) && !helper_photo.try_write_direct_int_crop(
+                        &image,
+                        0,
+                        &rendered,
+                        associated,
+                        band_crop,
+                        crop,
+                        [sw as usize, cur_h as usize],
+                        &mut rgba,
+                        pitch,
+                    ) {
+                        helper_photo.write_sub_rows(
+                            [sw as usize, cur_h as usize],
+                            band_crop,
+                            crop,
+                            &rendered,
+                            associated,
+                            modular_8bit,
+                            &mut rgba,
+                            pitch,
+                            &mut scratch,
+                        )?;
+                    }
+                    let opaque = !has_alpha || rgba.chunks_exact(4).all(|px| px[3] == 255);
+                    tx.send(JxlStripJob {
+                        idx: strip_idx,
+                        w: sw,
+                        h: cur_h,
+                        rgba,
+                        opaque,
+                    })
+                    .map_err(|_| "JXL strip encoder channel closed")?;
+                    strip_idx += 1;
+                    local_y += cur_h;
+                }
+                // Release decoded planes immediately after each band to keep RAM modest.
+                image.set_image_region(jxl_oxide::CropInfo::default());
+                band_y += band_h;
+            }
+        }
+        Ok(())
+    })();
+
+    drop(tx);
+    let mut first_err = produce_res.err();
+    for hnd in handles {
+        match hnd.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            Err(_) => {
+                if first_err.is_none() {
+                    first_err = Some("JXL strip encoder panicked".into());
+                }
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+
+    crate::png_strips::write_strip_meta(out_dir, sw, sh, strip_h, strip_idx)?;
+    Ok((sw, sh, strip_idx))
 }
 
 #[cfg(test)]
@@ -4694,5 +5287,133 @@ mod tests {
                 &fast[src_off..src_off + sub_pitch]
             );
         }
+    }
+
+    #[test]
+    fn mixed_f32_color_i16_alpha_fast_path_matches_reference() {
+        let p = std::path::Path::new("../test_materail/ResizedImage_2026-09-19_09-03-26_6521[56].jxl");
+        if !p.is_file() {
+            return;
+        }
+        let f = File::open(p).unwrap();
+        let photo = Photo::open(f, "56.jxl", 4096, 1).unwrap();
+        let Source::Jxl(state_mutex) = &photo.source else {
+            panic!("expected JXL");
+        };
+        let mut state = state_mutex.lock().unwrap();
+        let (sw, sh) = (state.img.width(), state.img.height());
+        let full_region = jxl_oxide::CropInfo {
+            left: 0,
+            top: 0,
+            width: sw,
+            height: sh,
+        };
+        let rendered = render_full_frame(&mut state.img, 0, full_region).unwrap();
+        let associated = state
+            .img
+            .image_header()
+            .metadata
+            .ec_info
+            .iter()
+            .find_map(|ec| ec.alpha_associated())
+            .unwrap_or(false);
+        let (w, h) = (128usize, 128usize);
+        let sub_crop = jxl_oxide::CropInfo {
+            left: 100,
+            top: 100,
+            width: w as u32,
+            height: h as u32,
+        };
+        let pitch = w * 4;
+        let mut fast = vec![0u8; pitch * h];
+        assert!(
+            photo.try_write_direct_f32_crop(
+                &state.img,
+                0,
+                &rendered,
+                associated,
+                full_region,
+                sub_crop,
+                [w, h],
+                &mut fast,
+                pitch,
+            ),
+            "56.jxl must take direct f32+I16 alpha fast path"
+        );
+        let mut reference = vec![0u8; pitch * h];
+        let mut scratch = RowScratch::default();
+        photo
+            .write_sub_rows(
+                [w, h],
+                full_region,
+                sub_crop,
+                &rendered,
+                associated,
+                false,
+                &mut reference,
+                pitch,
+                &mut scratch,
+            )
+            .unwrap();
+        for (i, (&a, &b)) in fast.iter().zip(&reference).enumerate() {
+            assert!(
+                (a as i16 - b as i16).abs() <= 1,
+                "mismatch at byte {i}: fast={a} ref={b}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_tier_jxl_pools_initialize_and_build_jxl_strips() {
+        assert!(jxl_fg_pool().is_multithreaded());
+        assert!(jxl_bg_pool().is_multithreaded());
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("rosper_jxl_strips_{nanos}"));
+        let bands_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bands.jxl");
+        let (w, h, count) =
+            build_jxl_strips_from_file(File::open(&bands_path).unwrap(), &dir, 256).unwrap();
+        assert!(w > 0 && h > 0 && count == h.div_ceil(256));
+        assert!(dir.join("meta.txt").is_file());
+        for i in 0..count {
+            assert!(
+                dir.join(format!("s{i}.jpg")).is_file() || dir.join(format!("s{i}.r8")).is_file(),
+                "missing strip {i}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Animated and HDR JXLs must be rejected cleanly.
+        let anim_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/animation.jxl");
+        let anim_dir = std::env::temp_dir().join(format!("rosper_jxl_strips_anim_{nanos}"));
+        assert!(build_jxl_strips_from_file(File::open(&anim_path).unwrap(), &anim_dir, 256).is_err());
+        let _ = std::fs::remove_dir_all(&anim_dir);
+    }
+
+    #[test]
+    fn builds_jxl_strips_from_cached_rgba_without_redecode() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cache_dir = std::env::temp_dir().join(format!("rosper_jxl_cstrips_{nanos}"));
+        let photo = open("bands.jxl", 512, 1);
+        // Before render(), cached_rgba is absent -> Ok(None).
+        assert!(photo.build_jxl_strips_from_cache(&cache_dir, 256).unwrap().is_none());
+        let w = photo.info.output_width as usize;
+        let h = photo.info.output_height as usize;
+        let mut out = vec![0u8; w * h * 4];
+        photo.render(0, -1, &mut out, w * 4).unwrap();
+        let built = photo.build_jxl_strips_from_cache(&cache_dir, 256).unwrap();
+        assert!(built.is_some(), "expected cached_rgba strip build after foreground render");
+        let (bw, bh, count) = built.unwrap();
+        assert_eq!(bw, photo.info.width);
+        assert_eq!(bh, photo.info.height);
+        assert_eq!(count, bh.div_ceil(256));
+        assert!(cache_dir.join("meta.txt").is_file());
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }

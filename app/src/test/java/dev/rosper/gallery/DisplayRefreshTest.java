@@ -296,6 +296,26 @@ public class DisplayRefreshTest {
   }
 
   @Test
+  public void shouldKeepPeakRateForVideoCoversIntegerCadenceHighFpsAndProbing() {
+    // 120 Hz panel keeps peak rate for unknown/VFR (probing), high fps, and integer divisors.
+    assertTrue(DisplayRefresh.shouldKeepPeakRateForVideo(120f, 0f, 1.0f));
+    assertTrue(DisplayRefresh.shouldKeepPeakRateForVideo(120f, Float.NaN, 1.0f));
+    assertTrue(DisplayRefresh.shouldKeepPeakRateForVideo(120f, 23.976f, 1.0f));
+    assertTrue(DisplayRefresh.shouldKeepPeakRateForVideo(120f, 24f, 1.0f));
+    assertTrue(DisplayRefresh.shouldKeepPeakRateForVideo(120f, 29.97f, 1.0f));
+    assertTrue(DisplayRefresh.shouldKeepPeakRateForVideo(120f, 30f, 1.0f));
+    assertTrue(DisplayRefresh.shouldKeepPeakRateForVideo(120f, 59.94f, 1.0f));
+    assertTrue(DisplayRefresh.shouldKeepPeakRateForVideo(120f, 60f, 1.0f));
+    assertTrue(DisplayRefresh.shouldKeepPeakRateForVideo(120f, 90f, 1.0f));
+    assertTrue(DisplayRefresh.shouldKeepPeakRateForVideo(120f, 120f, 1.0f));
+    // Non-divisor (25 fps on 120 Hz = 4.8x) does not lock 120 Hz.
+    assertFalse(DisplayRefresh.shouldKeepPeakRateForVideo(120f, 25f, 1.0f));
+    // 60 Hz panel never locks peak override.
+    assertFalse(DisplayRefresh.shouldKeepPeakRateForVideo(60f, 24f, 1.0f));
+    assertFalse(DisplayRefresh.shouldKeepPeakRateForVideo(60f, 120f, 1.0f));
+  }
+
+  @Test
   public void staticHelpersHandleNullInputsSafely() {
     DisplayRefresh.syncTargetRate(null);
     DisplayRefresh.applyWindow(null);
